@@ -40,6 +40,13 @@ import {
 } from './state-storage.js';
 
 import {
+  buildSettingsBackup,
+  applySettingsBackup,
+  describeSettingsBackup,
+  MIN_BACKUP_PASSWORD_LENGTH
+} from './backup-settings.js';
+
+import {
   getAudioContext,
   createDefaultBuiltInPack,
   precomputeAudioEnvelope,
@@ -473,6 +480,26 @@ function createLibraryRestoreSession() {
       return { restoredCount: stored.length, hasProblem, statusText: lines.join('\n'), hudIcon, hudTitle, hudSub };
     }
   };
+}
+
+// Applies the key bindings and AI keys of a library backup. Never throws: returns { text, problem }.
+// A wrong or missing password leaves the settings alone; typing it and importing the same file again
+// restores them (the packs are skipped the second time).
+async function restoreSettingsFromLibraryBackup(settingsText) {
+  if (!settingsText) return { text: '', problem: false };
+  const what = describeSettingsBackup(settingsText);
+  if (!what) return { text: '⚠️ 備份裡的按鍵與金鑰設定讀不懂，已略過', problem: true };
+  try {
+    const password = document.getElementById('inputRestorePassword')?.value || '';
+    const done = await applySettingsBackup(settingsText, password);
+    if (done.keymapRestored) refreshKeyHints();
+    const parts = [];
+    if (done.keymapRestored) parts.push('按鍵設定');
+    if (done.keysRestored.length) parts.push(`AI 金鑰 ${done.keysRestored.length} 把`);
+    return { text: parts.length ? `🔑 已還原：${parts.join('、')}` : '', problem: false };
+  } catch (err) {
+    return { text: `⚠️ 按鍵與 AI 金鑰沒有還原：${err?.message || err}\n輸入正確的密碼後，再匯入同一個備份檔一次即可（教材會自動略過）`, problem: true };
+  }
 }
 
 function renderStorageStatusLine() {
@@ -997,10 +1024,23 @@ function bindAllEvents() {
       showGiantHud('ℹ️', '還沒有自己的教材', '內建範例不會放進備份', 'border-sky-400/90');
       return;
     }
+    const includeKeymap = Boolean(document.getElementById('chkBackupKeymap')?.checked);
+    const includeKeys = Boolean(document.getElementById('chkBackupKeys')?.checked);
+    const backupPassword = document.getElementById('inputBackupPassword')?.value || '';
+    const hasAnyKey = [state.aiConfig?.geminiKey, state.aiConfig?.groqKey, state.aiConfig?.openaiKey].some(Boolean);
+    if (includeKeys && hasAnyKey && backupPassword.length < MIN_BACKUP_PASSWORD_LENGTH) {
+      setLibraryBackupStatus(`要備份 AI 金鑰，請先在上面設一組密碼（至少 ${MIN_BACKUP_PASSWORD_LENGTH} 個字）；不想備份金鑰就取消勾選。`);
+      showGiantHud('🔑', '請先設備份密碼', 'AI 金鑰要加密後才放進備份', 'border-amber-400/90', 3500);
+      document.getElementById('inputBackupPassword')?.focus();
+      return;
+    }
     isBuildingLibraryBackup = true;
     if (btnExportAllPacks) btnExportAllPacks.disabled = true;
     setLibraryBackupStatus(`正在打包 ${own.length} 份教材，一次處理一份…（請不要關閉畫面）`);
     try {
+      const settings = (includeKeymap || (includeKeys && hasAnyKey))
+        ? await buildSettingsBackup({ includeKeymap, includeKeys, password: backupPassword })
+        : null;
       // The pack being practised saves its position only on certain actions; take the live one
       const progressMap = { ...state.packProgressMap };
       if (state.currentPack) progressMap[state.currentPack.id] = state.currentIndex;
@@ -1008,11 +1048,13 @@ function bindAllEvents() {
         setLibraryBackupStatus(info.packName
           ? `正在打包 (${info.packIndex}/${info.packCount}) ${info.packName}… 整體 ${percent}%（請不要關閉畫面）`
           : `正在收尾… ${percent}%`);
-      });
+      }, { settingsText: settings?.text || '' });
       if (built.skippedAudioCount > 0 && typeof window.logDiag === 'function') {
         window.logDiag('WARN', `備份全部教材時有 ${built.skippedAudioCount} 句的音檔格式無法寫入 ZIP，已略過音檔（文字仍保留）`);
       }
       const summary = `${built.packCount} 份教材、共 ${built.itemCount} 句，${formatBytes(built.sizeBytes)}`
+        + (settings ? `\n另含：${[settings.hasKeymap ? '按鍵設定' : '', settings.hasKeys ? 'AI 金鑰（已加密）' : ''].filter(Boolean).join('、')}` : '')
+        + (includeKeys && !hasAnyKey ? '\n（這台裝置沒有填 AI 金鑰，所以沒有金鑰可備份）' : '')
         + (built.skippedAudioCount > 0 ? `\n⚠️ 有 ${built.skippedAudioCount} 句的音檔無法寫入，只備份了文字` : '');
       const outcome = await deliverBackup(
         { file: built.file, fileName: built.fileName, sizeBytes: built.sizeBytes },
@@ -2178,7 +2220,9 @@ function bindAllEvents() {
         // A backup of the whole library: its packs were stored one by one while it was read
         librarySession.activate();
         const outcome = librarySession.describe(newPack);
-        if (statusEl) statusEl.textContent = outcome.statusText;
+        const settingsNote = await restoreSettingsFromLibraryBackup(newPack.settingsText);
+        if (settingsNote.problem) outcome.hasProblem = true;
+        if (statusEl) statusEl.textContent = [outcome.statusText, settingsNote.text].filter(Boolean).join('\n');
         if (fileInput) fileInput.value = '';
         if (outcome.restoredCount > 0) {
           renderMainStage();

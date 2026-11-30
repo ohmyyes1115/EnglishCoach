@@ -996,6 +996,7 @@ export async function buildPackBackupZip(pack, onProgress = () => {}) {
 export const LIBRARY_BACKUP_MANIFEST_NAME = 'library-backup.json';
 const LIBRARY_BACKUP_FORMAT = 'car-shadowing-library-backup';
 const LIBRARY_BACKUP_FORMAT_VERSION = 1;
+const LIBRARY_BACKUP_SETTINGS_NAME = 'settings.json';
 const BUILT_IN_PACK_ID = 'default_pack';
 const ZIP_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 
@@ -1194,8 +1195,9 @@ async function openStoredLibraryBackup(source) {
 
 // progressMap: { [packId]: index of the sentence the user was on }.
 // onProgress(percent, { packIndex, packCount, packName }).
+// options.settingsText: content of the settings file (key bindings, encrypted AI keys), stored as settings.json.
 // Returns { file, fileName, sizeBytes, packCount, itemCount, skippedAudioCount }
-export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress = () => {}) {
+export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress = () => {}, options = {}) {
   if (typeof window.JSZip === 'undefined') {
     throw new Error('JSZip 元件未載入，請確認網路連線後重新整理頁面');
   }
@@ -1238,6 +1240,7 @@ export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress 
     formatVersion: LIBRARY_BACKUP_FORMAT_VERSION,
     appVersion: APP_VERSION,
     exportedAt: new Date().toISOString(),
+    settings: options.settingsText ? LIBRARY_BACKUP_SETTINGS_NAME : null,
     packs: manifestPacks
   }, null, 1));
   entries.unshift({
@@ -1246,6 +1249,15 @@ export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress 
     size: manifestBytes.length,
     crc: (crc32Update(0xFFFFFFFF, manifestBytes) ^ 0xFFFFFFFF) >>> 0
   });
+  if (options.settingsText) {
+    const settingsBytes = new TextEncoder().encode(options.settingsText);
+    entries.push({
+      name: LIBRARY_BACKUP_SETTINGS_NAME,
+      data: settingsBytes,
+      size: settingsBytes.length,
+      crc: (crc32Update(0xFFFFFFFF, settingsBytes) ^ 0xFFFFFFFF) >>> 0
+    });
+  }
 
   const blob = buildStoredZipBlob(entries);
   const fileName = buildLibraryBackupFileName(own.length);
@@ -1265,7 +1277,7 @@ export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress 
 // Without storePack the packs are collected in the result.
 // Returns null when the manifest is not a library backup's. Otherwise:
 // { restoredLibrary: true, totalInBackup, packs: [{ pack, progressIndex }], storedCount,
-//   skippedExisting: [name], failed: [{ name, reason }], notStoredFrom: name | '' }
+//   skippedExisting: [name], failed: [{ name, reason }], notStoredFrom: name | '', settingsText: string | null }
 async function restoreLibraryBackup(container, onStatusUpdate, storePack) {
   let manifest;
   try {
@@ -1281,7 +1293,14 @@ async function restoreLibraryBackup(container, onStatusUpdate, storePack) {
   const entries = Array.isArray(manifest.packs) ? manifest.packs : [];
   if (!entries.length) throw new Error('備份檔裡沒有任何教材');
 
-  const result = { restoredLibrary: true, totalInBackup: entries.length, packs: [], storedCount: 0, skippedExisting: [], failed: [], notStoredFrom: '' };
+  const result = { restoredLibrary: true, totalInBackup: entries.length, packs: [], storedCount: 0, skippedExisting: [], failed: [], notStoredFrom: '', settingsText: null };
+  // Key bindings and AI keys: only read here; the caller applies them (an encrypted part needs the user's password)
+  if (manifest.settings === LIBRARY_BACKUP_SETTINGS_NAME) {
+    try {
+      const settingsBytes = await container.readEntry(LIBRARY_BACKUP_SETTINGS_NAME);
+      if (settingsBytes) result.settingsText = new TextDecoder().decode(settingsBytes);
+    } catch (e) {}
+  }
   const store = typeof storePack === 'function'
     ? storePack
     : async (pack, progressIndex) => { result.packs.push({ pack, progressIndex }); return true; };
