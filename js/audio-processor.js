@@ -251,6 +251,54 @@ export function unlockiOSAudioAndSpeechSynchronously() {
 }
 
 // ==========================================
+// CONFIRMATION TONES (actions done without looking at the screen)
+// ==========================================
+// Each cue is a short run of notes; the shape tells them apart by ear:
+// two notes = one sentence's mark, three notes = the "hard only" mode, rising = on, falling = off,
+// two low notes of the same pitch = nothing was done.
+const CUE_TONES = {
+  hardOn: [659, 988],
+  hardOff: [988, 659],
+  modeOn: [523, 659, 784],
+  modeOff: [784, 659, 523],
+  denied: [311, 311]
+};
+const CUE_NOTE_SEC = 0.11;
+const CUE_NOTE_STEP_SEC = 0.14;
+const CUE_TONE_GAIN = 0.25;
+
+// Plays through the shared AudioContext, so it mixes over the sentence audio without pausing it.
+// Returns false when the tone could not be scheduled (unknown cue, no WebAudio).
+export function playCueTone(kind) {
+  const notes = CUE_TONES[kind];
+  if (!notes) return false;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return false;
+    const startAt = ctx.currentTime + 0.02;
+    notes.forEach((freqHz, i) => {
+      const t = startAt + i * CUE_NOTE_STEP_SEC;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = freqHz;
+      // Short fade in and out, otherwise each note starts and ends with a click
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(CUE_TONE_GAIN, t + 0.01);
+      g.gain.setValueAtTime(CUE_TONE_GAIN, t + CUE_NOTE_SEC - 0.03);
+      g.gain.linearRampToValueAtTime(0.0001, t + CUE_NOTE_SEC);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + CUE_NOTE_SEC + 0.02);
+    });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ==========================================
 // BUILT-IN PACK, DYNAMIC MERGE & NORMALIZE PCM
 // ==========================================
 export function createDefaultBuiltInPack() {
@@ -874,6 +922,7 @@ export async function buildPackBackupZip(pack, onProgress = () => {}) {
       aiNotes: it.aiNotes || '',
       aiGrammarNote: it.aiGrammarNote || '',
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
+      hard: Boolean(it.hard),
       durationSec: Number(it.durationSec) || 2.8,
       audioFile: null,
       audioMime: null
@@ -957,6 +1006,7 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
       aiNotes: asText(src.aiNotes),
       aiGrammarNote: asText(src.aiGrammarNote),
       wordNotes,
+      hard: src.hard === true,
       audioDataUri,
       durationSec: Number(src.durationSec) > 0 ? Number(src.durationSec) : 2.8
     });

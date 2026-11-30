@@ -33,7 +33,10 @@ import {
   loadKeymapSync,
   saveKeymapSync,
   safeStorage,
-  PACK_TRANSLATE_ZH_SOURCE_PREFIX
+  PACK_TRANSLATE_ZH_SOURCE_PREFIX,
+  countHardSentences,
+  isHardOnlyActive,
+  hardSentencePosition
 } from './state-storage.js';
 
 import {
@@ -67,7 +70,10 @@ import {
   triggerCopyCurrentSentence,
   describeScreenWakeLock,
   setScreenWakeLockHold,
-  primeGapSpeech
+  primeGapSpeech,
+  toggleHardMarkAt,
+  actionToggleHardMark,
+  actionToggleHardOnly
 } from './player-engine.js';
 
 import {
@@ -279,6 +285,25 @@ function renderMainStage() {
 
   renderInteractiveEnglishTokens(item.en);
 
+  const hardCount = countHardSentences(state.currentPack);
+  const hardOnlyActive = isHardOnlyActive();
+  const hardBtn = document.getElementById('btnToggleHardMark');
+  if (hardBtn) {
+    hardBtn.textContent = item.hard ? '⭐ 難句' : '☆ 難句';
+    hardBtn.className = item.hard
+      ? 'px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-200 text-slate-950 font-sans font-black transition shadow-sm'
+      : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
+  }
+  const hardOnlyBtn = document.getElementById('btnToggleHardOnly');
+  if (hardOnlyBtn) {
+    hardOnlyBtn.textContent = hardOnlyActive
+      ? `🎯 只練難句 ${hardSentencePosition(state.currentIndex) || '–'}/${hardCount}`
+      : (hardCount > 0 ? `🎯 只練難句 (${hardCount})` : '🎯 只練難句');
+    hardOnlyBtn.className = hardOnlyActive
+      ? 'px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-200 text-slate-950 font-sans font-black transition shadow-sm'
+      : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
+  }
+
   const zhEl = document.getElementById('displayChinese');
   if (zhEl) {
     if (state.subMode === 'both') {
@@ -370,7 +395,9 @@ function refreshKeyHints() {
 
   const titledButtons = {
     ai: ['btnAiExplain', '一鍵翻譯本句並由 AI 簡答核心單字與句型'],
-    copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停']
+    copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
+    hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
+    hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部']
   };
   Object.entries(titledButtons).forEach(([action, [id, text]]) => {
     const el = document.getElementById(id);
@@ -521,6 +548,7 @@ async function initApplication() {
     state.previousFiniteRepeatTarget = Number(prefs.previousFiniteRepeatTarget) || 2;
     state.gapMode = prefs.gapMode || '1';
     state.zhSpeakMode = ['first', 'every'].includes(prefs.zhSpeakMode) ? prefs.zhSpeakMode : 'off';
+    state.hardOnly = Boolean(prefs.hardOnly);
     state.speedIndex = Number(prefs.speedIndex) || 0;
     state.subMode = prefs.subMode || 'both';
     state.demoVoiceMode = prefs.demoVoiceMode || 'tts_and_pad';
@@ -663,6 +691,8 @@ function bindAllEvents() {
   safeOn('btnCloseAiDrawer', 'click', () => document.getElementById('aiExplainDrawer')?.classList.add('hidden'));
 
   safeOn('btnCopySentence', 'click', triggerCopyCurrentSentence);
+  safeOn('btnToggleHardMark', 'click', actionToggleHardMark);
+  safeOn('btnToggleHardOnly', 'click', actionToggleHardOnly);
   safeOn('btnToggleSubMode', 'click', () => {
     const order = ['both', 'en', 'hide'];
     state.subMode = order[(order.indexOf(state.subMode) + 1) % order.length];
@@ -912,8 +942,22 @@ function bindAllEvents() {
           <div class="text-xs font-extrabold truncate">${escapeHtml(it.en)}</div>
           <div class="text-[11px] text-sky-400 truncate">${escapeHtml(it.zh || '')}</div>
         </div>
+        <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
         <span class="font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
       `;
+      const starBtn = div.querySelector('[data-hard-star]');
+      const paintStar = () => {
+        if (!starBtn) return;
+        starBtn.textContent = it.hard ? '⭐' : '☆';
+        starBtn.className = `w-8 h-8 rounded-xl border text-sm shrink-0 ${it.hard ? 'bg-amber-400/20 border-amber-400/60 text-amber-300' : 'bg-slate-900 border-slate-700 text-slate-500'}`;
+      };
+      paintStar();
+      starBtn?.addEventListener('click', (e) => {
+        // Marking from the list must not jump to that sentence
+        e.stopPropagation();
+        toggleHardMarkAt(idx, false);
+        paintStar();
+      });
       div.addEventListener('click', () => {
         state.currentIndex = idx;
         state.repeatCountCurrent = 1;
@@ -1370,7 +1414,7 @@ function bindAllEvents() {
   });
 
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
-  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai'];
+  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly'];
   const keyActionHandlers = {
     prev: actionPrevSentence,
     restart: actionRestartCurrentSentence,
@@ -1378,7 +1422,9 @@ function bindAllEvents() {
     speed: actionCycleSpeed,
     loop: actionToggleInfiniteLoop,
     copy: triggerCopyCurrentSentence,
-    ai: () => actionAiExplainCurrentSentence(false)
+    ai: () => actionAiExplainCurrentSentence(false),
+    hard: actionToggleHardMark,
+    hardOnly: actionToggleHardOnly
   };
 
   let heldPlayCode = null;

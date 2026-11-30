@@ -41,7 +41,9 @@ export const DEFAULT_KEYMAP = {
   speed:   { label: '切換語速',     codes: ['ArrowDown', 'KeyS'] },
   loop:    { label: '無限單句循環 (再按恢復原次數)', codes: ['KeyL'] },
   copy:    { label: '複製本句英文並暫停', codes: ['KeyC'] },
-  ai:      { label: 'AI 簡答翻譯與解析', codes: ['KeyE', 'KeyA'] }
+  ai:      { label: 'AI 簡答翻譯與解析', codes: ['KeyE', 'KeyA'] },
+  hard:    { label: '標記 / 取消難句', codes: ['KeyH'] },
+  hardOnly: { label: '只練難句 開 / 關', codes: ['KeyF'] }
 };
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
@@ -74,6 +76,8 @@ export const state = {
   // Chinese translation read aloud by the phone's built-in voice after the shadowing gap:
   // 'off' | 'first' (first repetition of each sentence) | 'every'
   zhSpeakMode: 'off',
+  // Practise only the sentences marked as hard (item.hard). Takes effect while the pack has at least one.
+  hardOnly: false,
   speedIndex: 0,
   subMode: 'both', // 'both' | 'en' | 'hide'
   demoVoiceMode: 'tts_and_pad', // 'tts_and_pad' | 'tts_only'
@@ -267,10 +271,50 @@ export function sanitizePackForIndexedDB(pack) {
       aiNotes: it.aiNotes || '',
       aiGrammarNote: it.aiGrammarNote || '',
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
+      hard: Boolean(it.hard),
       audioDataUri: it.audioDataUri || null,
       durationSec: Number(it.durationSec) || 2.8
     }))
   };
+}
+
+// ==========================================
+// HARD SENTENCES (item.hard) & "HARD ONLY" PRACTICE MODE
+// ==========================================
+export function countHardSentences(pack) {
+  return (pack?.items || []).filter((it) => it && it.hard).length;
+}
+
+// The mode only has an effect while the current pack has a marked sentence; otherwise everything plays
+export function isHardOnlyActive() {
+  return Boolean(state.hardOnly) && countHardSentences(state.currentPack) > 0;
+}
+
+// The sentence that follows `fromIndex` in direction +1 / -1, wrapping around the pack.
+// In hard-only mode the sentences that are not marked are skipped.
+export function stepSentenceIndex(fromIndex, direction) {
+  const items = state.currentPack?.items || [];
+  const total = items.length;
+  if (total === 0) return 0;
+  const hardOnly = isHardOnlyActive();
+  for (let n = 1; n <= total; n++) {
+    const idx = (((fromIndex + direction * n) % total) + total) % total;
+    if (!hardOnly || items[idx]?.hard) return idx;
+  }
+  return fromIndex;
+}
+
+// Where "back to the first sentence" goes: the first marked sentence in hard-only mode
+export function firstSentenceIndex() {
+  if (!isHardOnlyActive()) return 0;
+  return Math.max(0, (state.currentPack?.items || []).findIndex((it) => it && it.hard));
+}
+
+// 1-based position of sentence `index` among the marked ones (0 when it is not marked)
+export function hardSentencePosition(index) {
+  const items = state.currentPack?.items || [];
+  if (!items[index]?.hard) return 0;
+  return items.slice(0, index + 1).filter((it) => it && it.hard).length;
 }
 
 let lastPackSaveErrorName = '';
@@ -423,6 +467,7 @@ export function savePrefsSync() {
       previousFiniteRepeatTarget: state.previousFiniteRepeatTarget,
       gapMode: state.gapMode,
       zhSpeakMode: state.zhSpeakMode,
+      hardOnly: Boolean(state.hardOnly),
       speedIndex: state.speedIndex,
       subMode: state.subMode,
       demoVoiceMode: state.demoVoiceMode

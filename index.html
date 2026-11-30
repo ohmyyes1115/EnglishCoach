@@ -189,6 +189,12 @@
           <button id="btnGptLiveExplainSentence" type="button" title="一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問）" class="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-200 font-sans font-extrabold transition flex items-center gap-1 shadow-sm">
             <span>🗣️ Live 問這句</span>
           </button>
+          <button id="btnToggleHardMark" type="button" title="把這一句標成難句，或取消標記" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
+            ☆ 難句
+          </button>
+          <button id="btnToggleHardOnly" type="button" title="只播放標成難句的句子，其他句子跳過；再按一次恢復全部" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
+            🎯 只練難句
+          </button>
           <button id="badgeAiParsed" type="button" title="此句已有 AI 解析快取，點擊直接展開 (0ms 免消耗額度)" class="hidden px-2.5 py-1 rounded-full bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/60 text-violet-200 font-sans font-bold transition">
             ✨ 已解析
           </button>
@@ -569,7 +575,7 @@
       <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between">
         <div>
           <h2 class="text-sm sm:text-base font-black text-white">📋 本課句子清單與快速跳轉</h2>
-          <p class="text-[11px] text-slate-400">點擊任一句可直接跳轉播放；系統會自動記住每個教材包的最後練習位置</p>
+          <p class="text-[11px] text-slate-400">點擊任一句可直接跳轉播放；點 ☆ 可標成難句。系統會自動記住每個教材包的最後練習位置</p>
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <button id="btnOpenPackTranslate" type="button" title="用你金鑰可用的最強模型，一次把整個教材包翻成中文" class="px-2.5 py-1.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/50 text-violet-200 text-xs font-bold whitespace-nowrap">

@@ -9,7 +9,12 @@ import {
   showGiantHud,
   copyTextSynchronously,
   logKeyEvent,
-  savePrefsSync
+  savePrefsSync,
+  savePackToDB,
+  countHardSentences,
+  isHardOnlyActive,
+  stepSentenceIndex,
+  firstSentenceIndex
 } from './state-storage.js';
 
 import {
@@ -19,6 +24,7 @@ import {
   dataUriToBlobUrl,
   decodeWavDataUriToPCM,
   unlockiOSAudioAndSpeechSynchronously,
+  playCueTone,
 } from './audio-processor.js';
 
 // ==========================================
@@ -747,7 +753,7 @@ export function handleClipEnded() {
       playCurrentSentenceClip(true, 0);
     } else {
       state.repeatCountCurrent = 1;
-      state.currentIndex = (state.currentIndex + 1) % state.currentPack.items.length;
+      state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
       savePrefsSync();
       playCurrentSentenceClip(false, 0);
     }
@@ -909,8 +915,7 @@ export function actionPrevSentence() {
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
-  const total = state.currentPack.items.length;
-  state.currentIndex = (state.currentIndex - 1 + total) % total;
+  state.currentIndex = stepSentenceIndex(state.currentIndex, -1);
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   document.getElementById('aiExplainDrawer')?.classList.add('hidden');
@@ -955,8 +960,7 @@ export function actionNextSentence() {
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
-  const total = state.currentPack.items.length;
-  state.currentIndex = (state.currentIndex + 1) % total;
+  state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   document.getElementById('aiExplainDrawer')?.classList.add('hidden');
@@ -999,13 +1003,95 @@ export function actionToggleInfiniteLoop() {
 export function actionResetToFirstSentence() {
   unlockiOSAudioAndSpeechSynchronously();
   if (!state.currentPack || !state.currentPack.items.length) return;
-  state.currentIndex = 0;
+  state.currentIndex = firstSentenceIndex();
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   savePrefsSync();
   playerCallbacks.onRenderMainStage();
-  showGiantHud('⏮️', '已回到第 #01 句', state.currentPack.items[0].en, 'border-sky-400/90');
+  showGiantHud(
+    '⏮️',
+    isHardOnlyActive() ? `已回到第一個難句 (#${formatIdx(state.currentIndex + 1)})` : '已回到第 #01 句',
+    state.currentPack.items[state.currentIndex].en,
+    'border-sky-400/90'
+  );
   if (state.isPlaying) playCurrentSentenceClip(false, 0);
+}
+
+// ==========================================
+// HARD SENTENCES: MARK & "HARD ONLY" PRACTICE MODE
+// ==========================================
+// Marks or unmarks one sentence of the current pack. Playback is not interrupted.
+export async function toggleHardMarkAt(index, showHud = true) {
+  const pack = state.currentPack;
+  const item = pack?.items?.[index];
+  if (!item) return;
+  const countBefore = countHardSentences(pack);
+  item.hard = !item.hard;
+  const count = countHardSentences(pack);
+  // The mode has no effect on a pack without marks; switching it off here keeps the first mark in such a
+  // pack from silently turning it on, and makes "last mark removed" end the mode
+  let modeEnded = false;
+  if (state.hardOnly && (countBefore === 0 || count === 0)) {
+    modeEnded = countBefore > 0;
+    state.hardOnly = false;
+    savePrefsSync();
+  }
+  playerCallbacks.onRenderMainStage();
+  if (showHud) {
+    // Heard without looking: rising = marked, falling = unmarked, three falling = the mode ended too
+    playCueTone(modeEnded ? 'modeOff' : item.hard ? 'hardOn' : 'hardOff');
+    showGiantHud(
+      item.hard ? '⭐' : '☆',
+      item.hard ? `已標為難句 (#${formatIdx(index + 1)})` : `已取消難句標記 (#${formatIdx(index + 1)})`,
+      modeEnded ? '已經沒有難句，恢復播放全部句子' : `這份教材共 ${count} 句難句`,
+      item.hard ? 'border-amber-400/90' : 'border-slate-500/90'
+    );
+  }
+  if (state.packs.includes(pack)) {
+    const saved = await savePackToDB(pack);
+    if (!saved) {
+      playCueTone('denied');
+      showGiantHud('⚠️', '難句標記沒有存進裝置', '重新整理後會遺失（詳見診斷紀錄）', 'border-rose-400/90');
+    }
+  }
+}
+
+export function actionToggleHardMark() {
+  return toggleHardMarkAt(state.currentIndex, true);
+}
+
+export function actionToggleHardOnly() {
+  unlockiOSAudioAndSpeechSynchronously();
+  const pack = state.currentPack;
+  if (!pack || !pack.items.length) return;
+  const count = countHardSentences(pack);
+  if (isHardOnlyActive()) {
+    state.hardOnly = false;
+    playCueTone('modeOff');
+    showGiantHud('📚', '已關閉只練難句', '恢復播放全部句子', 'border-sky-400/90');
+  } else if (count === 0) {
+    state.hardOnly = false;
+    playCueTone('denied');
+    showGiantHud('☆', '這份教材還沒有難句', '先在不熟的句子按「難句」標記', 'border-slate-500/90');
+  } else {
+    state.hardOnly = true;
+    playCueTone('modeOn');
+    showGiantHud('🎯', '只練難句', `共 ${count} 句，其他句子會跳過`, 'border-amber-400/90');
+    // Start from a marked sentence: the next one when the current sentence is not marked
+    if (!pack.items[state.currentIndex]?.hard) {
+      state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
+      state.repeatCountCurrent = 1;
+      state.pausedOffsetSec = 0;
+      document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+      savePrefsSync();
+      if (state.isPlaying) {
+        playCurrentSentenceClip(false, 0);
+        return;
+      }
+    }
+  }
+  savePrefsSync();
+  playerCallbacks.onRenderMainStage();
 }
 
 // ==========================================
