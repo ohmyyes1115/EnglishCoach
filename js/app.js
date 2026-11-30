@@ -52,6 +52,7 @@ import {
   precomputeAudioEnvelope,
   refreshVadWorkbenchPreview,
   renderVadChunkListUI,
+  describeVadCutSummaryText,
   undoLastVadEdit,
   clearVadEditUndo,
   drawVadWaveformCanvas,
@@ -2093,6 +2094,9 @@ function bindAllEvents() {
         state.vadSegments = result.segments;
         renderVadChunkListUI();
         drawVadWaveformCanvas();
+        // Kept in the diagnostics log too, so that two transcriptions of the same audio can be compared
+        const cutSummary = describeVadCutSummaryText();
+        if (cutSummary && typeof window.logDiag === 'function') window.logDiag('INFO', `${result.modelUsed} ${cutSummary}`);
         showGiantHud('🎙️', `聽打完成 ${result.lines.length} 句`, `${result.modelUsed}｜已套用精準時間軸`, 'border-emerald-400/90');
       } else {
         autoFindMatchingDbThreshold();

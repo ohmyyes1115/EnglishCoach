@@ -1005,6 +1005,7 @@ function mergeBrokenSentenceFragments(lines, segments) {
       if (isMidClauseCut || isShortIntroCommaCut) {
         prevLine.en = `${prevText} ${curText}`;
         prevSeg.endSec = curSeg.endSec;
+        if (Number.isFinite(curSeg.asrEndSec)) prevSeg.asrEndSec = curSeg.asrEndSec;
         continue;
       }
     }
@@ -1082,7 +1083,9 @@ export async function transcribeLongAudioWithAi(audioBuffer, onProgress = () => 
             }
           }
           allLines.push({ en: entry.en, zh: '' });
-          allSegments.push({ startSec, endSec });
+          // asrStartSec / asrEndSec: the times Whisper itself gave (whole-file seconds), kept beside the cut
+          // the app makes so that the chunk list can show which layer set an end point
+          allSegments.push({ startSec, endSec, asrStartSec: entry.startSec, asrEndSec: entry.endSec });
         }
       } else {
         const res = await transcribeChunkViaGemini(chunk, engine.key);

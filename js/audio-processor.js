@@ -503,6 +503,62 @@ export function removeSubtitleLineText(text, idx) {
   return removed ? out.join('\n') : null;
 }
 
+// ---- Where a cut came from (for sentence ends that sound clipped) ----
+// A segment made from a Whisper transcript carries the times Whisper itself gave (asrStartSec /
+// asrEndSec, whole-file seconds). Next to the cut the app made, they tell which layer set an end point:
+//   'padded'   the app's end is later than Whisper's (the small pad after a sentence followed by a gap)
+//   'asr'      the app cut exactly where Whisper put the end (the next sentence starts right there)
+//   'earlier'  the app cut before Whisper's end (Whisper's own times for two sentences overlapped)
+// soundAtEnd: the level just before and just after the cut are both above the speech threshold, so the
+// cut landed on sound rather than in a pause. A hint only: steady background noise can trigger it.
+const ASR_SAME_TIME_SEC = 0.005;
+const CUT_LEVEL_FRAMES = 4; // 40 ms on each side of the cut
+
+function isSoundAtCut(envDb, thresholdDb, sec) {
+  const frame = Math.round(sec * 100);
+  if (frame - CUT_LEVEL_FRAMES < 0 || frame + CUT_LEVEL_FRAMES > envDb.length) return false;
+  let before = 0;
+  let after = 0;
+  for (let k = 1; k <= CUT_LEVEL_FRAMES; k++) {
+    before += envDb[frame - k];
+    after += envDb[frame + k - 1];
+  }
+  return before / CUT_LEVEL_FRAMES >= thresholdDb && after / CUT_LEVEL_FRAMES >= thresholdDb;
+}
+
+export function diagnoseVadCuts(segs = state.vadSegments || [], envDb = state.vadEnvelopeDb) {
+  const thresholdDb = envDb && envDb.length ? estimateSpeechTrimThresholdDb(envDb) : null;
+  return segs.map((seg) => {
+    if (!Number.isFinite(seg.asrStartSec) || !Number.isFinite(seg.asrEndSec)) return null;
+    const endDeltaSec = seg.endSec - seg.asrEndSec;
+    let endSource = 'asr';
+    if (endDeltaSec > ASR_SAME_TIME_SEC) endSource = 'padded';
+    else if (endDeltaSec < -ASR_SAME_TIME_SEC) endSource = 'earlier';
+    return {
+      endSource,
+      endDeltaMs: Math.round(endDeltaSec * 1000),
+      soundAtEnd: thresholdDb !== null && isSoundAtCut(envDb, thresholdDb, seg.endSec)
+    };
+  });
+}
+
+function describeCutRowText(seg, cut) {
+  let endText = '結尾切在 Whisper 給的時間（下一句緊接著開始）';
+  if (cut.endSource === 'padded') endText = `結尾 App 比 Whisper 多留 ${cut.endDeltaMs} 毫秒`;
+  else if (cut.endSource === 'earlier') endText = `⚠️ 結尾 App 比 Whisper 早 ${-cut.endDeltaMs} 毫秒`;
+  return `Whisper ${seg.asrStartSec.toFixed(2)}–${seg.asrEndSec.toFixed(2)}s → App ${seg.startSec.toFixed(2)}–${seg.endSec.toFixed(2)}s｜${endText}${cut.soundAtEnd ? '｜⚠️ 切點上有聲音' : ''}`;
+}
+
+// One line over the list; '' when no segment carries Whisper's times
+export function describeVadCutSummaryText(segs = state.vadSegments || [], envDb = state.vadEnvelopeDb) {
+  const cuts = diagnoseVadCuts(segs, envDb);
+  const known = cuts.filter(Boolean);
+  if (!known.length) return '';
+  const count = (source) => known.filter((cut) => cut.endSource === source).length;
+  const onSound = cuts.map((cut, idx) => (cut?.soundAtEnd ? `#${formatIdx(idx + 1)}` : '')).filter(Boolean);
+  return `🔎 切點檢查：${known.length} 句有 Whisper 的時間｜結尾 App 多留的 ${count('padded')} 句、切在 Whisper 時間上的 ${count('asr')} 句、App 比 Whisper 早的 ${count('earlier')} 句｜切點上有聲音：${onSound.length ? onSound.join('、') : '沒有'}`;
+}
+
 // ---- Undo for the edits made in the chunk list (split, merge, the two deletes) ----
 // A step holds the segments as they were, and the subtitle text when the edit changed it. Steps apply
 // only to the segment list they were taken from: once it is recomputed or replaced (sliders, new audio,
@@ -581,6 +637,14 @@ export function renderVadChunkListUI() {
     }
   }
 
+  const cuts = diagnoseVadCuts(segs);
+  const cutSummaryEl = document.getElementById('vadCutDiagnosis');
+  if (cutSummaryEl) {
+    const summary = describeVadCutSummaryText(segs);
+    cutSummaryEl.textContent = summary;
+    cutSummaryEl.classList.toggle('hidden', !summary);
+  }
+
   const undoBtn = document.getElementById('btnUndoVadEdit');
   if (undoBtn) undoBtn.classList.toggle('hidden', countVadUndoSteps() === 0);
 
@@ -606,6 +670,7 @@ export function renderVadChunkListUI() {
         <div class="text-xs font-bold ${sub ? 'text-white' : 'text-amber-300'} truncate">
           ${sub ? escapeHtml(sub.en) : '⚠️ 多出的聲音（沒有對應的字幕，可合併或刪除）'}
         </div>
+        ${cuts[idx] ? `<div class="font-mono text-[10px] ${cuts[idx].soundAtEnd || cuts[idx].endSource === 'earlier' ? 'text-amber-300/90' : 'text-slate-500'}">${escapeHtml(describeCutRowText(seg, cuts[idx]))}</div>` : ''}
       </div>
       <div class="flex flex-wrap items-center gap-1.5 shrink-0">
         <button type="button" data-act="play" data-idx="${idx}" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-300 font-bold text-[11px]">▶ 試聽</button>
