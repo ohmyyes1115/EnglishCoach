@@ -343,7 +343,7 @@ function speakChineseThen(text, onDone) {
   }
   stopGapSpeech();
 
-  const session = { pollId: null, utter: null };
+  const session = { pollId: null, utter: null, finish: null };
   const startedAtMs = Date.now();
   // Generous ceiling for a voice that reports neither an end nor an error
   const maxMs = Math.min(30000, 4000 + text.length * 450);
@@ -362,6 +362,7 @@ function speakChineseThen(text, onDone) {
     }
     onDone();
   };
+  session.finish = finish;
 
   gapSpeech = session;
   try {
@@ -399,6 +400,17 @@ function speakChineseThen(text, onDone) {
     else if (!started && elapsedMs > ZH_SPEAK_START_TIMEOUT_MS) finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
     else if (elapsedMs > maxMs) finish('內建語音唸太久沒有結束，已中止這一句的中文');
   }, ZH_SPEAK_POLL_MS);
+}
+
+// The page went to the background while the translation was being read. The silent keep-alive track is
+// off during the reading, so nothing would hold the audio session: switch it back on, drop the rest of
+// the reading and let playback go on to the next clip.
+function leaveGapSpeechForBackground() {
+  const session = gapSpeech;
+  if (!session) return;
+  startGapKeepAlive();
+  try { getSpeechSynth()?.cancel(); } catch (e) {}
+  session.finish?.();
 }
 
 // ==========================================
@@ -768,7 +780,11 @@ export function handleClipEnded() {
       return;
     }
     state.isInGap = true;
-    startGapKeepAlive();
+    // The built-in voice takes over the phone's audio output, and iOS pauses any audio element that is
+    // playing at that moment. With the silent keep-alive track running, that pause looked like "paused
+    // from the Control Center" and stopped playback at the end of the clip. So the track is stopped
+    // here first; the voice itself keeps the audio output busy while it reads.
+    stopGapKeepAlive();
     playerCallbacks.onUpdatePlayPauseUI('唸中文翻譯...');
     speakChineseThen(zhText, () => {
       if (!state.isPlaying || endedAttemptId !== playbackAttemptId) return;
@@ -837,6 +853,11 @@ export function setupWatchdogTimer() {
       ka.addEventListener('pause', () => {
         if (!state.isPlaying || !state.isInGap) return;
         if (Date.now() < ignoreKeepAlivePauseUntil) return;
+        // Paused by the built-in voice starting, not by the user: the reading goes on
+        if (gapSpeech) return;
+        if (typeof window.logDiag === 'function') {
+          window.logDiag('WARN', '留白期間靜音音軌被系統暫停，視為外部暫停（控制中心、來電或其他 App 搶走音訊）');
+        }
         pausePlaybackInPlace('系統面板暫停');
       });
 
@@ -856,6 +877,7 @@ export function setupWatchdogTimer() {
     document.addEventListener('visibilitychange', () => {
       // The browser released the wake lock when the page was hidden; take it again now that it is back
       if (document.visibilityState === 'visible') acquireScreenWakeLock();
+      else leaveGapSpeechForBackground();
       if (document.visibilityState === 'visible' && state.isPlaying && !state.isInGap) {
         const cur = getLivePlaybackTimeSec();
         if (Math.abs(cur - lastObservedAudioTime) > 0.02) {
