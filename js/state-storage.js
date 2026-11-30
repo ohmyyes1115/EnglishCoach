@@ -8,7 +8,21 @@ export const PREFS_LS_KEY = 'car_shadow_prefs_v2';
 export const AI_CONFIG_LS_KEY = 'car_shadow_ai_config_v2';
 export const KEYMAP_LS_KEY = 'car_shadow_keymap_v2';
 
-export const SPEED_STEPS = [1.0, 0.85, 0.75, 1.15];
+// In the order the speed key cycles through them: normal, slower step by step, then the faster ones
+export const SPEED_STEPS = [1.0, 0.85, 0.75, 0.5, 0.3, 1.15, 1.3];
+// Preferences saved before the speed itself was stored hold only a position in this earlier table
+const LEGACY_SPEED_STEPS = [1.0, 0.85, 0.75, 1.15];
+
+// The position in SPEED_STEPS for saved preferences: by the saved speed, or for older preferences by
+// what their position meant in the earlier table. Unknown values fall back to normal speed.
+export function speedIndexFromPrefs(prefs) {
+  const savedSpeed = Number(prefs?.speed);
+  const speed = Number.isFinite(savedSpeed) && savedSpeed > 0
+    ? savedSpeed
+    : LEGACY_SPEED_STEPS[Number(prefs?.speedIndex) || 0];
+  const index = SPEED_STEPS.indexOf(speed);
+  return index >= 0 ? index : 0;
+}
 
 export const DEFAULT_SENTENCES = [
   { en: "1. Could you walk me through the timeline for this project?", zh: "你能帶我順一遍這個專案的時程表嗎？" },
@@ -485,6 +499,7 @@ export function savePrefsSync() {
       zhSpeakMode: state.zhSpeakMode,
       hardOnly: Boolean(state.hardOnly),
       speedIndex: state.speedIndex,
+      speed: SPEED_STEPS[state.speedIndex] || 1.0,
       subMode: state.subMode,
       demoVoiceMode: state.demoVoiceMode
     };

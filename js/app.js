@@ -3,6 +3,7 @@
 import {
   APP_VERSION,
   SPEED_STEPS,
+  speedIndexFromPrefs,
   state,
   cloneDefaultKeymap,
   safeOn,
@@ -669,7 +670,7 @@ async function initApplication() {
     state.gapMode = prefs.gapMode || '1';
     state.zhSpeakMode = ['first', 'every'].includes(prefs.zhSpeakMode) ? prefs.zhSpeakMode : 'off';
     state.hardOnly = Boolean(prefs.hardOnly);
-    state.speedIndex = Number(prefs.speedIndex) || 0;
+    state.speedIndex = speedIndexFromPrefs(prefs);
     state.subMode = prefs.subMode || 'both';
     state.demoVoiceMode = prefs.demoVoiceMode || 'tts_and_pad';
   }
