@@ -114,6 +114,19 @@ import {
 } from './cost.js';
 
 import {
+  registerWordPracticeCallbacks,
+  getWordPracticeView,
+  syncWordPracticeWithStage,
+  toggleWordPractice,
+  exitWordPractice,
+  wordPracticeSetStart,
+  wordPracticeSetEnd,
+  wordPracticeReturnToRange,
+  wordPracticeSelectWord,
+  wordPracticeSetSpeed
+} from './word-practice.js';
+
+import {
   registerAiCallbacks,
   updateAiHeaderBadgeUI,
   speakChineseExplanationAloud,
@@ -240,20 +253,23 @@ function updatePlayPauseUI(customStatusText = '') {
   const statText = document.getElementById('statStatusText');
   if (!btn || !icon || !label || !dot || !statText) return;
 
-  if (state.isPlaying) {
+  // While the word-by-word practice runs, the button shows its loop, not the sentence player
+  const wordView = getWordPracticeView();
+  const playing = wordView ? wordView.playing : state.isPlaying;
+  if (playing) {
     btn.className = 'bg-amber-400 hover:bg-amber-300 active:scale-95 border-2 border-amber-200 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-xl shadow-amber-400/25 text-slate-950';
     icon.className = 'fa-solid fa-pause text-2xl sm:text-3xl my-2';
     label.textContent = '暫停播放';
     dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0';
     const isInf = state.repeatTarget >= 999;
-    statText.textContent = customStatusText || (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget})`);
+    statText.textContent = (!wordView && customStatusText) || (wordView ? '逐字重播中' : (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget})`));
     statText.className = 'text-xs sm:text-sm font-extrabold text-emerald-300 truncate';
   } else {
     btn.className = 'bg-sky-500 hover:bg-sky-400 active:scale-95 border-2 border-sky-300 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-xl shadow-sky-500/25 text-slate-950';
     icon.className = 'fa-solid fa-play text-2xl sm:text-3xl my-2';
-    label.textContent = state.pausedOffsetSec > 0.08 ? '繼續播放' : '開始播放';
+    label.textContent = wordView ? '繼續重播' : (state.pausedOffsetSec > 0.08 ? '繼續播放' : '開始播放');
     dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
-    statText.textContent = customStatusText || (state.pausedOffsetSec > 0.08 ? `已暫停 (${formatTimeSec(state.pausedOffsetSec)})` : '待命就緒');
+    statText.textContent = (!wordView && customStatusText) || (wordView ? (wordView.loading ? '逐字練習準備中' : '逐字練習已暫停') : (state.pausedOffsetSec > 0.08 ? `已暫停 (${formatTimeSec(state.pausedOffsetSec)})` : '待命就緒'));
     statText.className = 'text-xs sm:text-sm font-extrabold text-amber-300 truncate';
   }
 }
@@ -324,10 +340,77 @@ function renderEmptyStage() {
   updatePlayPauseUI();
 }
 
+// ---- word-by-word practice on the stage ----
+// The sentence as tappable words: the practice range is filled in, the word being heard alone is outlined
+function renderWordPracticeWords(view) {
+  const container = document.getElementById('displayEnglish');
+  if (!container) return;
+  container.innerHTML = '';
+  if (view.loading) {
+    container.textContent = view.status;
+    return;
+  }
+  view.words.forEach((word, i) => {
+    const chip = document.createElement('span');
+    const inRange = i >= view.start && i <= view.end;
+    const heardAlone = view.mode === 'roam' && i === view.cursor;
+    chip.className = `word-chip${inRange ? ' word-chip-range' : ''}${heardAlone ? ' word-chip-roam' : ''}`;
+    chip.textContent = word;
+    chip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      wordPracticeSelectWord(i);
+    });
+    container.appendChild(chip);
+    container.appendChild(document.createTextNode(' '));
+  });
+}
+
+// The panel under the sentence, the toolbar button and the labels of the transport buttons,
+// which mean something else while the practice runs
+let transportLabelsDefault = null;
+function renderWordPracticeChrome(view) {
+  document.getElementById('wordPracticePanel')?.classList.toggle('hidden', !view);
+  const toggleBtn = document.getElementById('btnWordPractice');
+  if (toggleBtn) {
+    toggleBtn.textContent = view ? '🔬 逐字練習中' : '🔬 逐字練習';
+    toggleBtn.className = view
+      ? 'px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 border border-emerald-200 text-slate-950 font-sans font-black transition shadow-sm'
+      : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
+  }
+
+  const prevLabel = document.getElementById('labelControlPrev');
+  const nextLabel = document.getElementById('labelControlNext');
+  if (prevLabel && nextLabel) {
+    if (!transportLabelsDefault) transportLabelsDefault = { prev: prevLabel.innerHTML, next: nextLabel.innerHTML };
+    if (view) {
+      prevLabel.textContent = '上一個字';
+      nextLabel.textContent = '下一個字';
+    } else {
+      prevLabel.innerHTML = transportLabelsDefault.prev;
+      nextLabel.innerHTML = transportLabelsDefault.next;
+    }
+  }
+  if (!view) return;
+
+  const speedLabel = document.getElementById('btnSpeedLabel');
+  if (speedLabel) speedLabel.textContent = `${view.speeds[view.speedIndex].toFixed(2)}x 加速`;
+  const statusEl = document.getElementById('wordPracticeStatus');
+  if (statusEl) statusEl.textContent = view.status;
+  document.getElementById('wordPracticeAsrNote')?.classList.toggle('hidden', !view.wordsFromRecognition || view.loading);
+  const speedBox = document.getElementById('wordSpeedChips');
+  if (speedBox) {
+    speedBox.innerHTML = view.speeds.map((speed, i) => `<button type="button" data-word-speed="${i}" class="px-2.5 py-1 rounded-lg font-bold transition ${i === view.speedIndex ? 'bg-amber-400 text-slate-950 font-black shadow' : 'bg-slate-800 text-slate-300'}">${speed.toFixed(2)}x</button>`).join('');
+  }
+}
+
 function renderMainStage() {
+  // The practice belongs to one sentence: it ends by itself when the stage has moved on
+  syncWordPracticeWithStage();
+  const wordView = getWordPracticeView();
   const hasPack = Boolean(state.currentPack && state.currentPack.items.length);
-  // The "tap a word" hint only makes sense over a sentence
-  document.getElementById('stageTapHint')?.classList.toggle('hidden', !hasPack);
+  // The "tap a word to look it up" hint only makes sense over a sentence in normal playback
+  document.getElementById('stageTapHint')?.classList.toggle('hidden', !hasPack || Boolean(wordView));
+  renderWordPracticeChrome(wordView);
   if (!hasPack) {
     renderEmptyStage();
     return;
@@ -377,7 +460,8 @@ function renderMainStage() {
       : (state.subMode === 'en' ? '👁️ 字幕：僅英文' : '🙈 字幕：隱藏');
   }
 
-  renderInteractiveEnglishTokens(item.en);
+  if (wordView) renderWordPracticeWords(wordView);
+  else renderInteractiveEnglishTokens(item.en);
 
   // "✨ 已解析": this sentence has a saved AI analysis; tapping the badge opens it without a request
   document.getElementById('badgeAiParsed')?.classList.toggle('hidden', !hasCachedSentenceAnalysis(item));
@@ -414,6 +498,8 @@ function renderMainStage() {
   renderRepeatAndGapButtons();
   renderCoursePackDropdown();
   updatePlayPauseUI();
+  // After the normal render: the speed button shows the practice's own speed while it runs
+  if (wordView) renderWordPracticeChrome(wordView);
 }
 
 // Set once the event handlers exist: lists the models of the saved keys in the settings window
@@ -721,6 +807,7 @@ async function initApplication() {
     onRenderMainStage: renderMainStage,
     onUpdatePlayPauseUI: updatePlayPauseUI
   });
+  registerWordPracticeCallbacks({ onRender: renderMainStage });
   registerAiCallbacks({
     onRenderMainStage: renderMainStage,
     onOpenAiSettings: openAiSettingsModal,
@@ -882,6 +969,17 @@ function bindAllEvents() {
   safeOn('btnCopySentence', 'click', triggerCopyCurrentSentence);
   safeOn('btnToggleHardMark', 'click', actionToggleHardMark);
   safeOn('btnToggleHardOnly', 'click', actionToggleHardOnly);
+
+  // Word-by-word practice
+  safeOn('btnWordPractice', 'click', () => { toggleWordPractice(); });
+  safeOn('btnWordSetStart', 'click', wordPracticeSetStart);
+  safeOn('btnWordSetEnd', 'click', wordPracticeSetEnd);
+  safeOn('btnWordReturn', 'click', wordPracticeReturnToRange);
+  safeOn('btnWordExit', 'click', () => exitWordPractice());
+  safeOn('wordSpeedChips', 'click', (e) => {
+    const chip = e.target?.closest?.('[data-word-speed]');
+    if (chip) wordPracticeSetSpeed(Number(chip.getAttribute('data-word-speed')));
+  });
   safeOn('btnToggleSubMode', 'click', () => {
     const order = ['both', 'en', 'hide'];
     state.subMode = order[(order.indexOf(state.subMode) + 1) % order.length];
@@ -1752,7 +1850,7 @@ function bindAllEvents() {
   });
 
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
-  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly'];
+  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly', 'wordMode', 'wordStart', 'wordEnd'];
   const keyActionHandlers = {
     prev: actionPrevSentence,
     restart: actionRestartCurrentSentence,
@@ -1762,7 +1860,10 @@ function bindAllEvents() {
     copy: triggerCopyCurrentSentence,
     ai: () => actionAiExplainCurrentSentence(false),
     hard: actionToggleHardMark,
-    hardOnly: actionToggleHardOnly
+    hardOnly: actionToggleHardOnly,
+    wordMode: () => { toggleWordPractice(); },
+    wordStart: wordPracticeSetStart,
+    wordEnd: wordPracticeSetEnd
   };
 
   let heldPlayCode = null;
@@ -2027,7 +2128,7 @@ function bindAllEvents() {
   }
 
   // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
-  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed'].forEach((id) => {
+  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordExit', 'wordSpeedChips', 'displayEnglish'].forEach((id) => {
     safeOn(id, 'click', focusBtKeyCatcher);
   });
 

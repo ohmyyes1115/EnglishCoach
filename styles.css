@@ -42,6 +42,32 @@ body {
   box-shadow: 0 0 12px rgba(139, 92, 246, 0.45);
 }
 
+/* Word-by-word practice: the sentence as tappable words */
+.word-chip {
+  display: inline-block;
+  padding: 0.08rem 0.3rem;
+  margin: 0.08rem 0.06rem;
+  border-radius: 0.5rem;
+  border: 2px solid transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+/* inside the practice range */
+.word-chip-range {
+  background-color: rgba(16, 185, 129, 0.22);
+  border-color: rgba(52, 211, 153, 0.75);
+  color: #ffffff;
+}
+
+/* the word being heard alone while wandering */
+.word-chip-roam {
+  border-color: #fbbf24;
+  color: #fde68a;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.4);
+}
+
 /* Delete-pack button after the first tap: waiting for the confirming second tap */
 .btn-delete-armed {
   background-color: #e11d48 !important;

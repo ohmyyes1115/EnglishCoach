@@ -8,6 +8,7 @@ import {
   formatIdx,
   showGiantHud,
   stripLineNumber,
+  sanitizeWordTimes,
   MANUAL_ZH_SOURCE
 } from './state-storage.js';
 
@@ -266,7 +267,10 @@ const CUE_TONES = {
   hardOff: [988, 659],
   modeOn: [523, 659, 784],
   modeOff: [784, 659, 523],
-  denied: [311, 311]
+  denied: [311, 311],
+  // Word-by-word practice: the practice range was set
+  wordStart: [440, 660],
+  wordEnd: [660, 880]
 };
 const CUE_NOTE_SEC = 0.11;
 const CUE_NOTE_STEP_SEC = 0.14;
@@ -1142,6 +1146,7 @@ function writePackBackupInto(zip, pack) {
       aiGrammarNote: it.aiGrammarNote || '',
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
+      wordTimes: sanitizeWordTimes(it.wordTimes),
       durationSec: Number(it.durationSec) || 2.8,
       audioFile: null,
       audioMime: null
@@ -1606,6 +1611,7 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
       aiGrammarNote: asText(src.aiGrammarNote),
       wordNotes,
       hard: src.hard === true,
+      wordTimes: sanitizeWordTimes(src.wordTimes),
       audioDataUri,
       durationSec: Number(src.durationSec) > 0 ? Number(src.durationSec) : 2.8
     });

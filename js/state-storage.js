@@ -52,7 +52,12 @@ export const DEFAULT_KEYMAP = {
   copy:    { label: '複製本句英文並暫停', codes: ['KeyC'] },
   ai:      { label: 'AI 簡答翻譯與解析', codes: ['KeyE', 'KeyA'] },
   hard:    { label: '標記 / 取消難句', codes: ['KeyH'] },
-  hardOnly: { label: '只練難句 開 / 關', codes: ['KeyF'] }
+  hardOnly: { label: '只練難句 開 / 關', codes: ['KeyF'] },
+  // Word-by-word practice. While it runs, 上一句 / 下一句 move one word, 切換語速 speeds up and
+  // 回到這句開頭 returns to the practice range.
+  wordMode: { label: '逐字練習 開 / 關', codes: ['KeyW'] },
+  wordStart: { label: '逐字練習：設為起點', codes: ['BracketLeft'] },
+  wordEnd: { label: '逐字練習：設為終點', codes: ['BracketRight'] }
 };
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
@@ -285,6 +290,28 @@ export function isProtectedZh(item) {
     || Boolean(item && typeof item.zh === 'string' && item.zh.trim() && item.zhSource === MANUAL_ZH_SOURCE);
 }
 
+// item.wordTimes: where each word of the sentence begins and ends inside the sentence's own clip
+// (seconds), recognised once by Whisper for the word-by-word practice:
+// { v: 1, words: [{ w, s, e }], model }. Accepts that shape, a bare list, or Whisper's own
+// { word, start, end } entries. Returns a clean copy, or null when nothing usable is there.
+export function sanitizeWordTimes(raw) {
+  const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.words) ? raw.words : null);
+  if (!list) return null;
+  const words = [];
+  list.forEach((entry) => {
+    const w = String(entry?.w ?? entry?.word ?? '').trim();
+    const s = Number(entry?.s ?? entry?.start);
+    const e = Number(entry?.e ?? entry?.end);
+    if (!w || !Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e < s) return;
+    words.push({ w, s, e });
+  });
+  if (!words.length) return null;
+  words.sort((a, b) => a.s - b.s);
+  const out = { v: 1, words };
+  if (!Array.isArray(raw) && typeof raw.model === 'string' && raw.model) out.model = raw.model;
+  return out;
+}
+
 export function sanitizePackForIndexedDB(pack) {
   return {
     id: pack.id,
@@ -300,6 +327,7 @@ export function sanitizePackForIndexedDB(pack) {
       aiGrammarNote: it.aiGrammarNote || '',
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
+      wordTimes: sanitizeWordTimes(it.wordTimes),
       audioDataUri: it.audioDataUri || null,
       durationSec: Number(it.durationSec) || 2.8
     }))

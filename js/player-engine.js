@@ -60,6 +60,25 @@ let playerCallbacks = {
   onUpdatePlayPauseUI: () => {}
 };
 
+// Another practice mode (the word-by-word practice) can take over the transport actions while it
+// runs: previous, next, play / pause, speed, back to the start, and the system's media play / pause.
+// The interceptor gets the action's name and returns true when it handled it. Because the takeover
+// sits in the actions themselves, it covers every way in: on-screen buttons, keys, remote, car.
+let actionInterceptor = null;
+
+export function setPlayerActionInterceptor(fn) {
+  actionInterceptor = typeof fn === 'function' ? fn : null;
+}
+
+function interceptedByOtherMode(action) {
+  if (!actionInterceptor) return false;
+  try {
+    return actionInterceptor(action) === true;
+  } catch (e) {
+    return false;
+  }
+}
+
 export function registerPlayerCallbacks(cbs = {}) {
   if (typeof cbs.onRenderMainStage === 'function') {
     playerCallbacks.onRenderMainStage = cbs.onRenderMainStage;
@@ -108,12 +127,14 @@ function registerMediaSessionHandlers() {
       } catch (e) {}
     };
     safeSet('play', () => {
+      if (interceptedByOtherMode('mediaPlay')) return;
       if (!state.isPlaying) {
         const resumeFrom = state.pausedOffsetSec || 0;
         playCurrentSentenceClip(resumeFrom > 0.08, resumeFrom);
       }
     });
     safeSet('pause', () => {
+      if (interceptedByOtherMode('mediaPause')) return;
       if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('pause')) {
         pausePlaybackInPlace('控制中心暫停');
       }
@@ -964,6 +985,7 @@ function prevShouldRestartCurrentSentence() {
 }
 
 export function actionPrevSentence() {
+  if (interceptedByOtherMode('prev')) return;
   if (state.currentPack?.items?.length && prevShouldRestartCurrentSentence()) {
     restartCurrentSentence('馬上再按一次：上一句');
     return;
@@ -983,6 +1005,7 @@ export function actionPrevSentence() {
 
 // The key action "回到這句開頭" (still bindable in the key settings; the on-screen button is gone)
 export function actionRestartCurrentSentence() {
+  if (interceptedByOtherMode('restart')) return;
   restartCurrentSentence('');
 }
 
@@ -1007,6 +1030,7 @@ function restartCurrentSentence(hint) {
 }
 
 export function actionTogglePlayPause() {
+  if (interceptedByOtherMode('play')) return;
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) {
@@ -1024,6 +1048,7 @@ export function actionTogglePlayPause() {
 }
 
 export function actionNextSentence() {
+  if (interceptedByOtherMode('next')) return;
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
@@ -1038,6 +1063,7 @@ export function actionNextSentence() {
 }
 
 export function actionCycleSpeed() {
+  if (interceptedByOtherMode('speed')) return;
   unlockiOSAudioAndSpeechSynchronously();
   const prevSpeed = SPEED_STEPS[state.speedIndex] || 1.0;
   state.speedIndex = (state.speedIndex + 1) % SPEED_STEPS.length;

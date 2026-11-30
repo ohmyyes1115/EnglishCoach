@@ -50,6 +50,8 @@
   <audio id="masterAudio" playsinline preload="auto" class="hidden"></audio>
   <audio id="previewAudio" playsinline preload="auto" class="hidden"></audio>
   <audio id="keepAliveAudio" loop playsinline preload="auto" class="hidden"></audio>
+  <!-- The loop of the word-by-word practice: its own element, so the sentence player's listeners stay out of it -->
+  <audio id="wordAudio" loop playsinline preload="auto" class="hidden"></audio>
   <audio id="gptLiveRemoteAudio" autoplay playsinline class="hidden"></audio>
 
   <!-- Hidden Bluetooth HID Key Catcher for iOS Safari / Home Screen PWA -->
@@ -195,6 +197,9 @@
           <button id="btnToggleHardOnly" type="button" title="只播放標成難句的句子，其他句子跳過；再按一次恢復全部" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
             🎯 只練難句
           </button>
+          <button id="btnWordPractice" type="button" title="把這一句拆成一個一個字，慢速無限重播，再逐步加速到原速" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
+            🔬 逐字練習
+          </button>
           <button id="badgeAiParsed" type="button" title="此句已有 AI 解析快取，點擊直接展開 (0ms 免消耗額度)" class="hidden px-2.5 py-1 rounded-full bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/60 text-violet-200 font-sans font-bold transition">
             ✨ 已解析
           </button>
@@ -225,6 +230,23 @@
           載入教材中…
         </div>
         <div id="displayChinese" class="hidden text-base sm:text-xl font-bold text-sky-400/95 max-w-2xl"></div>
+        <!-- WORD-BY-WORD PRACTICE PANEL (shown while the practice runs) -->
+        <div id="wordPracticePanel" class="hidden w-full max-w-3xl bg-slate-950/90 border border-emerald-500/40 rounded-2xl p-3 space-y-2.5 text-left">
+          <div id="wordPracticeStatus" class="text-xs font-bold text-emerald-300"></div>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button id="btnWordSetStart" type="button" title="練習範圍改成目前這個字" class="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 font-bold transition">🎯 設為起點</button>
+            <button id="btnWordSetEnd" type="button" title="把練習範圍延伸到目前這個字" class="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 font-bold transition">↔️ 設為終點</button>
+            <button id="btnWordReturn" type="button" title="回到練習範圍並重新開始重播" class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/60 text-sky-200 font-bold transition">↩️ 回到練習範圍</button>
+            <button id="btnWordExit" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold transition ml-auto">✕ 結束</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="text-slate-400 font-bold">語速：</span>
+            <div id="wordSpeedChips" class="flex flex-wrap gap-1.5"></div>
+          </div>
+          <div class="text-[11px] text-slate-500 leading-relaxed">點任何一個字：只聽那個字，練習範圍不變。「設為起點」把練習範圍改成目前這個字；「設為終點」把範圍延伸到目前這個字。下方的上一個字／下一個字、播放、加速和遙控器的對應按鍵都可以用；「回到這句開頭」的按鍵在這裡是回到練習範圍。</div>
+          <div id="wordPracticeAsrNote" class="hidden text-[11px] text-amber-300/90">這一句的文字和辨識結果對不起來，這裡顯示的是辨識出來的字。</div>
+        </div>
+
         <div id="stageTapHint" class="hidden text-[11px] text-slate-500 font-medium">
           👆 點擊任一英文單字可原地暫停並查詢字義與發音 ｜ 點擊右上「💡 AI 簡答」解析整句
         </div>
@@ -315,7 +337,7 @@
       <button id="btnControlPrev" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-slate-800 hover:border-sky-500/50 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
         <span id="keyHintPrev" class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-400 truncate max-w-full">Left</span>
         <i class="fa-solid fa-backward-step text-xl sm:text-2xl text-sky-400 my-2"></i>
-        <span class="text-xs sm:text-sm font-black text-white text-center leading-tight">重聽<span class="text-slate-400 font-bold">・連按上一句</span></span>
+        <span id="labelControlPrev" class="text-xs sm:text-sm font-black text-white text-center leading-tight">重聽<span class="text-slate-400 font-bold">・連按上一句</span></span>
       </button>
 
       <!-- 2. Play / Pause (In-Place Pause & Long-Press Speed) -->
@@ -329,7 +351,7 @@
       <button id="btnControlNext" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-slate-800 hover:border-sky-500/50 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
         <span id="keyHintNext" class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-400 truncate max-w-full">Right</span>
         <i class="fa-solid fa-forward-step text-xl sm:text-2xl text-sky-400 my-2"></i>
-        <span class="text-xs sm:text-sm font-black text-white">下一句</span>
+        <span id="labelControlNext" class="text-xs sm:text-sm font-black text-white">下一句</span>
       </button>
 
       <!-- 4. Cycle Speed -->
