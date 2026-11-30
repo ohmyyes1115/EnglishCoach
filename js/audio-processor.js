@@ -239,6 +239,11 @@ export function unlockiOSAudioAndSpeechSynchronously() {
     // so it never collides with masterAudio on iOS Safari's single-channel audio policy
     if (ka && !ka.dataset.unlocked) {
       ka.dataset.unlocked = '1';
+      // This play() is the unlock itself, not Play pressed in Control Center: the keepAlive 'play'
+      // listener (player-engine.js) must not answer it by starting the current sentence. Without this
+      // mark, a first gesture that is not a play action (preview in the import workbench, tapping a
+      // word, changing the speed) started the current pack.
+      ka.dataset.unlockPlayUntil = String(Date.now() + 1500);
       const p = ka.play();
       if (p && p.then) {
         p.then(() => {

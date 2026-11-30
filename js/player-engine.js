@@ -884,6 +884,9 @@ export function setupWatchdogTimer() {
       ka.addEventListener('play', () => {
         if (state.isPlaying) return;
         if (Date.now() < ignoreKeepAlivePlayUntil) return;
+        // The one-time audio unlock plays this track by itself (unlockiOSAudioAndSpeechSynchronously,
+        // which also pauses it again): that is not the user asking for playback
+        if (Date.now() < Number(ka.dataset?.unlockPlayUntil || 0)) return;
         ignoreKeepAlivePauseUntil = Date.now() + 350;
         try { ka.pause(); } catch (e) {}
         if (state.currentPack && state.currentPack.items.length) {
