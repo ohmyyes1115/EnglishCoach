@@ -546,7 +546,20 @@
 
             <input id="inputZipOrMultiFiles" type="file" multiple accept=".zip,.mp3,.wav,.m4a,.txt,.json,.srt" class="w-full text-xs text-slate-300 file:mr-2 file:py-2 file:px-3.5 file:rounded-xl file:border-0 file:font-bold file:bg-sky-500 file:text-slate-950" />
 
-            <div id="zipImportStatus" class="text-xs text-slate-400 font-mono">尚未選擇檔案</div>
+            <div id="zipImportStatus" class="text-xs text-slate-400 font-mono whitespace-pre-line break-words">尚未選擇檔案</div>
+          </div>
+
+          <!-- Backup Of The Whole Library -->
+          <div class="bg-slate-950/90 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+            <div>
+              <div class="font-extrabold text-emerald-300 text-sm">備份整個教材庫</div>
+              <div class="text-[11px] text-slate-400">把這台裝置上所有自己的教材打包成一個 ZIP：含音檔、中譯、AI 筆記、難句標記和每份教材練到第幾句。不含內建範例、AI 金鑰和按鍵設定。</div>
+              <div class="text-[11px] text-emerald-300/90">換手機或重灌後，在上面「選擇檔案」選這個 ZIP 就會一次還原；裝置上已經有的教材會自動略過。</div>
+            </div>
+            <button id="btnExportAllPacks" type="button" class="px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-300 font-bold text-xs transition disabled:opacity-50">
+              📦 備份全部教材
+            </button>
+            <div id="libraryBackupStatus" class="text-xs text-slate-400 font-mono whitespace-pre-line break-words"></div>
           </div>
         </div>
       </div>

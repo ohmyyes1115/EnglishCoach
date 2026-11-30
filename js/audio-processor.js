@@ -902,15 +902,10 @@ function buildBackupFileName(packName) {
   return `${safe}_備份_${stamp}.zip`;
 }
 
-// Returns { file, fileName, sizeBytes, itemCount, skippedAudioCount }
-export async function buildPackBackupZip(pack, onProgress = () => {}) {
-  if (typeof window.JSZip === 'undefined') {
-    throw new Error('JSZip 元件未載入，請確認網路連線後重新整理頁面');
-  }
+// Writes one pack (its manifest plus one audio file per sentence) into `zip`: a JSZip, or one of
+// its folders when several packs share a ZIP. Returns { itemCount, skippedAudioCount }.
+function writePackBackupInto(zip, pack) {
   const items = Array.isArray(pack?.items) ? pack.items : [];
-  if (!items.length) throw new Error('這個教材包沒有任何句子');
-
-  const zip = new window.JSZip();
   const digits = Math.max(3, String(items.length).length);
   let skippedAudioCount = 0;
 
@@ -955,17 +950,380 @@ export async function buildPackBackupZip(pack, onProgress = () => {}) {
     items: manifestItems
   };
   zip.file(PACK_BACKUP_MANIFEST_NAME, JSON.stringify(manifest, null, 1));
+  return { itemCount: items.length, skippedAudioCount };
+}
 
-  const blob = await zip.generateAsync(
+function generateBackupZipBlob(zip, onProgress) {
+  return zip.generateAsync(
     { type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 3 } },
     (meta) => onProgress(Math.round(meta.percent || 0))
   );
-  const fileName = buildBackupFileName(pack.name);
+}
+
+async function generateBackupZipFile(zip, fileName, onProgress) {
+  const blob = await generateBackupZipBlob(zip, onProgress);
   let file = blob;
   try {
     file = new File([blob], fileName, { type: 'application/zip' });
   } catch (e) {}
-  return { file, fileName, sizeBytes: blob.size, itemCount: items.length, skippedAudioCount };
+  return { file, fileName, sizeBytes: blob.size };
+}
+
+// Returns { file, fileName, sizeBytes, itemCount, skippedAudioCount }
+export async function buildPackBackupZip(pack, onProgress = () => {}) {
+  if (typeof window.JSZip === 'undefined') {
+    throw new Error('JSZip 元件未載入，請確認網路連線後重新整理頁面');
+  }
+  if (!Array.isArray(pack?.items) || !pack.items.length) throw new Error('這個教材包沒有任何句子');
+
+  const zip = new window.JSZip();
+  const counts = writePackBackupInto(zip, pack);
+  const built = await generateBackupZipFile(zip, buildBackupFileName(pack.name), onProgress);
+  return { ...built, ...counts };
+}
+
+// ==========================================
+// LIBRARY BACKUP: EVERY PACK OF THIS DEVICE IN ONE ZIP, ONE PACK AT A TIME
+// ==========================================
+// Layout: library-backup.json plus one ordinary pack backup per pack (packs/001.zip, packs/002.zip...).
+// The built-in demo pack is left out: every installation has it already.
+//
+// The outer ZIP only stores those files (no second compression) and is written and read by the code
+// below instead of JSZip, for memory. JSZip builds, and loads, a whole ZIP in memory; on an older
+// phone a whole library does not fit a second time. Here one pack is packed at a time, each finished
+// piece is handed to the browser as a Blob, and the outer file is put together from those Blobs.
+// Restoring reads one pack's piece out of the file at a time, and stores it before reading the next.
+export const LIBRARY_BACKUP_MANIFEST_NAME = 'library-backup.json';
+const LIBRARY_BACKUP_FORMAT = 'car-shadowing-library-backup';
+const LIBRARY_BACKUP_FORMAT_VERSION = 1;
+const BUILT_IN_PACK_ID = 'default_pack';
+const ZIP_READ_CHUNK_BYTES = 4 * 1024 * 1024;
+
+// The packs a library backup would hold, in library order
+export function listPacksForLibraryBackup(packs) {
+  return (Array.isArray(packs) ? packs : []).filter(
+    (p) => p && p.id !== BUILT_IN_PACK_ID && Array.isArray(p.items) && p.items.length > 0
+  );
+}
+
+// Rough size of the audio the backup will hold (base64 text is 4/3 of the bytes), for showing in advance
+export function estimateLibraryBackupBytes(packs) {
+  let base64Chars = 0;
+  for (const pack of listPacksForLibraryBackup(packs)) {
+    for (const it of pack.items) {
+      const uri = typeof it?.audioDataUri === 'string' ? it.audioDataUri : '';
+      base64Chars += Math.max(0, uri.length - uri.indexOf(',') - 1);
+    }
+  }
+  return Math.round(base64Chars * 0.75);
+}
+
+function buildLibraryBackupFileName(packCount) {
+  const d = new Date();
+  const two = (n) => String(n).padStart(2, '0');
+  return `教材庫_備份_${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}_${packCount}份.zip`;
+}
+
+// ----- reading a File / Blob piece by piece (a typed array is accepted too) -----
+const fileByteLength = (source) => Number(source?.size ?? source?.byteLength) || 0;
+
+async function readFileBytes(source, start, end) {
+  if (typeof source.arrayBuffer === 'function' && typeof source.slice === 'function') {
+    return new Uint8Array(await source.slice(start, end).arrayBuffer());
+  }
+  const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
+  return bytes.subarray(start, end);
+}
+
+const viewOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+// ----- CRC-32, as the ZIP format requires for every stored file -----
+let crc32Table = null;
+function crc32Update(crc, bytes) {
+  if (!crc32Table) {
+    crc32Table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      crc32Table[n] = c >>> 0;
+    }
+  }
+  let c = crc;
+  for (let i = 0; i < bytes.length; i++) c = crc32Table[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return c;
+}
+
+async function crc32OfFile(source) {
+  const size = fileByteLength(source);
+  let crc = 0xFFFFFFFF;
+  for (let pos = 0; pos < size; pos += ZIP_READ_CHUNK_BYTES) {
+    crc = crc32Update(crc, await readFileBytes(source, pos, Math.min(size, pos + ZIP_READ_CHUNK_BYTES)));
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+// ----- writing a ZIP whose files are stored as they are -----
+// entries: [{ name, data: Blob | Uint8Array, size, crc }]. The result is a Blob made of the given
+// pieces, so nothing is copied through memory here.
+function buildStoredZipBlob(entries) {
+  const encoder = new TextEncoder();
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((Math.max(1980, now.getFullYear()) - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const parts = [];
+  const directory = [];
+  let offset = 0;
+  let directorySize = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = viewOf(local);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);       // version needed
+    lv.setUint16(6, 0x0800, true);   // names are UTF-8
+    lv.setUint16(8, 0, true);        // stored, not compressed
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, entry.crc, true);
+    lv.setUint32(18, entry.size, true);
+    lv.setUint32(22, entry.size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+
+    const central = new Uint8Array(46 + nameBytes.length);
+    const cv = viewOf(central);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, entry.crc, true);
+    cv.setUint32(20, entry.size, true);
+    cv.setUint32(24, entry.size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);  // where this file's local header starts
+    central.set(nameBytes, 46);
+
+    parts.push(local, entry.data);
+    directory.push(central);
+    offset += local.length + entry.size;
+    directorySize += central.length;
+  }
+  // The plain ZIP format holds 32-bit sizes; beyond that it would need the ZIP64 extension
+  if (offset + directorySize + 22 >= 0xFFFFFFFF || entries.length >= 0xFFFF) {
+    throw new Error('教材庫超過 4 GB，無法放進單一備份檔；請改用單份教材的匯出鍵分開備份');
+  }
+  const tail = new Uint8Array(22);
+  const tv = viewOf(tail);
+  tv.setUint32(0, 0x06054b50, true);
+  tv.setUint16(8, entries.length, true);
+  tv.setUint16(10, entries.length, true);
+  tv.setUint32(12, directorySize, true);
+  tv.setUint32(16, offset, true);
+  return new Blob([...parts, ...directory, tail], { type: 'application/zip' });
+}
+
+// ----- reading such a ZIP without loading it whole -----
+// Returns Map(name -> { method, size, localOffset }), or null when `source` is not a ZIP this reader handles
+async function readZipDirectory(source) {
+  const size = fileByteLength(source);
+  if (size < 22) return null;
+  const tailLength = Math.min(size, 22 + 0xFFFF);
+  const tail = await readFileBytes(source, size - tailLength, size);
+  const tv = viewOf(tail);
+  let at = -1;
+  for (let i = tail.length - 22; i >= 0; i--) {
+    if (tv.getUint32(i, true) === 0x06054b50) { at = i; break; }
+  }
+  if (at < 0) return null;
+  const count = tv.getUint16(at + 10, true);
+  const directorySize = tv.getUint32(at + 12, true);
+  const directoryOffset = tv.getUint32(at + 16, true);
+  if (count === 0xFFFF || directoryOffset === 0xFFFFFFFF || directoryOffset + directorySize > size) return null;
+
+  const bytes = await readFileBytes(source, directoryOffset, directoryOffset + directorySize);
+  const dv = viewOf(bytes);
+  const decoder = new TextDecoder();
+  const entries = new Map();
+  let p = 0;
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > bytes.length || dv.getUint32(p, true) !== 0x02014b50) return null;
+    const nameLength = dv.getUint16(p + 28, true);
+    const extraLength = dv.getUint16(p + 30, true);
+    const commentLength = dv.getUint16(p + 32, true);
+    entries.set(decoder.decode(bytes.subarray(p + 46, p + 46 + nameLength)), {
+      method: dv.getUint16(p + 10, true),
+      size: dv.getUint32(p + 20, true),
+      localOffset: dv.getUint32(p + 42, true)
+    });
+    p += 46 + nameLength + extraLength + commentLength;
+  }
+  return entries;
+}
+
+async function readStoredZipEntry(source, entry) {
+  const header = await readFileBytes(source, entry.localOffset, entry.localOffset + 30);
+  const hv = viewOf(header);
+  if (header.length < 30 || hv.getUint32(0, true) !== 0x04034b50) throw new Error('備份檔損毀：讀不到檔案內容');
+  const dataStart = entry.localOffset + 30 + hv.getUint16(26, true) + hv.getUint16(28, true);
+  if (dataStart + entry.size > fileByteLength(source)) throw new Error('備份檔不完整：檔案可能沒有傳完');
+  return readFileBytes(source, dataStart, dataStart + entry.size);
+}
+
+// A library backup as this app writes it: returns { readEntry(name) -> Uint8Array | null }, or null
+// for any other file (ordinary ZIPs, single-pack backups, a library backup re-compressed by another tool)
+async function openStoredLibraryBackup(source) {
+  let directory = null;
+  try {
+    directory = await readZipDirectory(source);
+  } catch (e) {
+    return null;
+  }
+  const manifest = directory?.get(LIBRARY_BACKUP_MANIFEST_NAME);
+  if (!manifest || manifest.method !== 0) return null;
+  return {
+    readEntry: async (name) => {
+      const entry = directory.get(name);
+      return entry && entry.method === 0 ? readStoredZipEntry(source, entry) : null;
+    }
+  };
+}
+
+// progressMap: { [packId]: index of the sentence the user was on }.
+// onProgress(percent, { packIndex, packCount, packName }).
+// Returns { file, fileName, sizeBytes, packCount, itemCount, skippedAudioCount }
+export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress = () => {}) {
+  if (typeof window.JSZip === 'undefined') {
+    throw new Error('JSZip 元件未載入，請確認網路連線後重新整理頁面');
+  }
+  const own = listPacksForLibraryBackup(packs);
+  if (!own.length) throw new Error('還沒有自己的教材可以備份（內建範例不會放進備份）');
+
+  const digits = Math.max(3, String(own.length).length);
+  const entries = [];
+  const manifestPacks = [];
+  let itemCount = 0;
+  let skippedAudioCount = 0;
+
+  for (let i = 0; i < own.length; i++) {
+    const pack = own[i];
+    const info = { packIndex: i + 1, packCount: own.length, packName: pack.name || '未命名教材' };
+    onProgress(Math.floor((i / own.length) * 100), info);
+    // One pack at a time: this JSZip and everything it holds can be freed before the next pack starts
+    const zip = new window.JSZip();
+    const counts = writePackBackupInto(zip, pack);
+    const blob = await generateBackupZipBlob(zip, (percent) => {
+      onProgress(Math.min(99, Math.floor(((i + percent / 100) / own.length) * 100)), info);
+    });
+    const name = `packs/${String(i + 1).padStart(digits, '0')}.zip`;
+    entries.push({ name, data: blob, size: blob.size, crc: await crc32OfFile(blob) });
+    itemCount += counts.itemCount;
+    skippedAudioCount += counts.skippedAudioCount;
+    manifestPacks.push({
+      file: name,
+      name: info.packName,
+      createdAt: Number(pack.createdAt) || null,
+      itemCount: counts.itemCount,
+      progressIndex: Math.max(0, Math.min(counts.itemCount - 1, Math.floor(Number(progressMap?.[pack.id]) || 0)))
+    });
+    // Gives the browser a turn to release this pack's working memory
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  const manifestBytes = new TextEncoder().encode(JSON.stringify({
+    format: LIBRARY_BACKUP_FORMAT,
+    formatVersion: LIBRARY_BACKUP_FORMAT_VERSION,
+    appVersion: APP_VERSION,
+    exportedAt: new Date().toISOString(),
+    packs: manifestPacks
+  }, null, 1));
+  entries.unshift({
+    name: LIBRARY_BACKUP_MANIFEST_NAME,
+    data: manifestBytes,
+    size: manifestBytes.length,
+    crc: (crc32Update(0xFFFFFFFF, manifestBytes) ^ 0xFFFFFFFF) >>> 0
+  });
+
+  const blob = buildStoredZipBlob(entries);
+  const fileName = buildLibraryBackupFileName(own.length);
+  let file = blob;
+  try {
+    file = new File([blob], fileName, { type: 'application/zip' });
+  } catch (e) {}
+  onProgress(100, { packIndex: own.length, packCount: own.length, packName: '' });
+  return { file, fileName, sizeBytes: blob.size, packCount: own.length, itemCount, skippedAudioCount };
+}
+
+// container: { readEntry(name) -> Uint8Array | null }.
+// storePack(pack, progressIndex) -> true when the pack was stored; false stops the restore (the device
+// refused it, usually because storage is full). Each pack is handed over as soon as it is read, so a
+// restore that is cut short keeps what it stored; packs already on the device (same name, creation
+// time and sentence count) are skipped, so running the same backup again carries on with the rest.
+// Without storePack the packs are collected in the result.
+// Returns null when the manifest is not a library backup's. Otherwise:
+// { restoredLibrary: true, totalInBackup, packs: [{ pack, progressIndex }], storedCount,
+//   skippedExisting: [name], failed: [{ name, reason }], notStoredFrom: name | '' }
+async function restoreLibraryBackup(container, onStatusUpdate, storePack) {
+  let manifest;
+  try {
+    const bytes = await container.readEntry(LIBRARY_BACKUP_MANIFEST_NAME);
+    manifest = JSON.parse(new TextDecoder().decode(bytes).replace(/^\uFEFF/, ''));
+  } catch (e) {
+    return null;
+  }
+  if (manifest?.format !== LIBRARY_BACKUP_FORMAT) return null;
+  if (Number(manifest.formatVersion) > LIBRARY_BACKUP_FORMAT_VERSION) {
+    throw new Error('這個備份是由較新版本的 App 匯出的，請先更新 App 再匯入');
+  }
+  const entries = Array.isArray(manifest.packs) ? manifest.packs : [];
+  if (!entries.length) throw new Error('備份檔裡沒有任何教材');
+
+  const result = { restoredLibrary: true, totalInBackup: entries.length, packs: [], storedCount: 0, skippedExisting: [], failed: [], notStoredFrom: '' };
+  const store = typeof storePack === 'function'
+    ? storePack
+    : async (pack, progressIndex) => { result.packs.push({ pack, progressIndex }); return true; };
+  const idStamp = Date.now();
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i] || {};
+    const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : `教材 ${i + 1}`;
+    const createdAt = Number(entry.createdAt) || null;
+    const onDevice = Array.isArray(state.packs) ? state.packs : [];
+    const alreadyHere = createdAt !== null && onDevice.some(
+      (p) => p && p.name === name && Number(p.createdAt) === createdAt && (p.items || []).length === Number(entry.itemCount)
+    );
+    if (alreadyHere) {
+      result.skippedExisting.push(name);
+      continue;
+    }
+    let pack = null;
+    try {
+      if (typeof entry.file !== 'string' || !/^packs\/\d+\.zip$/.test(entry.file)) throw new Error('備份檔裡的檔名不正確');
+      const prefix = `(${i + 1}/${entries.length}) ${name}：`;
+      onStatusUpdate(`${prefix}讀取中...`);
+      const bytes = await container.readEntry(entry.file);
+      if (!bytes) throw new Error('備份檔不完整：缺少這份教材的檔案');
+      const zip = await window.JSZip.loadAsync(bytes);
+      pack = await restorePackFromBackupZip(zip, (msg) => onStatusUpdate(`${prefix}${msg}`));
+      if (!pack) throw new Error('備份檔不完整：這份教材的內容無法辨識');
+      // restorePackFromBackupZip stamps the id with the clock; several packs restored in a row need distinct ids
+      pack.id = `pack_${idStamp}_${i + 1}`;
+    } catch (err) {
+      result.failed.push({ name, reason: err?.message || String(err) });
+      continue;
+    }
+    const progressIndex = Math.max(0, Math.min(pack.items.length - 1, Math.floor(Number(entry.progressIndex) || 0)));
+    onStatusUpdate(`(${i + 1}/${entries.length}) ${name}：存入裝置...`);
+    if (!(await store(pack, progressIndex))) {
+      result.notStoredFrom = name;
+      break;
+    }
+    result.storedCount += 1;
+  }
+  return result;
 }
 
 // Returns a restored pack when `zip` is one of our backups, or null when it is an ordinary audio ZIP
@@ -1025,7 +1383,8 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
   };
 }
 
-export async function importZipOrMultiFiles(fileList, packNameInput, onStatusUpdate = () => {}) {
+// options.storeLibraryPack(pack, progressIndex): see restoreLibraryBackup(); used for a backup of the whole library
+export async function importZipOrMultiFiles(fileList, packNameInput, onStatusUpdate = () => {}, options = {}) {
   const files = Array.from(fileList || []);
   if (!files.length) {
     throw new Error('請先選擇 ZIP 壓縮檔或多檔音訊');
@@ -1045,7 +1404,22 @@ export async function importZipOrMultiFiles(fileList, packNameInput, onStatusUpd
         inferredName = name.replace(/\.zip$/i, '');
       }
       onStatusUpdate(`📦 正在解壓縮 ${name}...`);
+      // A backup of the whole library is read piece by piece, never loaded whole (see restoreLibraryBackup)
+      const storedLibrary = await openStoredLibraryBackup(file);
+      if (storedLibrary) {
+        const library = await restoreLibraryBackup(storedLibrary, onStatusUpdate, options.storeLibraryPack);
+        if (library) return library;
+      }
       const zip = await window.JSZip.loadAsync(file);
+      // The same backup after another tool re-compressed it: readable, but only by loading it whole
+      if (zip.file(LIBRARY_BACKUP_MANIFEST_NAME)) {
+        const library = await restoreLibraryBackup(
+          { readEntry: async (entryName) => (zip.file(entryName) ? zip.file(entryName).async('uint8array') : null) },
+          onStatusUpdate,
+          options.storeLibraryPack
+        );
+        if (library) return library;
+      }
       // A backup exported by this app is restored exactly as it was, notes included
       const restored = await restorePackFromBackupZip(zip, onStatusUpdate);
       if (restored) return restored;

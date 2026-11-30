@@ -51,7 +51,10 @@ import {
   buildSplitPackFromVad,
   generateAndDownloadDemoZip,
   importZipOrMultiFiles,
-  buildPackBackupZip
+  buildPackBackupZip,
+  buildLibraryBackupZip,
+  listPacksForLibraryBackup,
+  estimateLibraryBackupBytes
 } from './audio-processor.js';
 
 import {
@@ -410,6 +413,68 @@ function refreshKeyHints() {
 // ==========================================
 // STORAGE PROTECTION STATUS
 // ==========================================
+// Assigned in bindAllEvents(); resets the "backup the whole library" card of the import workbench
+let refreshLibraryBackupCard = () => {};
+
+// Restoring a backup of the whole library. The packs arrive one at a time from importZipOrMultiFiles()
+// and each is stored before the next one is read, so the phone never holds the backup's packs twice
+// and a restore that is cut short keeps what it stored.
+function createLibraryRestoreSession() {
+  const stored = [];
+  let sentenceCount = 0;
+  return {
+    storedCount: () => stored.length,
+
+    // Stores one pack; false when the device refused it (storage full), which stops the restore
+    async storePack(pack, progressIndex) {
+      delete pack.restoredFromBackup;
+      const saved = await savePackToDB(pack);
+      if (!saved) return false;
+      state.packs.push(pack);
+      state.packProgressMap[pack.id] = progressIndex;
+      stored.push(pack);
+      sentenceCount += pack.items.length;
+      return true;
+    },
+
+    // Switches to the first restored pack, at the sentence it was left on. Does nothing when nothing was stored
+    activate() {
+      if (!stored.length) return;
+      state.currentPack = stored[0];
+      state.currentIndex = Number(state.packProgressMap[stored[0].id]) || 0;
+      state.repeatCountCurrent = 1;
+      state.pausedOffsetSec = 0;
+      savePrefsSync();
+    },
+
+    // `restored` is the result of importZipOrMultiFiles() for a library backup.
+    // Returns { restoredCount, hasProblem, statusText, hudIcon, hudTitle, hudSub }
+    describe(restored) {
+      const lines = [];
+      if (stored.length) lines.push(`✅ 已還原 ${stored.length} 份教材（共 ${sentenceCount} 句），含各教材的進度`);
+      if (restored.skippedExisting.length) lines.push(`⏭️ 略過 ${restored.skippedExisting.length} 份這台裝置已經有的：${restored.skippedExisting.join('、')}`);
+      if (restored.failed.length) lines.push(`❌ ${restored.failed.length} 份無法還原：${restored.failed.map((f) => `${f.name}（${f.reason}）`).join('、')}`);
+      if (restored.notStoredFrom) lines.push(`⚠️ 「${restored.notStoredFrom}」和排在它後面的教材沒有存進裝置（空間可能不足，詳見診斷紀錄）。清出空間後再匯入同一個備份檔，會從這裡接著還原`);
+      if (!lines.length) lines.push('備份檔裡沒有可以還原的教材');
+
+      const hasProblem = restored.failed.length > 0 || Boolean(restored.notStoredFrom);
+      let hudIcon = '♻️';
+      let hudTitle = `已還原 ${stored.length} 份教材`;
+      let hudSub = restored.skippedExisting.length ? `共 ${sentenceCount} 句；略過 ${restored.skippedExisting.length} 份已經有的` : `共 ${sentenceCount} 句`;
+      if (hasProblem) {
+        hudIcon = '⚠️';
+        hudTitle = stored.length ? `只還原了 ${stored.length} / ${restored.totalInBackup} 份` : '沒有還原任何教材';
+        hudSub = '原因列在匯入視窗裡';
+      } else if (!stored.length) {
+        hudIcon = 'ℹ️';
+        hudTitle = '沒有需要還原的教材';
+        hudSub = `備份裡的 ${restored.totalInBackup} 份這台裝置都已經有了`;
+      }
+      return { restoredCount: stored.length, hasProblem, statusText: lines.join('\n'), hudIcon, hudTitle, hudSub };
+    }
+  };
+}
+
 function renderStorageStatusLine() {
   const el = document.getElementById('storageStatusLine');
   if (!el) return;
@@ -803,25 +868,31 @@ function bindAllEvents() {
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
 
-  // Must start synchronously inside the tap handler: navigator.share() is refused otherwise
-  const deliverBackup = async (backup) => {
+  // Each export button has a slot: where its packed file is kept while waiting for a second tap,
+  // and what that button is called in the messages
+  const packBackupSlot = { setReady: (backup) => setReadyBackup(backup), buttonName: '綠色匯出鍵' };
+  const libraryBackupSlot = { setReady: (backup) => setReadyLibraryBackup(backup), buttonName: '綠色的「儲存備份檔」' };
+
+  // Must start synchronously inside the tap handler: navigator.share() is refused otherwise.
+  // Returns 'saved' or 'waiting' (packed, needs one more tap).
+  const deliverBackup = async (backup, slot = packBackupSlot) => {
     const sizeText = formatBytes(backup.sizeBytes);
     if (isAppleTouchDevice() && canShareBackupFile(backup.file)) {
       try {
         await navigator.share({ files: [backup.file] });
-        setReadyBackup(null);
+        slot.setReady(null);
         showGiantHud('📦', '備份已匯出', `${backup.fileName}（${sizeText}）`, 'border-emerald-400/90', 2500);
-        return;
+        return 'saved';
       } catch (err) {
         if (err?.name === 'AbortError') {
-          setReadyBackup(backup);
-          showGiantHud('📦', '尚未儲存備份', '已關閉分享選單；再按一次綠色匯出鍵可重新選擇', 'border-amber-400/90', 3000);
-          return;
+          slot.setReady(backup);
+          showGiantHud('📦', '尚未儲存備份', `已關閉分享選單；再按一次${slot.buttonName}可重新選擇`, 'border-amber-400/90', 3000);
+          return 'waiting';
         }
         if (err?.name === 'NotAllowedError') {
-          setReadyBackup(backup);
-          showGiantHud('📦', '備份已打包好', `再按一次綠色匯出鍵，選「儲存到檔案」（${sizeText}）`, 'border-emerald-400/90', 5000);
-          return;
+          slot.setReady(backup);
+          showGiantHud('📦', '備份已打包好', `再按一次${slot.buttonName}，選「儲存到檔案」（${sizeText}）`, 'border-emerald-400/90', 5000);
+          return 'waiting';
         }
         if (typeof window.logDiag === 'function') {
           window.logDiag('WARN', `分享選單無法開啟 (${err?.name || 'Error'})，改用下載連結匯出備份`);
@@ -829,8 +900,9 @@ function bindAllEvents() {
       }
     }
     downloadBackupViaLink(backup);
-    setReadyBackup(null);
+    slot.setReady(null);
     showGiantHud('⬇️', '已匯出備份 ZIP', `${backup.fileName}（${sizeText}）`, 'border-emerald-400/90', 2500);
+    return 'saved';
   };
 
   safeOn('btnExportPack', 'click', async () => {
@@ -863,6 +935,102 @@ function bindAllEvents() {
     } finally {
       isBuildingBackup = false;
       if (btnExportPack) btnExportPack.disabled = false;
+    }
+  });
+
+  // Backup of the whole library (import workbench, tab B). Same two-step delivery as above on iOS:
+  // packing takes longer than a tap allows, so the packed file waits for a second tap on the button.
+  const btnExportAllPacks = document.getElementById('btnExportAllPacks');
+  const libraryBackupStatusEl = document.getElementById('libraryBackupStatus');
+  let readyLibraryBackup = null;
+  let readyLibraryBackupTimerId = null;
+  let isBuildingLibraryBackup = false;
+  const setLibraryBackupStatus = (text) => {
+    if (libraryBackupStatusEl) libraryBackupStatusEl.textContent = text;
+  };
+
+  const renderLibraryBackupButton = () => {
+    if (!btnExportAllPacks) return;
+    btnExportAllPacks.classList.toggle('btn-export-ready', Boolean(readyLibraryBackup));
+    if (readyLibraryBackup) {
+      btnExportAllPacks.textContent = `✅ 儲存備份檔（${formatBytes(readyLibraryBackup.sizeBytes)}）`;
+      return;
+    }
+    const own = listPacksForLibraryBackup(state.packs);
+    btnExportAllPacks.textContent = own.length
+      ? `📦 備份全部教材（${own.length} 份，音檔約 ${formatBytes(estimateLibraryBackupBytes(state.packs))}）`
+      : '📦 備份全部教材（還沒有自己的教材）';
+  };
+
+  const setReadyLibraryBackup = (backup) => {
+    readyLibraryBackup = backup;
+    if (readyLibraryBackupTimerId) clearTimeout(readyLibraryBackupTimerId);
+    // The packed copy holds the whole library in memory a second time: drop it after 5 minutes
+    readyLibraryBackupTimerId = backup
+      ? setTimeout(() => {
+        setReadyLibraryBackup(null);
+        setLibraryBackupStatus('打包好的備份放太久，已清掉；需要時請再按一次備份。');
+      }, 300000)
+      : null;
+    renderLibraryBackupButton();
+  };
+
+  // Called when the import workbench opens: the library may have changed since the last time
+  refreshLibraryBackupCard = () => {
+    if (isBuildingLibraryBackup) return;
+    setReadyLibraryBackup(null);
+    setLibraryBackupStatus('');
+  };
+
+  safeOn('btnExportAllPacks', 'click', async () => {
+    focusBtKeyCatcher();
+    if (isBuildingLibraryBackup) return;
+    if (readyLibraryBackup) {
+      const packed = readyLibraryBackup;
+      const outcome = await deliverBackup(packed, libraryBackupSlot);
+      if (outcome === 'saved') setLibraryBackupStatus(`✅ 已匯出 ${packed.fileName}`);
+      return;
+    }
+    const own = listPacksForLibraryBackup(state.packs);
+    if (!own.length) {
+      setLibraryBackupStatus('還沒有自己的教材可以備份（內建範例不會放進備份）。');
+      showGiantHud('ℹ️', '還沒有自己的教材', '內建範例不會放進備份', 'border-sky-400/90');
+      return;
+    }
+    isBuildingLibraryBackup = true;
+    if (btnExportAllPacks) btnExportAllPacks.disabled = true;
+    setLibraryBackupStatus(`正在打包 ${own.length} 份教材，一次處理一份…（請不要關閉畫面）`);
+    try {
+      // The pack being practised saves its position only on certain actions; take the live one
+      const progressMap = { ...state.packProgressMap };
+      if (state.currentPack) progressMap[state.currentPack.id] = state.currentIndex;
+      const built = await buildLibraryBackupZip(state.packs, progressMap, (percent, info) => {
+        setLibraryBackupStatus(info.packName
+          ? `正在打包 (${info.packIndex}/${info.packCount}) ${info.packName}… 整體 ${percent}%（請不要關閉畫面）`
+          : `正在收尾… ${percent}%`);
+      });
+      if (built.skippedAudioCount > 0 && typeof window.logDiag === 'function') {
+        window.logDiag('WARN', `備份全部教材時有 ${built.skippedAudioCount} 句的音檔格式無法寫入 ZIP，已略過音檔（文字仍保留）`);
+      }
+      const summary = `${built.packCount} 份教材、共 ${built.itemCount} 句，${formatBytes(built.sizeBytes)}`
+        + (built.skippedAudioCount > 0 ? `\n⚠️ 有 ${built.skippedAudioCount} 句的音檔無法寫入，只備份了文字` : '');
+      const outcome = await deliverBackup(
+        { file: built.file, fileName: built.fileName, sizeBytes: built.sizeBytes },
+        libraryBackupSlot
+      );
+      setLibraryBackupStatus(outcome === 'saved'
+        ? `✅ 已匯出 ${built.fileName}\n${summary}`
+        : `已打包好：${summary}\n請再按一次綠色的「儲存備份檔」，選「儲存到檔案」。`);
+    } catch (err) {
+      if (typeof window.logDiag === 'function') {
+        window.logDiag('ERROR', `備份全部教材失敗：${err?.message || err}`);
+      }
+      setLibraryBackupStatus(`❌ 備份失敗：${err?.message || '請稍後再試'}`);
+      showGiantHud('❌', '備份全部教材失敗', err?.message || '請稍後再試', 'border-rose-400/90', 4000);
+    } finally {
+      isBuildingLibraryBackup = false;
+      if (btnExportAllPacks) btnExportAllPacks.disabled = false;
+      renderLibraryBackupButton();
     }
   });
 
@@ -1740,6 +1908,7 @@ function bindAllEvents() {
     modalImport?.classList.remove('hidden');
     renderStorageStatusLine();
     refreshStorageUsage().then(renderStorageStatusLine);
+    refreshLibraryBackupCard();
     // Asked again on every open: the keys or the providers' model lists may have changed since
     loadAutoTranslateEngines();
   });
@@ -1998,11 +2167,28 @@ function bindAllEvents() {
     }
 
     if (btnConfirm) btnConfirm.disabled = true;
+    // Only used when the file turns out to be a backup of the whole library
+    const librarySession = createLibraryRestoreSession();
     try {
       const packName = document.getElementById('inputZipPackName')?.value || 'ZIP_匯入教材';
       const newPack = await importZipOrMultiFiles(files, packName, (msg) => {
         if (statusEl) statusEl.textContent = msg;
-      });
+      }, { storeLibraryPack: librarySession.storePack });
+      if (newPack.restoredLibrary) {
+        // A backup of the whole library: its packs were stored one by one while it was read
+        librarySession.activate();
+        const outcome = librarySession.describe(newPack);
+        if (statusEl) statusEl.textContent = outcome.statusText;
+        if (fileInput) fileInput.value = '';
+        if (outcome.restoredCount > 0) {
+          renderMainStage();
+          refreshLibraryBackupCard();
+          ensureStorageProtection();
+        }
+        if (outcome.restoredCount > 0 && !outcome.hasProblem) modalImport?.classList.add('hidden');
+        showGiantHud(outcome.hudIcon, outcome.hudTitle, outcome.hudSub, outcome.hasProblem ? 'border-amber-400/90' : 'border-emerald-400/90', outcome.hasProblem ? 5000 : 2500);
+        return;
+      }
       const wasRestored = Boolean(newPack.restoredFromBackup);
       delete newPack.restoredFromBackup;
       const saved = await savePackToDB(newPack);
@@ -2032,7 +2218,17 @@ function bindAllEvents() {
         showPackSaveFailedHud();
       }
     } catch (err) {
-      if (statusEl) statusEl.textContent = `❌ 匯入失敗：${err.message}`;
+      // A library restore that broke off midway keeps the packs it had already stored
+      const keptCount = librarySession.storedCount();
+      if (keptCount > 0) {
+        librarySession.activate();
+        renderMainStage();
+        refreshLibraryBackupCard();
+      }
+      if (statusEl) {
+        statusEl.textContent = `❌ 匯入失敗：${err.message}`
+          + (keptCount > 0 ? `\n中斷前已還原 ${keptCount} 份教材；再匯入同一個備份檔會從中斷的地方接著還原` : '');
+      }
       showGiantHud('❌', '匯入失敗', err.message || '請檢查檔案格式', 'border-rose-400/90');
     } finally {
       if (btnConfirm) btnConfirm.disabled = false;
