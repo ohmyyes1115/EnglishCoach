@@ -9,6 +9,11 @@ body {
   touch-action: manipulation;
 }
 
+/* The docked control buttons: hide the page that scrolls behind the strip under them */
+.control-dock {
+  box-shadow: 0 1.5rem 0 0 #020617;
+}
+
 .font-mono {
   font-family: 'JetBrains Mono', monospace;
 }

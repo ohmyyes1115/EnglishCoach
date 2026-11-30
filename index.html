@@ -126,7 +126,7 @@
   </header>
 
   <!-- MAIN CONTENT CONTAINER -->
-  <main class="w-full max-w-4xl mx-auto flex-1 flex flex-col justify-between gap-2.5 my-2.5">
+  <main class="w-full max-w-4xl mx-auto flex-1 flex flex-col justify-between gap-2.5 mt-2.5">
 
     <!-- 4 STATUS CARDS -->
     <section class="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
@@ -308,8 +308,14 @@
       </div>
     </section>
 
+  </main>
+
+  <!-- CONTROL DOCK: stays at the bottom of the screen whatever the height of the content above, so that
+       the buttons are always under the same spot (the sentence card changes height with every sentence).
+       The bottom offset equals the body's bottom padding: docked and at the end of the page look the same. -->
+  <div id="controlDock" class="control-dock w-full max-w-4xl mx-auto sticky bottom-2.5 sm:bottom-4 z-30 bg-slate-950 pt-2.5 shrink-0">
     <!-- 4 BLIND-CONTROL GIANT BUTTONS -->
-    <section class="grid grid-cols-4 gap-1.5 sm:gap-2.5 shrink-0">
+    <section class="grid grid-cols-4 gap-1.5 sm:gap-2.5">
       <!-- 1. This sentence again; pressed again right away: the sentence before -->
       <button id="btnControlPrev" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-slate-800 hover:border-sky-500/50 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
         <span id="keyHintPrev" class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-400 truncate max-w-full">Left</span>
@@ -338,7 +344,7 @@
         <span id="btnSpeedLabel" class="text-xs sm:text-sm font-black text-amber-300 text-center leading-tight">1.00x 語速</span>
       </button>
     </section>
-  </main>
+  </div>
 
   <!-- MODAL 1: IMPORT & SMART VAD AUDIO SPLITTER WORKBENCH -->
   <div id="modalImport" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
