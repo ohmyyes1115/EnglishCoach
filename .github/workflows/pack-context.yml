@@ -1,0 +1,40 @@
+name: Pack Context for AI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'styles.css'
+      - 'js/**'
+      - 'scripts/pack-context.mjs'
+      - '.github/workflows/pack-context.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run syntax check and build context.txt
+        run: node scripts/pack-context.mjs
+
+      - name: Upload context.txt to fixed Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view context-latest >/dev/null 2>&1; then
+            gh release upload context-latest context.txt --clobber
+          else
+            gh release create context-latest context.txt \
+              --title "Latest AI Context" \
+              --notes "Auto-generated on push"
+          fi
