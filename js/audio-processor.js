@@ -510,21 +510,32 @@ export function removeSubtitleLineText(text, idx) {
 //   'asr'      the app cut exactly where Whisper put the end (the next sentence starts right there)
 //   'earlier'  the app cut before Whisper's end (Whisper's own times for two sentences overlapped)
 //   'pause'    the app moved the end to a pause it found in the sound level (alignVadCutsToPauses)
-// soundAtEnd: the level just before and just after the cut are both above the speech threshold, so the
-// cut landed on sound rather than in a pause. A hint only: steady background noise can trigger it.
+// endIssue says whether the end sits in a real pause:
+//   'sound'    there is sound right at the cut
+//   'short'    the cut is in a quiet spot too brief to be a pause between sentences (quietMs long):
+//              typically the closure of a t / k / d inside the last word
+//   ''         the cut is in a pause of at least REAL_PAUSE_MIN_FRAMES, or at the end of the audio
+// A hint only: steady background noise reads as sound, and a soft s / f under the speech threshold
+// reads as part of the pause.
 const ASR_SAME_TIME_SEC = 0.005;
-const CUT_LEVEL_FRAMES = 4; // 40 ms on each side of the cut
+const REAL_PAUSE_MIN_FRAMES = 15; // 150 ms: longer than the closure of a stop consonant
 
-function isSoundAtCut(envDb, thresholdDb, sec) {
-  const frame = Math.round(sec * 100);
-  if (frame - CUT_LEVEL_FRAMES < 0 || frame + CUT_LEVEL_FRAMES > envDb.length) return false;
-  let before = 0;
-  let after = 0;
-  for (let k = 1; k <= CUT_LEVEL_FRAMES; k++) {
-    before += envDb[frame - k];
-    after += envDb[frame + k - 1];
-  }
-  return before / CUT_LEVEL_FRAMES >= thresholdDb && after / CUT_LEVEL_FRAMES >= thresholdDb;
+// The quiet stretch a cut sits in, as frames { start, end } (end exclusive); null when the cut is on sound
+function quietRunAtCut(envDb, thresholdDb, sec) {
+  const frame = Math.round(sec * 100); // the cut lies between frame - 1 and frame
+  let at = -1;
+  if (frame >= 0 && frame < envDb.length && envDb[frame] < thresholdDb) at = frame;
+  else if (frame - 1 >= 0 && frame - 1 < envDb.length && envDb[frame - 1] < thresholdDb) at = frame - 1;
+  if (at < 0) return null;
+  let start = at;
+  while (start > 0 && envDb[start - 1] < thresholdDb) start -= 1;
+  let end = at + 1;
+  while (end < envDb.length && envDb[end] < thresholdDb) end += 1;
+  return { start, end };
+}
+
+function isRealPause(run, envDb) {
+  return Boolean(run) && (run.end - run.start >= REAL_PAUSE_MIN_FRAMES || run.end >= envDb.length);
 }
 
 export function diagnoseVadCuts(segs = state.vadSegments || [], envDb = state.vadEnvelopeDb) {
@@ -536,11 +547,18 @@ export function diagnoseVadCuts(segs = state.vadSegments || [], envDb = state.va
     if (seg.endAtPause) endSource = 'pause';
     else if (endDeltaSec > ASR_SAME_TIME_SEC) endSource = 'padded';
     else if (endDeltaSec < -ASR_SAME_TIME_SEC) endSource = 'earlier';
-    return {
-      endSource,
-      endDeltaMs: Math.round(endDeltaSec * 1000),
-      soundAtEnd: thresholdDb !== null && isSoundAtCut(envDb, thresholdDb, seg.endSec)
-    };
+
+    let endIssue = '';
+    let quietMs = 0;
+    if (thresholdDb !== null && Math.round(seg.endSec * 100) < envDb.length) {
+      const run = quietRunAtCut(envDb, thresholdDb, seg.endSec);
+      if (!run) endIssue = 'sound';
+      else if (!isRealPause(run, envDb)) {
+        endIssue = 'short';
+        quietMs = (run.end - run.start) * 10;
+      }
+    }
+    return { endSource, endDeltaMs: Math.round(endDeltaSec * 1000), endIssue, quietMs };
   });
 }
 
@@ -549,7 +567,10 @@ function describeCutRowText(seg, cut) {
   if (cut.endSource === 'padded') endText = `結尾 App 比 Whisper 多留 ${cut.endDeltaMs} 毫秒`;
   else if (cut.endSource === 'earlier') endText = `⚠️ 結尾 App 比 Whisper 早 ${-cut.endDeltaMs} 毫秒`;
   else if (cut.endSource === 'pause') endText = `結尾 App 移到停頓處（比 Whisper ${cut.endDeltaMs >= 0 ? '晚' : '早'} ${Math.abs(cut.endDeltaMs)} 毫秒）`;
-  return `Whisper ${seg.asrStartSec.toFixed(2)}–${seg.asrEndSec.toFixed(2)}s → App ${seg.startSec.toFixed(2)}–${seg.endSec.toFixed(2)}s｜${endText}${cut.soundAtEnd ? '｜⚠️ 切點上有聲音' : ''}`;
+  let issueText = '';
+  if (cut.endIssue === 'sound') issueText = '｜⚠️ 切點上有聲音';
+  else if (cut.endIssue === 'short') issueText = `｜⚠️ 切點在很短的無聲處（${cut.quietMs} 毫秒），可能切在單字中間`;
+  return `Whisper ${seg.asrStartSec.toFixed(2)}–${seg.asrEndSec.toFixed(2)}s → App ${seg.startSec.toFixed(2)}–${seg.endSec.toFixed(2)}s｜${endText}${issueText}`;
 }
 
 // One line over the list; '' when no segment carries Whisper's times
@@ -558,27 +579,31 @@ export function describeVadCutSummaryText(segs = state.vadSegments || [], envDb 
   const known = cuts.filter(Boolean);
   if (!known.length) return '';
   const count = (source) => known.filter((cut) => cut.endSource === source).length;
-  const onSound = cuts.map((cut, idx) => (cut?.soundAtEnd ? `#${formatIdx(idx + 1)}` : '')).filter(Boolean);
-  return `🔎 切點檢查：${known.length} 句有 Whisper 的時間｜結尾 App 移到停頓處的 ${count('pause')} 句、多留的 ${count('padded')} 句、切在 Whisper 時間上的 ${count('asr')} 句、App 比 Whisper 早的 ${count('earlier')} 句｜切點上有聲音：${onSound.length ? onSound.join('、') : '沒有'}`;
+  const notInPause = cuts.map((cut, idx) => (cut?.endIssue ? `#${formatIdx(idx + 1)}` : '')).filter(Boolean);
+  return `🔎 切點檢查：${known.length} 句有 Whisper 的時間｜結尾 App 移到停頓處的 ${count('pause')} 句、多留的 ${count('padded')} 句、切在 Whisper 時間上的 ${count('asr')} 句、App 比 Whisper 早的 ${count('earlier')} 句｜切點不在停頓裡：${notInPause.length ? notInPause.join('、') : '沒有'}`;
 }
 
-// ---- Moving cuts that landed on sound to the pause next to them ----
+// ---- Moving sentence ends to the pause they belong to ----
 // Whisper's sentence times are often a few tenths of a second early, so a cut made on them clips the
 // end of a sentence (and hands the clipped part to the next one). The sound level shows where the
-// speaker really paused:
-//  - two sentences that touch, with the cut on sound: the cut moves to the longest pause within reach
-//    (at most 0.4 s back / 0.8 s ahead, and never past the middle of either sentence). The sentence
-//    before keeps a little of the pause after it, the one after starts a little before its first sound.
-//  - a sentence followed by a gap (or the last one), whose end is on sound: the end moves ahead to the
-//    first pause, without touching the next sentence.
-// A cut with no pause within reach (continuous speech, background music) is left where it was.
-const PAUSE_MIN_FRAMES = 6;        // 60 ms under the speech threshold counts as a pause
+// speaker really paused. For every sentence end:
+//  1. Which pause: the one the cut already sits in, when that is a real pause (REAL_PAUSE_MIN_FRAMES);
+//     otherwise the longest pause within reach. A cut on sound, or in the brief closure of a t / k / d
+//     inside the last word, is thereby moved to the pause after the word.
+//     Reach, two sentences that touch: 0.4 s back / 0.8 s ahead, never past the middle of either one.
+//     Reach, a sentence followed by a gap (or the last one): ahead only, up to the next sentence.
+//  2. Where in that pause: the sentence keeps the first PAUSE_TAIL_KEEP_SEC of it (a soft final s / f /
+//     x can lie under the speech threshold and read as pause), and a touching next sentence starts
+//     PAUSE_HEAD_KEEP_SEC before its first sound. A cut already between those two points is left alone.
+// With no pause within reach (continuous speech, background music) the cut stays where it was.
+const PAUSE_MIN_FRAMES = 6;        // 60 ms under the speech threshold is a candidate pause
 const PAUSE_REACH_BACK_SEC = 0.4;
 const PAUSE_REACH_AHEAD_SEC = 0.8;
-const PAUSE_TAIL_KEEP_SEC = 0.12;  // of the pause, kept after the sentence that ends there
+const PAUSE_TAIL_KEEP_SEC = 0.3;   // of the pause, kept after the sentence that ends there
 const PAUSE_HEAD_KEEP_SEC = 0.08;  // kept before the sentence that starts there
 const CUT_TOUCHING_SEC = 0.02;
 const CUT_MIN_SENTENCE_SEC = 0.2;
+const CUT_SAME_SEC = 1e-6;
 
 // Runs of quiet frames that overlap [fromFrame, toFrame], each given in full: { start, end } (end exclusive)
 function findPauseRuns(envDb, thresholdDb, fromFrame, toFrame) {
@@ -600,7 +625,21 @@ function findPauseRuns(envDb, thresholdDb, fromFrame, toFrame) {
   return runs;
 }
 
-// Returns the number of cuts moved. One undo step puts all of them back.
+// The pause a cut belongs to (step 1 above), or null
+function pickPauseForCut(envDb, thresholdDb, cutSec, fromSec, toSec) {
+  const own = quietRunAtCut(envDb, thresholdDb, cutSec);
+  if (isRealPause(own, envDb)) return own;
+  const distance = (run) => Math.min(Math.abs(run.start * 0.01 - cutSec), Math.abs(run.end * 0.01 - cutSec));
+  let best = null;
+  findPauseRuns(envDb, thresholdDb, Math.ceil(fromSec * 100), Math.floor(toSec * 100)).forEach((run) => {
+    const longer = best && run.end - run.start > best.end - best.start;
+    const sameButNearer = best && run.end - run.start === best.end - best.start && distance(run) < distance(best);
+    if (!best || longer || sameButNearer) best = run;
+  });
+  return best;
+}
+
+// Returns the number of sentence ends moved. One undo step puts all of them back.
 export function alignVadCutsToPauses(segs = state.vadSegments || [], envDb = state.vadEnvelopeDb) {
   if (!envDb || !envDb.length || !segs.length) return 0;
   const thresholdDb = estimateSpeechTrimThresholdDb(envDb);
@@ -611,37 +650,29 @@ export function alignVadCutsToPauses(segs = state.vadSegments || [], envDb = sta
   for (let i = 0; i < work.length; i++) {
     const cur = work[i];
     const next = work[i + 1] || null;
-    if (!isSoundAtCut(envDb, thresholdDb, cur.endSec)) continue;
+    const cutSec = cur.endSec;
 
-    if (next && Math.abs(next.startSec - cur.endSec) < CUT_TOUCHING_SEC) {
-      const cutSec = cur.endSec;
+    if (next && Math.abs(next.startSec - cutSec) < CUT_TOUCHING_SEC) {
       const back = Math.min(PAUSE_REACH_BACK_SEC, (cur.endSec - cur.startSec) / 2);
       const ahead = Math.min(PAUSE_REACH_AHEAD_SEC, (next.endSec - next.startSec) / 2);
-      const runs = findPauseRuns(envDb, thresholdDb, Math.ceil((cutSec - back) * 100), Math.floor((cutSec + ahead) * 100));
-      const distance = (run) => Math.min(Math.abs(run.start * 0.01 - cutSec), Math.abs(run.end * 0.01 - cutSec));
-      let best = null;
-      runs.forEach((run) => {
-        const longer = best && run.end - run.start > best.end - best.start;
-        const sameButNearer = best && run.end - run.start === best.end - best.start && distance(run) < distance(best);
-        if (!best || longer || sameButNearer) best = run;
-      });
-      if (!best) continue;
-      const pauseSec = (best.end - best.start) * 0.01;
-      const newEnd = best.start * 0.01 + Math.min(PAUSE_TAIL_KEEP_SEC, pauseSec * 0.6);
-      const newNextStart = best.end * 0.01 - Math.min(PAUSE_HEAD_KEEP_SEC, pauseSec * 0.4);
-      if (newEnd < cur.startSec + CUT_MIN_SENTENCE_SEC || newNextStart > next.endSec - CUT_MIN_SENTENCE_SEC || newNextStart < newEnd - 1e-9) continue;
+      const pause = pickPauseForCut(envDb, thresholdDb, cutSec, cutSec - back, cutSec + ahead);
+      if (!pause) continue;
+      const pauseSec = (pause.end - pause.start) * 0.01;
+      const newEnd = pause.start * 0.01 + Math.min(PAUSE_TAIL_KEEP_SEC, pauseSec * 0.6);
+      const newNextStart = Math.max(newEnd, pause.end * 0.01 - Math.min(PAUSE_HEAD_KEEP_SEC, pauseSec * 0.4));
+      if (cutSec >= newEnd - CUT_SAME_SEC && cutSec <= newNextStart + CUT_SAME_SEC) continue;
+      if (newEnd < cur.startSec + CUT_MIN_SENTENCE_SEC || newNextStart > next.endSec - CUT_MIN_SENTENCE_SEC) continue;
       cur.endSec = newEnd;
       cur.endAtPause = true;
-      next.startSec = Math.max(newEnd, newNextStart);
+      next.startSec = newNextStart;
       moved += 1;
     } else {
       const limitSec = next ? next.startSec : totalSec;
-      const reachSec = Math.min(limitSec, cur.endSec + PAUSE_REACH_AHEAD_SEC);
-      const run = findPauseRuns(envDb, thresholdDb, Math.round(cur.endSec * 100), Math.floor(reachSec * 100))[0];
-      if (!run) continue;
-      const pauseSec = (run.end - run.start) * 0.01;
-      const newEnd = Math.min(limitSec, run.start * 0.01 + Math.min(PAUSE_TAIL_KEEP_SEC, pauseSec * 0.6));
-      if (newEnd <= cur.endSec) continue;
+      const pause = pickPauseForCut(envDb, thresholdDb, cutSec, cutSec, Math.min(limitSec, cutSec + PAUSE_REACH_AHEAD_SEC));
+      if (!pause) continue;
+      const pauseSec = (pause.end - pause.start) * 0.01;
+      const newEnd = Math.min(limitSec, pause.start * 0.01 + Math.min(PAUSE_TAIL_KEEP_SEC, pauseSec * 0.6));
+      if (newEnd <= cutSec + CUT_SAME_SEC) continue;
       cur.endSec = newEnd;
       cur.endAtPause = true;
       moved += 1;
@@ -649,7 +680,7 @@ export function alignVadCutsToPauses(segs = state.vadSegments || [], envDb = sta
   }
 
   if (moved > 0) {
-    pushVadUndoStep(`切點移到停頓處（${moved} 處）`);
+    pushVadUndoStep(`句尾移到停頓處（${moved} 句）`);
     work.forEach((seg, i) => Object.assign(segs[i], seg));
   }
   return moved;
@@ -766,7 +797,7 @@ export function renderVadChunkListUI() {
         <div class="text-xs font-bold ${sub ? 'text-white' : 'text-amber-300'} truncate">
           ${sub ? escapeHtml(sub.en) : '⚠️ 多出的聲音（沒有對應的字幕，可合併或刪除）'}
         </div>
-        ${cuts[idx] ? `<div class="font-mono text-[10px] ${cuts[idx].soundAtEnd || cuts[idx].endSource === 'earlier' ? 'text-amber-300/90' : 'text-slate-500'}">${escapeHtml(describeCutRowText(seg, cuts[idx]))}</div>` : ''}
+        ${cuts[idx] ? `<div class="font-mono text-[10px] ${cuts[idx].endIssue || cuts[idx].endSource === 'earlier' ? 'text-amber-300/90' : 'text-slate-500'}">${escapeHtml(describeCutRowText(seg, cuts[idx]))}</div>` : ''}
       </div>
       <div class="flex flex-wrap items-center gap-1.5 shrink-0">
         <button type="button" data-act="play" data-idx="${idx}" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-300 font-bold text-[11px]">▶ 試聽</button>
