@@ -53,6 +53,7 @@ import {
   refreshVadWorkbenchPreview,
   renderVadChunkListUI,
   describeVadCutSummaryText,
+  alignVadCutsToPauses,
   undoLastVadEdit,
   clearVadEditUndo,
   drawVadWaveformCanvas,
@@ -2092,6 +2093,9 @@ function bindAllEvents() {
       if (statusEl) statusEl.textContent = transcribeDoneText + monthSpendLine();
       if (result.segments && result.segments.length > 0) {
         state.vadSegments = result.segments;
+        // Whisper's sentence times tend to be a little early: cuts that landed on sound move to the pause
+        // next to them ("↩ 復原上一步" puts Whisper's own cuts back)
+        alignVadCutsToPauses();
         renderVadChunkListUI();
         drawVadWaveformCanvas();
         // Kept in the diagnostics log too, so that two transcriptions of the same audio can be compared
