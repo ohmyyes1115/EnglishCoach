@@ -114,12 +114,12 @@ function registerMediaSessionHandlers() {
       }
     });
     safeSet('pause', () => {
-      if (state.isPlaying) {
+      if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('pause')) {
         pausePlaybackInPlace('控制中心暫停');
       }
     });
     safeSet('stop', () => {
-      if (state.isPlaying) {
+      if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('stop')) {
         pausePlaybackInPlace('系統停止');
       }
     });
@@ -400,6 +400,25 @@ function speakChineseThen(text, onDone) {
     else if (!started && elapsedMs > ZH_SPEAK_START_TIMEOUT_MS) finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
     else if (elapsedMs > maxMs) finish('內建語音唸太久沒有結束，已中止這一句的中文');
   }, ZH_SPEAK_POLL_MS);
+}
+
+// iOS sends the page a media "pause" command the moment the built-in voice starts speaking (seen on an
+// iPhone: status "控制中心暫停" one syllable into the reading, with no audio element playing). It arrives
+// exactly like the pause button of the Control Center, so it cannot be told apart by itself: the first
+// pause / stop command during each reading is taken as the system's own and ignored, a second one is
+// the user's and pauses as usual. Returns true when the command was ignored.
+let systemPauseDuringSpeechLogged = false;
+function absorbSystemPauseDuringGapSpeech(action) {
+  const session = gapSpeech;
+  if (!session || session.systemPauseAbsorbed) return false;
+  session.systemPauseAbsorbed = true;
+  // The system now believes the page is paused; say again that it is playing
+  setMediaSessionPlaybackState('playing');
+  if (!systemPauseDuringSpeechLogged && typeof window.logDiag === 'function') {
+    systemPauseDuringSpeechLogged = true;
+    window.logDiag('INFO', `留白後唸中文：內建語音開口時系統送來媒體鍵 ${action}，已忽略（唸中文期間要暫停請再按一次）`);
+  }
+  return true;
 }
 
 // The page went to the background while the translation was being read. The silent keep-alive track is
