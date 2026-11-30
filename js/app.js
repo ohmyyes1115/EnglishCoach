@@ -420,7 +420,7 @@ function formatKeyHintText(action) {
 }
 
 function refreshKeyHints() {
-  const hintIds = { prev: 'keyHintPrev', restart: 'keyHintRestart', play: 'keyHintPlay', next: 'keyHintNext', speed: 'keyHintSpeed' };
+  const hintIds = { prev: 'keyHintPrev', play: 'keyHintPlay', next: 'keyHintNext', speed: 'keyHintSpeed' };
   Object.entries(hintIds).forEach(([action, id]) => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -724,7 +724,6 @@ function bindAllEvents() {
 
   // Main 5 Controls + Long-Press Speed on Play Button
   safeOn('btnControlPrev', 'click', actionPrevSentence);
-  safeOn('btnControlRestart', 'click', actionRestartCurrentSentence);
   safeOn('btnControlNext', 'click', actionNextSentence);
   safeOn('btnControlSpeed', 'click', actionCycleSpeed);
   safeOn('cardSpeedQuick', 'click', actionCycleSpeed);
@@ -1955,7 +1954,7 @@ function bindAllEvents() {
   }
 
   // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
-  ['btnControlPrev', 'btnControlRestart', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed'].forEach((id) => {
+  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed'].forEach((id) => {
     safeOn(id, 'click', focusBtKeyCatcher);
   });
 

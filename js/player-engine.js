@@ -762,6 +762,8 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
 export function handleClipEnded() {
   if (!state.isPlaying || state.isInGap) return;
   const endedAttemptId = playbackAttemptId;
+  // The "previous" key replays a sentence that has been heard to its end (see actionPrevSentence)
+  heardSentence = { pack: state.currentPack, index: state.currentIndex };
   stopAllAudioTimers();
   state.pausedOffsetSec = 0;
   watchdogRetryCount = 0;
@@ -955,10 +957,39 @@ export function setupWatchdogTimer() {
 // ==========================================
 // PLAYER ACTIONS (BLIND OPERATION CONTROLS)
 // ==========================================
+// ---- "Previous": this sentence again first, the sentence before on a second press ----
+// The car's / Control Center's "previous track" key and the on-screen button both arrive here, and
+// "this sentence once more" is what shadowing needs most. So the key goes back to the start of the
+// current sentence when that sentence is under way:
+//   - it has been heard to its end (the gap after it, a later repeat, paused in the gap), or
+//   - it has been playing for more than PREV_RESTART_AFTER_SEC (measured in real time, so the slow
+//     speeds do not shorten it).
+// It goes to the sentence before when the current one has only just begun: pressed again within
+// PREV_AGAIN_WINDOW_MS of a jump (so repeated presses walk back sentence by sentence), or within the
+// first second after playback moved on by itself (the listener wants the one that just ended).
+const PREV_RESTART_AFTER_SEC = 1.0;
+const PREV_AGAIN_WINDOW_MS = 1500;
+let lastSentenceJumpMs = 0;
+let heardSentence = { pack: null, index: -1 };
+
+function prevShouldRestartCurrentSentence() {
+  if (Date.now() - lastSentenceJumpMs < PREV_AGAIN_WINDOW_MS) return false;
+  if (state.repeatCountCurrent > 1) return true;
+  if (state.isPlaying && state.isInGap) return true;
+  if (heardSentence.pack === state.currentPack && heardSentence.index === state.currentIndex) return true;
+  const positionSec = state.isPlaying ? getLivePlaybackTimeSec() : (Number(state.pausedOffsetSec) || 0);
+  return positionSec / (SPEED_STEPS[state.speedIndex] || 1.0) > PREV_RESTART_AFTER_SEC;
+}
+
 export function actionPrevSentence() {
+  if (state.currentPack?.items?.length && prevShouldRestartCurrentSentence()) {
+    restartCurrentSentence('馬上再按一次：上一句');
+    return;
+  }
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
+  lastSentenceJumpMs = Date.now();
   state.currentIndex = stepSentenceIndex(state.currentIndex, -1);
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
@@ -968,10 +999,16 @@ export function actionPrevSentence() {
   playCurrentSentenceClip(false, 0);
 }
 
+// The key action "回到這句開頭" (still bindable in the key settings; the on-screen button is gone)
 export function actionRestartCurrentSentence() {
+  restartCurrentSentence('');
+}
+
+function restartCurrentSentence(hint) {
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
+  lastSentenceJumpMs = Date.now();
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   const timeCurEl = document.getElementById('timeCurrent');
@@ -981,7 +1018,7 @@ export function actionRestartCurrentSentence() {
   showGiantHud(
     '🔄',
     '回到這句開頭',
-    `第 #${formatIdx(state.currentIndex + 1)} 句 (重置為 1/${state.repeatTarget >= 999 ? '∞' : state.repeatTarget})`,
+    `第 #${formatIdx(state.currentIndex + 1)} 句 (重置為 1/${state.repeatTarget >= 999 ? '∞' : state.repeatTarget})${hint ? `｜${hint}` : ''}`,
     'border-emerald-400/90'
   );
   playCurrentSentenceClip(true, 0);
@@ -1004,6 +1041,7 @@ export function actionNextSentence() {
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
+  lastSentenceJumpMs = Date.now();
   state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;

@@ -308,37 +308,30 @@
       </div>
     </section>
 
-    <!-- 5 BLIND-CONTROL GIANT BUTTONS -->
-    <section class="grid grid-cols-5 gap-1.5 sm:gap-2.5 shrink-0">
-      <!-- 1. Prev Sentence -->
+    <!-- 4 BLIND-CONTROL GIANT BUTTONS -->
+    <section class="grid grid-cols-4 gap-1.5 sm:gap-2.5 shrink-0">
+      <!-- 1. This sentence again; pressed again right away: the sentence before -->
       <button id="btnControlPrev" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-slate-800 hover:border-sky-500/50 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
         <span id="keyHintPrev" class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-400 truncate max-w-full">Left</span>
         <i class="fa-solid fa-backward-step text-xl sm:text-2xl text-sky-400 my-2"></i>
-        <span class="text-xs sm:text-sm font-black text-white">上一句</span>
+        <span class="text-xs sm:text-sm font-black text-white text-center leading-tight">重聽<span class="text-slate-400 font-bold">・連按上一句</span></span>
       </button>
 
-      <!-- 2. Restart Current Sentence -->
-      <button id="btnControlRestart" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-emerald-500/40 hover:border-emerald-400 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
-        <span id="keyHintRestart" class="px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-500/40 text-[10px] font-mono text-emerald-300 truncate max-w-full">Up / R</span>
-        <i class="fa-solid fa-rotate-left text-xl sm:text-2xl text-emerald-400 my-2"></i>
-        <span class="text-xs sm:text-sm font-black text-emerald-300 text-center leading-tight">這句開頭</span>
-      </button>
-
-      <!-- 3. Play / Pause (In-Place Pause & Long-Press Speed) -->
+      <!-- 2. Play / Pause (In-Place Pause & Long-Press Speed) -->
       <button id="btnControlPlay" type="button" class="bg-sky-500 hover:bg-sky-400 active:scale-95 border-2 border-sky-300 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-xl shadow-sky-500/25 text-slate-950">
         <span id="keyHintPlay" class="px-1.5 py-0.5 rounded bg-slate-950/25 text-[10px] font-mono font-bold text-slate-950 truncate max-w-full">Space(長按調速)</span>
         <i id="iconPlayPause" class="fa-solid fa-play text-2xl sm:text-3xl my-2"></i>
         <span id="labelPlayPause" class="text-xs sm:text-sm font-black leading-tight text-center">開始播放</span>
       </button>
 
-      <!-- 4. Next Sentence -->
+      <!-- 3. Next Sentence -->
       <button id="btnControlNext" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-slate-800 hover:border-sky-500/50 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
         <span id="keyHintNext" class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-400 truncate max-w-full">Right</span>
         <i class="fa-solid fa-forward-step text-xl sm:text-2xl text-sky-400 my-2"></i>
         <span class="text-xs sm:text-sm font-black text-white">下一句</span>
       </button>
 
-      <!-- 5. Cycle Speed -->
+      <!-- 4. Cycle Speed -->
       <button id="btnControlSpeed" type="button" class="bg-slate-900 hover:bg-slate-800 active:scale-95 border-2 border-amber-500/40 hover:border-amber-400 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-lg">
         <span id="keyHintSpeed" class="px-1.5 py-0.5 rounded bg-amber-950 border border-amber-500/40 text-[10px] font-mono text-amber-300 truncate max-w-full">Down / S</span>
         <i class="fa-solid fa-bolt text-xl sm:text-2xl text-amber-400 my-2"></i>

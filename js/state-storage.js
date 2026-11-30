@@ -48,7 +48,7 @@ export const DEFAULT_SENTENCES = [
 ];
 
 export const DEFAULT_KEYMAP = {
-  prev:    { label: '上一句',       codes: ['ArrowLeft', 'PageUp', 'MediaTrackPrevious'] },
+  prev:    { label: '重聽這句（馬上再按一次：上一句）', codes: ['ArrowLeft', 'PageUp', 'MediaTrackPrevious'] },
   restart: { label: '回到這句開頭', codes: ['ArrowUp', 'KeyR', 'Backspace'] },
   play:    { label: '播放 / 暫停 (長按調速)', codes: ['Space', 'Enter', 'MediaPlayPause'] },
   next:    { label: '下一句',       codes: ['ArrowRight', 'PageDown', 'MediaTrackNext'] },
