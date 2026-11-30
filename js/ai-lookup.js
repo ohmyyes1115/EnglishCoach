@@ -561,7 +561,9 @@ function getFailedAiEngineLabel(err) {
 // Grammar placeholder stored alongside key-less fallback notes; doubles as the marker for such notes
 const FREE_FALLBACK_GRAMMAR_HINT = '可點擊上方英文句子中的任一單字即查音標與字義，或點「🔊 唸出中文解析」用聽的學。';
 
-function hasCachedSentenceAnalysis(item) {
+// True when pressing "AI 簡答" on this sentence would show a saved analysis at once (no request made).
+// The "✨ 已解析" badge of the stage shows exactly this.
+export function hasCachedSentenceAnalysis(item) {
   if (!item?.aiNotes || !item.aiNotes.trim()) return false;
   if (isSentenceNotesFromWordLookup(item)) return false;
   // Key-less fallback notes are only a stand-in: once a keyed engine is configured, analyse for real

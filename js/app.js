@@ -122,6 +122,7 @@ import {
   callGroqConciseApi,
   handleTapEnglishWordLookup,
   actionAiExplainCurrentSentence,
+  hasCachedSentenceAnalysis,
   actionCopySentenceWithAiPrompt,
   transcribeLongAudioWithAi
 } from './ai-lookup.js';
@@ -308,6 +309,7 @@ function renderEmptyStage() {
     hardOnlyBtn.className = plainButton;
   }
   document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+  document.getElementById('badgeAiParsed')?.classList.add('hidden');
 
   const { title, detail } = describeEmptyLibrary();
   setText('displayEnglish', title);
@@ -376,6 +378,9 @@ function renderMainStage() {
   }
 
   renderInteractiveEnglishTokens(item.en);
+
+  // "✨ 已解析": this sentence has a saved AI analysis; tapping the badge opens it without a request
+  document.getElementById('badgeAiParsed')?.classList.toggle('hidden', !hasCachedSentenceAnalysis(item));
 
   const hardCount = countHardSentences(state.currentPack);
   const hardOnlyActive = isHardOnlyActive();
@@ -1215,6 +1220,8 @@ function bindAllEvents() {
     const lookupKeyless = Boolean(document.getElementById('chkAiLookupKeyless')?.checked);
     saveAiConfigSync({ geminiKey, groqKey, openaiKey, lookupKeyless });
     updateAiHeaderBadgeUI();
+    // Whether a sentence counts as analysed depends on the keys (a key-less stand-in stops counting once a key is filled)
+    renderMainStage();
     // The import workbench may be open underneath (the transcribe button sends the user here for a key)
     if (!document.getElementById('modalImport')?.classList.contains('hidden')) loadAutoTranslateEngines();
     modalAi?.classList.add('hidden');
@@ -1228,6 +1235,7 @@ function bindAllEvents() {
     if (keylessBox) keylessBox.checked = false;
     saveAiConfigSync({ geminiKey: '', groqKey: '', openaiKey: '', lookupKeyless: false });
     updateAiHeaderBadgeUI();
+    renderMainStage();
     loadAutoTranslateEngines();
     document.getElementById('aiTestStatusText').textContent = '已清除金鑰，切換為免金鑰模式';
   });
