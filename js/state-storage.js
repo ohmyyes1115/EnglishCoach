@@ -99,6 +99,10 @@ export const state = {
   // Chinese lines the translation pass wrote into the subtitle box after transcription:
   // { zhSource, pairs: Set("<english>\n<chinese>") }. Lets the pack builder mark exactly those lines.
   vadTranslatedZh: null,
+  // Chinese lines the transcription engine itself wrote into the subtitle box (Gemini returns a rough
+  // translation with its transcript): Set("<english>\n<chinese>"). Those are machine text, not the
+  // user's own, so the pack builder leaves them unmarked.
+  vadTranscribedZhPairs: null,
   memoryPacksFallback: new Map()
 };
 
@@ -246,14 +250,26 @@ export function openDatabase() {
   });
 }
 
-// item.zhSource records where a sentence's Chinese came from. Only whole-pack translation sets it
-// ("pack-translate:<model id>"); such a translation was made with the strongest model and the whole
-// lesson as context, so the quick single-sentence lookups must not overwrite it.
+// item.zhSource records where a sentence's Chinese came from:
+//   "pack-translate:<model id>"  whole-pack translation (strongest model, whole lesson as context)
+//   "manual"                     supplied by the user: typed or pasted into the subtitle box, or in an
+//                                imported subtitle file
+//   ""                           anything else: a quick single-sentence AI reply, the key-less
+//                                translation, the transcription engine's own rough translation, or a
+//                                pack saved before these marks existed
+// The first two are protected: the quick single-sentence lookups must not overwrite them.
 export const PACK_TRANSLATE_ZH_SOURCE_PREFIX = 'pack-translate:';
+export const MANUAL_ZH_SOURCE = 'manual';
 
 export function isPackTranslatedZh(item) {
   return Boolean(item && typeof item.zh === 'string' && item.zh.trim()
     && typeof item.zhSource === 'string' && item.zhSource.startsWith(PACK_TRANSLATE_ZH_SOURCE_PREFIX));
+}
+
+// Chinese that the single-sentence lookups ("AI 簡答", key-less translation) must leave as it is
+export function isProtectedZh(item) {
+  return isPackTranslatedZh(item)
+    || Boolean(item && typeof item.zh === 'string' && item.zh.trim() && item.zhSource === MANUAL_ZH_SOURCE);
 }
 
 export function sanitizePackForIndexedDB(pack) {

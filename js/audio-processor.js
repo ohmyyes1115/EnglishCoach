@@ -8,7 +8,8 @@ import {
   escapeHtml,
   formatIdx,
   showGiantHud,
-  stripLineNumber
+  stripLineNumber,
+  MANUAL_ZH_SOURCE
 } from './state-storage.js';
 
 let sharedAudioCtx = null;
@@ -680,13 +681,21 @@ export function buildSplitPackFromVad(packName, normMode = 'rms') {
     const slice = raw.subarray(s0, s1);
     const wavUri = encodeMonoFloat32ToWavDataUri(slice, sr, normMode, globalGain);
     const sub = subs[idx] || { en: `${idx + 1}. Sentence #${idx + 1}`, zh: '' };
-    // A line still exactly as the translation pass wrote it keeps that pass's mark; an edited one does not
-    const fromTranslationPass = Boolean(sub.zh) && Boolean(translated?.pairs?.has(`${stripLineNumber(sub.en)}\n${sub.zh}`));
+    // Where this line's Chinese came from decides its mark (see zhSource in state-storage.js):
+    //  - still exactly as the translation pass wrote it: that pass's mark;
+    //  - still exactly as the transcription engine wrote it: machine text, no mark;
+    //  - anything else was typed, pasted or edited by the user: "manual".
+    const pairKey = `${stripLineNumber(sub.en)}\n${sub.zh}`;
+    const fromTranslationPass = Boolean(sub.zh) && Boolean(translated?.pairs?.has(pairKey));
+    const fromTranscription = Boolean(sub.zh) && Boolean(state.vadTranscribedZhPairs?.has(pairKey));
+    let zhSource = '';
+    if (fromTranslationPass) zhSource = translated.zhSource;
+    else if (sub.zh && !fromTranscription) zhSource = MANUAL_ZH_SOURCE;
     return {
       index: idx,
       en: sub.en,
       zh: sub.zh,
-      zhSource: fromTranslationPass ? translated.zhSource : '',
+      zhSource,
       aiNotes: '',
       aiGrammarNote: '',
       wordNotes: {},
@@ -1520,6 +1529,8 @@ export async function importZipOrMultiFiles(fileList, packNameInput, onStatusUpd
       index: i,
       en: enText,
       zh: sub.zh || '',
+      // Chinese from the subtitle files the user chose to import
+      zhSource: sub.zh ? MANUAL_ZH_SOURCE : '',
       aiNotes: '',
       aiGrammarNote: '',
       wordNotes: {},

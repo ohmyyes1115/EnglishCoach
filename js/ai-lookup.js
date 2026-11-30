@@ -8,7 +8,7 @@ import {
   showGiantHud,
   copyTextSynchronously,
   savePackToDB,
-  isPackTranslatedZh,
+  isProtectedZh,
   stripLineNumber
 } from './state-storage.js';
 
@@ -706,8 +706,9 @@ export async function actionAiExplainCurrentSentence(forceRefresh = false) {
     const parsed = parseAiStructuredResponse(res.text);
     if (!parsed.zh && !parsed.notes) throw new Error('AI 回覆內容為空');
     badge.textContent = `🤖 ${res.modelUsed}${res.costNote ? `｜${res.costNote}` : ''}`;
-    // A whole-pack translation (strongest model, whole lesson as context) outranks this quick one-sentence reply
-    const keepPackZh = isPackTranslatedZh(item);
+    // A whole-pack translation (strongest model, whole lesson as context) and Chinese the user supplied
+    // both outrank this quick one-sentence reply
+    const keepPackZh = isProtectedZh(item);
     if (parsed.zh && !keepPackZh) item.zh = parsed.zh;
     // Drop the key-less placeholder so a real analysis without a grammar line is not mistaken for a fallback
     if (item.aiGrammarNote === FREE_FALLBACK_GRAMMAR_HINT) item.aiGrammarNote = '';
@@ -735,8 +736,9 @@ export async function actionAiExplainCurrentSentence(forceRefresh = false) {
   }
 
   badge.textContent = failedEngine ? `⚠️ ${failedEngine} 失敗・暫用免金鑰翻譯` : '⚡ 免金鑰智慧翻譯';
-  // forceRefresh re-fetches the key-less translation, except over a whole-pack translation, which is better than it
-  const translatedZh = ((forceRefresh && !failedEngine && !isPackTranslatedZh(item)) ? '' : item.zh) || (await fetchFreeGoogleTranslateZhTW(cleanSentence));
+  // forceRefresh re-fetches the key-less translation, except over protected Chinese (whole-pack translation,
+  // or supplied by the user), which is better than it
+  const translatedZh = ((forceRefresh && !failedEngine && !isProtectedZh(item)) ? '' : item.zh) || (await fetchFreeGoogleTranslateZhTW(cleanSentence));
   const words = (cleanSentence.match(/[A-Za-z]{5,}/g) || [])
     .map(w => w.toLowerCase())
     .filter((w, i, arr) => arr.indexOf(w) === i)

@@ -2055,6 +2055,9 @@ function bindAllEvents() {
 
       state.vadTranslatedZh = null;
       const lines = result.lines.map((item) => ({ en: String(item.en || '').trim(), zh: String(item.zh || '').trim() }));
+      // Chinese that came with the transcript itself (Gemini) is machine text; remembered so that it is
+      // not later taken for something the user typed
+      state.vadTranscribedZhPairs = new Set(lines.filter((line) => line.zh).map((line) => `${line.en}\n${line.zh}`));
       const writeLinesToTextarea = () => {
         if (!textarea) return;
         textarea.value = lines.map((item, idx) => {
