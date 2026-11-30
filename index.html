@@ -744,6 +744,26 @@
           <div class="font-extrabold text-violet-300">📊 本月 AI 花費（估算）</div>
           <div id="aiMonthSpendBox" class="text-slate-300 text-[11px] leading-relaxed space-y-0.5"></div>
           <div class="text-slate-500 text-[11px] leading-relaxed">依公開定價和各家回報的用量估算，實際金額以各家帳單為準。只記錄這台裝置上的使用，包含翻譯、AI 簡答與查單字、聽打、GPT-Live。</div>
+          <div id="aiPriceTableAge" class="text-[11px] leading-relaxed text-slate-400"></div>
+          <details class="text-[11px] text-slate-300">
+            <summary class="cursor-pointer font-bold text-violet-300">單價設定（模型調價了、或清單裡沒有單價的模型，在這裡改）</summary>
+            <div class="mt-2 space-y-2">
+              <div class="flex items-center gap-2">
+                <label for="inputUsdToTwd" class="font-bold shrink-0">美元兌台幣匯率</label>
+                <input id="inputUsdToTwd" type="text" inputmode="decimal" placeholder="留空用預設 32.5" class="w-32 bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1 text-white" />
+              </div>
+              <div>
+                <label for="textareaPriceOverrides" class="font-bold">自訂模型單價（每行一個：模型名稱 輸入單價 輸出單價，單位是美元／每百萬 token）</label>
+                <textarea id="textareaPriceOverrides" rows="4" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="gpt-6.2-sol 2 10" class="mt-1 w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white font-mono"></textarea>
+                <div class="text-slate-500">寫在這裡的單價會蓋過程式內建的；刪掉那一行就恢復內建的。</div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="btnSavePriceOverrides" type="button" class="px-3 py-1.5 rounded-xl bg-violet-500 hover:bg-violet-400 text-slate-950 font-black">儲存單價設定</button>
+                <button id="btnResetPriceOverrides" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold">全部恢復內建</button>
+              </div>
+              <div id="priceOverrideStatus" class="whitespace-pre-line break-words text-slate-400"></div>
+            </div>
+          </details>
         </div>
 
         <!-- 3-Step Free Gemini Guide -->

@@ -100,7 +100,14 @@ import {
   askChosenTextModel
 } from './pack-translate.js';
 
-import { describeMonthSpendLine, describeMonthSpendDetail } from './cost.js';
+import {
+  describeMonthSpendLine,
+  describeMonthSpendDetail,
+  describePriceTableAge,
+  describePriceOverridesText,
+  describeUsdToTwdOverride,
+  savePriceOverrides
+} from './cost.js';
 
 import {
   registerAiCallbacks,
@@ -332,18 +339,35 @@ function renderMainStage() {
 // Set once the event handlers exist: lists the models of the saved keys in the settings window
 let refreshAiModelPickers = () => {};
 
-function openAiSettingsModal() {
-  const modalAi = document.getElementById('modalAiSettings');
-  const cfg = state.aiConfig || loadAiConfigSync();
-  const keylessBox = document.getElementById('chkAiLookupKeyless');
-  if (keylessBox) keylessBox.checked = Boolean(cfg.lookupKeyless);
-  refreshAiModelPickers();
+// The "this month's spend" card of the AI settings window
+function renderAiSpendCard() {
   const spendBox = document.getElementById('aiMonthSpendBox');
   if (spendBox) {
     spendBox.innerHTML = describeMonthSpendDetail()
       .map((line, i) => `<div class="${i === 0 ? 'font-bold text-white' : ''}">${escapeHtml(line)}</div>`)
       .join('');
   }
+  const ageLine = document.getElementById('aiPriceTableAge');
+  if (ageLine) {
+    const text = describePriceTableAge();
+    ageLine.textContent = text;
+    ageLine.className = `text-[11px] leading-relaxed ${text.startsWith('⚠️') ? 'text-amber-300 font-bold' : 'text-slate-400'}`;
+  }
+}
+
+function openAiSettingsModal() {
+  const modalAi = document.getElementById('modalAiSettings');
+  const cfg = state.aiConfig || loadAiConfigSync();
+  const keylessBox = document.getElementById('chkAiLookupKeyless');
+  if (keylessBox) keylessBox.checked = Boolean(cfg.lookupKeyless);
+  refreshAiModelPickers();
+  renderAiSpendCard();
+  const rateInput = document.getElementById('inputUsdToTwd');
+  if (rateInput) rateInput.value = describeUsdToTwdOverride();
+  const overridesBox = document.getElementById('textareaPriceOverrides');
+  if (overridesBox) overridesBox.value = describePriceOverridesText();
+  const priceStatus = document.getElementById('priceOverrideStatus');
+  if (priceStatus) priceStatus.textContent = '';
   document.getElementById('inputGeminiApiKey').value = cfg.geminiKey || '';
   document.getElementById('inputGroqApiKey').value = cfg.groqKey || '';
   document.getElementById('inputOpenAiApiKey').value = cfg.openaiKey || '';
@@ -1081,6 +1105,33 @@ function bindAllEvents() {
   safeOn('btnOpenAiSettings', 'click', openAiSettingsModal);
   safeOn('btnDrawerOpenAiKey', 'click', openAiSettingsModal);
   safeOn('btnCloseAiSettings', 'click', () => modalAi?.classList.add('hidden'));
+
+  // Price corrections: saved on this device, they win over the table in prices.js
+  const applyPriceSettings = (rateText, modelsText, doneText) => {
+    const statusEl = document.getElementById('priceOverrideStatus');
+    const { errors } = savePriceOverrides({ rateText, modelsText });
+    if (errors.length) {
+      if (statusEl) statusEl.textContent = `❌ 沒有儲存：\n${errors.join('\n')}`;
+      return;
+    }
+    if (statusEl) statusEl.textContent = doneText;
+    const rateInput = document.getElementById('inputUsdToTwd');
+    if (rateInput) rateInput.value = describeUsdToTwdOverride();
+    const overridesBox = document.getElementById('textareaPriceOverrides');
+    if (overridesBox) overridesBox.value = describePriceOverridesText();
+    renderAiSpendCard();
+    refreshAiModelPickers(); // the prices shown beside each model
+  };
+  safeOn('btnSavePriceOverrides', 'click', () => {
+    applyPriceSettings(
+      document.getElementById('inputUsdToTwd')?.value,
+      document.getElementById('textareaPriceOverrides')?.value,
+      '✅ 已儲存。之後的花費估算會用這些單價（已經記錄的本月累計不會重算）'
+    );
+  });
+  safeOn('btnResetPriceOverrides', 'click', () => {
+    applyPriceSettings('', '', '✅ 已恢復程式內建的單價和匯率');
+  });
   safeOn('btnToggleShowKey', 'click', () => {
     const g = document.getElementById('inputGeminiApiKey');
     const next = g.type === 'password' ? 'text' : 'password';

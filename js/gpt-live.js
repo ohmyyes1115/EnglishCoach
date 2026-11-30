@@ -10,7 +10,7 @@ import {
   showGiantHud
 } from './state-storage.js';
 import { pausePlaybackInPlace, setScreenWakeLockHold } from './player-engine.js';
-import { recordSpend } from './cost.js';
+import { recordSpend, usdToTwd } from './cost.js';
 
 const GPT_LIVE_CONFIG_LS_KEY = 'car_shadow_gpt_live_config_v1';
 const GPT_LIVE_LEDGER_LS_KEY = 'car_shadow_gpt_live_ledger_v1';
@@ -19,7 +19,6 @@ const DEFAULT_LIVE_ENDPOINT = 'https://api.openai.com/v1/live/sessions';
 const ACTIVE_RATE_PER_MIN = 0.05;
 const STANDBY_RATE_PER_MIN = 0.02;
 const MIN_INITIAL_ACTIVE_SEC = 15;
-const USD_TO_TWD_ESTIMATE = 32.5;
 
 const DEFAULT_LIVE_INSTRUCTIONS = [
   'You are a friendly, concise English speaking coach for a B2-level learner.',
@@ -264,7 +263,7 @@ function computeLiveBillingSnapshot(nowMs = Date.now()) {
     billableActiveSec,
     reportedSeconds: liveState.reportedSeconds,
     costUsd,
-    costTwd: costUsd * USD_TO_TWD_ESTIMATE,
+    costTwd: costUsd * usdToTwd(),
     savedUsd
   };
 }
@@ -429,7 +428,7 @@ function updateLiveTimerAndCostUI() {
     }
     if (liveTwdEl) {
       liveTwdEl.textContent = ledger.lastCallCostUsd !== null
-        ? `上通約 NT$${(ledger.lastCallCostUsd * USD_TO_TWD_ESTIMATE).toFixed(1)}`
+        ? `上通約 NT$${(ledger.lastCallCostUsd * usdToTwd()).toFixed(1)}`
         : '約 NT$0.0';
     }
     if (breakdownEl) {
