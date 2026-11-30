@@ -1843,17 +1843,21 @@ function compute10msDbEnvelope(samples, sampleRate) {
 }
 
 function estimateSpeechTrimThresholdDb(envDb) {
-  if (!envDb || !envDb.length) return -40;
+  if (!envDb || !envDb.length) return -60;
   const step = Math.max(1, Math.floor(envDb.length / 2000));
   const sampled = [];
   for (let i = 0; i < envDb.length; i += step) sampled.push(envDb[i]);
   sampled.sort((a, b) => a - b);
-  const p10 = sampled[Math.floor(sampled.length * 0.1)] ?? -60;
-  const p95 = sampled[Math.floor(sampled.length * 0.95)] ?? -15;
-  if (p95 - p10 < 10) {
-    return Math.max(-50, p95 - 16);
+  const p10 = sampled[Math.floor(sampled.length * 0.1)] ?? -80;
+  const p85 = sampled[Math.floor(sampled.length * 0.85)] ?? -35;
+  const spread = p85 - p10;
+  if (spread < 6) {
+    // Near-flat level or very quiet audio: stay close to floor so quiet speech is never stripped
+    return Math.max(-72, p85 - 12);
   }
-  return Math.max(-46, Math.min(-28, p10 + 12));
+  // Place threshold just above noise floor, never forcing a hard -46 dB floor
+  const adaptive = p10 + Math.min(10, Math.max(4, spread * 0.2));
+  return Math.max(-70, Math.min(-34, adaptive));
 }
 
 function findSpeechBoundsInRange(envDb, fromSec, toSec, trimDb, prePadSec = 0.15, postPadSec = 0.2) {
@@ -1900,12 +1904,19 @@ function findSpeechBoundsInRange(envDb, fromSec, toSec, trimDb, prePadSec = 0.15
 
 function encodeFloat32SliceToWavArrayBuffer(samples, sampleRate) {
   const len = samples.length;
-  let maxPeak = 0;
+  // Use active-speech RMS instead of global peak so one loud Chinese cue cannot starve quiet English
+  let sumSq = 0;
+  let activeCount = 0;
   for (let i = 0; i < len; i++) {
     const a = Math.abs(samples[i]);
-    if (a > maxPeak) maxPeak = a;
+    if (a > 0.001) {
+      sumSq += samples[i] * samples[i];
+      activeCount++;
+    }
   }
-  const gain = (maxPeak > 0.005 && maxPeak < 0.35) ? Math.min(4.0, 0.8 / maxPeak) : 1.0;
+  const rms = activeCount > 50 ? Math.sqrt(sumSq / activeCount) : 0.05;
+  const targetRms = 0.14; // ~ -17 dBFS
+  const gain = Math.min(18.0, Math.max(1.0, targetRms / Math.max(0.002, rms)));
 
   const buffer = new ArrayBuffer(44 + len * 2);
   const view = new DataView(buffer);
@@ -1928,6 +1939,7 @@ function encodeFloat32SliceToWavArrayBuffer(samples, sampleRate) {
 
   for (let i = 0; i < len; i++) {
     let s = samples[i] * gain;
+    if (Math.abs(s) > 0.75) s = Math.tanh(s);
     if (s > 0.98) s = 0.98;
     else if (s < -0.98) s = -0.98;
     view.setInt16(44 + i * 2, s * 32767, true);
@@ -1951,8 +1963,11 @@ export async function buildTranscribeAudioChunks(audioBuffer, maxChunkSec = 80) 
   const envDb = compute10msDbEnvelope(samples, sampleRate);
   const trimDb = estimateSpeechTrimThresholdDb(envDb);
 
-  // 1. Strip leading & trailing silence from the entire recording to prevent Whisper hallucinations
-  const globalBounds = findSpeechBoundsInRange(envDb, 0, totalSec, trimDb, 0.15, 0.25);
+  // 1. Strip only genuine leading/trailing silence; fall back to full range if trim looks overly aggressive
+  let globalBounds = findSpeechBoundsInRange(envDb, 0, totalSec, trimDb, 0.15, 0.25);
+  if ((globalBounds.endSec - globalBounds.startSec) < totalSec * 0.5) {
+    globalBounds = { startSec: 0, endSec: totalSec };
+  }
   const trimmedHeadSec = Number(globalBounds.startSec.toFixed(2));
 
   // 2. Partition remaining speech into chunks strictly under maxChunkSec
@@ -1994,18 +2009,19 @@ export async function buildTranscribeAudioChunks(audioBuffer, maxChunkSec = 80) 
   }
   boundaries.push(globalBounds.endSec);
 
-  // 3. Trim each chunk's local leading/trailing silence and encode clean 16kHz mono WAV
+  // 3. Encode each partitioned chunk without re-trimming interior speech
   const chunks = [];
   for (let i = 0; i < boundaries.length - 1; i++) {
-    const localBounds = findSpeechBoundsInRange(envDb, boundaries[i], boundaries[i + 1], trimDb, 0.12, 0.18);
-    const s0 = Math.max(0, Math.floor(localBounds.startSec * sampleRate));
-    const s1 = Math.min(samples.length, Math.floor(localBounds.endSec * sampleRate));
+    const startSec = boundaries[i];
+    const endSec = boundaries[i + 1];
+    const s0 = Math.max(0, Math.floor(startSec * sampleRate));
+    const s1 = Math.min(samples.length, Math.floor(endSec * sampleRate));
     if (s1 - s0 < sampleRate * 0.2) continue;
     const wavBuf = encodeFloat32SliceToWavArrayBuffer(samples.subarray(s0, s1), sampleRate);
     chunks.push({
       index: chunks.length,
-      startSec: localBounds.startSec,
-      endSec: localBounds.endSec,
+      startSec,
+      endSec,
       wavBlob: new Blob([wavBuf], { type: 'audio/wav' }),
       toBase64: () => arrayBufferToPureBase64(wavBuf)
     });
