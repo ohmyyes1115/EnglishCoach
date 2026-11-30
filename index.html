@@ -86,7 +86,7 @@
       <!-- Course Pack Selector -->
       <div class="relative flex-1 min-w-0">
         <select id="selectCoursePack" class="w-full bg-slate-950 border border-slate-700 hover:border-slate-600 rounded-xl px-3 py-2 text-xs sm:text-sm font-bold text-white focus:outline-none focus:border-sky-400 truncate pr-8">
-          <option value="default_pack">預設教材：科技職場英文 20 句</option>
+          <option value="">載入教材中…</option>
         </select>
       </div>
 
@@ -140,9 +140,9 @@
             </button>
           </div>
           <div class="font-mono text-lg sm:text-xl font-black mt-0.5">
-            <span id="statCurrentIdx" class="text-sky-400">01</span>
+            <span id="statCurrentIdx" class="text-sky-400">00</span>
             <span class="text-slate-600">/</span>
-            <span id="statTotalIdx" class="text-slate-200">20</span>
+            <span id="statTotalIdx" class="text-slate-200">00</span>
           </div>
         </div>
       </div>
@@ -201,9 +201,6 @@
           <span id="badgeResumeToast" class="hidden px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/60 text-emerald-300 font-sans font-bold">
             📌 已接續上次進度
           </span>
-          <button id="btnDemoVoiceMode" type="button" class="px-2.5 py-1 rounded-full bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-sans font-bold transition hover:bg-emerald-900/80">
-            🔊 範例人聲：語音+墊音
-          </button>
         </div>
 
         <div class="flex items-center gap-1.5 flex-wrap ml-auto">
@@ -225,12 +222,10 @@
       <!-- Center Subtitle Display Area (Click any English word for instant lookup; NO accidental long-press copy) -->
       <div id="subtitleTouchZone" class="my-auto py-4 sm:py-6 flex flex-col items-center justify-center text-center space-y-3">
         <div id="displayEnglish" class="text-2xl sm:text-4xl font-black text-white leading-snug tracking-tight max-w-3xl">
-          Could you walk me through the timeline for this project?
+          載入教材中…
         </div>
-        <div id="displayChinese" class="text-base sm:text-xl font-bold text-sky-400/95 max-w-2xl">
-          你能帶我順一遍這個專案的時程表嗎？
-        </div>
-        <div class="text-[11px] text-slate-500 font-medium">
+        <div id="displayChinese" class="hidden text-base sm:text-xl font-bold text-sky-400/95 max-w-2xl"></div>
+        <div id="stageTapHint" class="hidden text-[11px] text-slate-500 font-medium">
           👆 點擊任一英文單字可原地暫停並查詢字義與發音 ｜ 點擊右上「💡 AI 簡答」解析整句
         </div>
 
@@ -390,9 +385,6 @@
               <input id="inputLongPackName" type="text" value="GPT_Live_精選跟讀" class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white font-bold focus:outline-none focus:border-sky-400" />
             </div>
             <div class="flex items-center gap-1.5 flex-wrap">
-              <button id="btnLoadSimulatedGptAudio" type="button" class="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-300 font-bold transition">
-                🧪 載入模擬 GPT 10句長音檔
-              </button>
               <button id="btnScrollToChunks" type="button" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold transition">
                 ⬇ 看切分清單
               </button>
@@ -526,7 +518,7 @@
             </div>
 
             <div id="vadChunkPreviewList" class="space-y-2 max-h-[300px] overflow-y-auto pr-1">
-              <div class="text-center py-6 text-slate-500">請先在上方選取長音檔，或點擊「🧪 載入模擬 GPT 10句長音檔」體驗即時切分</div>
+              <div class="text-center py-6 text-slate-500">請先在上方選取長音檔</div>
             </div>
           </div>
         </div>
@@ -540,9 +532,6 @@
                 <div class="text-[11px] text-slate-400">支援內含 01.mp3 ~ 20.mp3 + sentences.txt (或 01.txt ~ 20.txt) 的 ZIP 壓縮檔</div>
                 <div class="text-[11px] text-emerald-300/90">也可以選本 App 匯出的「備份 ZIP」（主畫面教材選單旁的匯出鍵）：會原樣還原音檔、中譯與 AI 筆記，並新增為另一個教材包</div>
               </div>
-              <button id="btnDownloadDemoZip" type="button" class="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-300 font-bold text-xs transition">
-                ⬇ 下載測試 Pack_01.zip
-              </button>
             </div>
 
             <div class="flex items-center gap-2">
@@ -563,7 +552,7 @@
           <div class="bg-slate-950/90 border border-slate-800 rounded-2xl p-4 space-y-2.5">
             <div>
               <div class="font-extrabold text-emerald-300 text-sm">備份整個教材庫</div>
-              <div class="text-[11px] text-slate-400">把這台裝置上所有自己的教材打包成一個 ZIP：含音檔、中譯、AI 筆記、難句標記和每份教材練到第幾句。不含內建範例。</div>
+              <div class="text-[11px] text-slate-400">把這台裝置上所有的教材打包成一個 ZIP：含音檔、中譯、AI 筆記、難句標記和每份教材練到第幾句。</div>
               <div class="text-[11px] text-emerald-300/90">換手機或重灌後，在上面「選擇檔案」選這個 ZIP 就會一次還原；裝置上已經有的教材會自動略過。</div>
             </div>
             <div class="space-y-1.5 text-xs text-slate-300">
@@ -584,9 +573,6 @@
 
       <!-- Modal Footer -->
       <div class="p-3.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-slate-900">
-        <button id="btnResetBuiltinDemo" type="button" class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition">
-          🔄 重置內建 20 句範例
-        </button>
         <div class="flex items-center gap-2 ml-auto">
           <button id="btnCancelImport" type="button" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold">取消</button>
           <button id="btnConfirmSaveSplitPack" type="button" class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-black shadow-lg shadow-sky-500/25">

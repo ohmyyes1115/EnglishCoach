@@ -24,28 +24,23 @@ export function speedIndexFromPrefs(prefs) {
   return index >= 0 ? index : 0;
 }
 
-export const DEFAULT_SENTENCES = [
-  { en: "1. Could you walk me through the timeline for this project?", zh: "你能帶我順一遍這個專案的時程表嗎？" },
-  { en: "2. Let's touch base again early next week to review the progress.", zh: "我們下週一早再聯繫一下，檢視目前的進度。" },
-  { en: "3. We need to identify the root cause before deploying the hotfix.", zh: "在部署緊急修正檔之前，我們需要先找出根本原因。" },
-  { en: "4. I'll loop you in on the email thread right after this meeting.", zh: "這場會議結束後，我馬上把你加進那串郵件討論。" },
-  { en: "5. The latency spike seems to be triggered by a database lock.", zh: "延遲暴增似乎是由資料庫鎖定所觸發的。" },
-  { en: "6. Let's keep the scope manageable so we can hit the deadline.", zh: "我們把範圍控制在可管理的程度，才能如期趕上截止日。" },
-  { en: "7. Feel free to chime in if you spot any edge cases.", zh: "如果你發現任何極端邊界狀況，請隨時提出來。" },
-  { en: "8. We are currently waiting for sign-off from the security team.", zh: "我們目前正在等待資安團隊的簽核批准。" },
-  { en: "9. Can we push this agenda item to our next sprint planning?", zh: "我們可以把這個議程項目順延到下一次的衝刺規劃會議嗎？" },
-  { en: "10. Everything looks solid on my end, so we're good to go.", zh: "我這邊看起來一切正常，我們可以正式上線了。" },
-  { en: "11. Let's make sure our API changes are backward compatible.", zh: "我們要確保這次的 API 修改具備向下相容性。" },
-  { en: "12. I'm bandwidth-constrained today, could we sync up tomorrow?", zh: "我今天手頭上的工作滿載，我們能明天再同步嗎？" },
-  { en: "13. We should benchmark the memory footprint under heavy load.", zh: "我們應該測量一下高負載狀態下的記憶體佔用量。" },
-  { en: "14. Please keep me posted if anything changes on the client side.", zh: "如果客戶端那邊有任何變動，請隨時讓我知道。" },
-  { en: "15. Let's break this epic down into smaller actionable tasks.", zh: "我們把這個大型需求拆解成更小、可執行的工作項目吧。" },
-  { en: "16. That's a valid point, let's factor that into our design.", zh: "這個觀點很有道理，我們把它納入架構設計考量。" },
-  { en: "17. Can you double-check if the staging server is up and running?", zh: "你能再確認一下測試伺服器是否已經正常啟動運作嗎？" },
-  { en: "18. We rolled back the release to prevent further service disruption.", zh: "我們退回了這次的版本發布，以避免服務進一步中斷。" },
-  { en: "19. Let's align on the key deliverables before wrapping up.", zh: "在結束會議前，我們先對齊幾個核心的交付成果。" },
-  { en: "20. Thanks for pulling this together on such short notice.", zh: "感謝你在這麼短的時間內把這些資料整理出來。" }
-];
+// Earlier versions shipped a built-in sample pack under this id. It is gone; a copy that such a version
+// saved on the device (it was saved whenever a note or a mark was added to it) is dropped at startup.
+export const LEGACY_SAMPLE_PACK_ID = 'default_pack';
+
+// What the app opens with once the saved packs have been read:
+//   packs             the usable ones (with sentences), the retired sample left out
+//   current           the pack that was open last time, else the first one, else null (no pack yet)
+//   hasLegacySample   a saved copy of the retired sample was found
+export function choosePacksAtStartup(savedPacks, lastPackId) {
+  const all = Array.isArray(savedPacks) ? savedPacks : [];
+  const packs = all.filter((p) => p && p.id && p.id !== LEGACY_SAMPLE_PACK_ID && Array.isArray(p.items) && p.items.length > 0);
+  return {
+    packs,
+    current: packs.find((p) => p.id === lastPackId) || packs[0] || null,
+    hasLegacySample: all.some((p) => p && p.id === LEGACY_SAMPLE_PACK_ID)
+  };
+}
 
 export const DEFAULT_KEYMAP = {
   prev:    { label: '重聽這句（馬上再按一次：上一句）', codes: ['ArrowLeft', 'PageUp', 'MediaTrackPrevious'] },
@@ -94,7 +89,6 @@ export const state = {
   hardOnly: false,
   speedIndex: 0,
   subMode: 'both', // 'both' | 'en' | 'hide'
-  demoVoiceMode: 'tts_and_pad', // 'tts_and_pad' | 'tts_only'
   isPlaying: false,
   isInGap: false,
   pausedOffsetSec: 0,
@@ -117,6 +111,11 @@ export const state = {
   // translation with its transcript): Set("<english>\n<chinese>"). Those are machine text, not the
   // user's own, so the pack builder leaves them unmarked.
   vadTranscribedZhPairs: null,
+  // Reading the saved packs at startup: 'loading' until loadAllPacksFromDB() has answered, then 'ready'
+  packsLoadState: 'loading',
+  // Why that read gave nothing usable: '' (it worked), 'unavailable' (this browser session has no
+  // storage: packs live in memory only), 'read-failed' (the storage is there but the read failed)
+  packsLoadProblem: '',
   memoryPacksFallback: new Map()
 };
 
@@ -292,7 +291,6 @@ export function sanitizePackForIndexedDB(pack) {
     name: pack.name,
     createdAt: pack.createdAt || Date.now(),
     audioModeLabel: pack.audioModeLabel || 'WAV 獨立音檔',
-    isDemoTTS: Boolean(pack.isDemoTTS),
     items: (pack.items || []).map((it, idx) => ({
       index: idx,
       en: it.en || '',
@@ -398,17 +396,27 @@ export function showPackSaveFailedHud() {
   );
 }
 
+// Always answers with a list. state.packsLoadProblem tells an empty library apart from one that could
+// not be read, so that the screen does not say "no packs yet" over packs that are merely unreadable.
 export async function loadAllPacksFromDB() {
+  state.packsLoadProblem = '';
   const db = await openDatabase();
-  if (!db) return Array.from(state.memoryPacksFallback.values());
+  if (!db) {
+    state.packsLoadProblem = 'unavailable';
+    return Array.from(state.memoryPacksFallback.values());
+  }
+  const failed = (resolve) => {
+    state.packsLoadProblem = 'read-failed';
+    resolve([]);
+  };
   return new Promise((resolve) => {
     try {
       const tx = db.transaction([STORE_PACKS], 'readonly');
       const req = tx.objectStore(STORE_PACKS).getAll();
       req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => resolve([]);
+      req.onerror = () => failed(resolve);
     } catch (e) {
-      resolve([]);
+      failed(resolve);
     }
   });
 }
@@ -490,8 +498,14 @@ export function savePrefsSync() {
     if (state.currentPack) {
       state.packProgressMap[state.currentPack.id] = state.currentIndex;
     }
+    // No pack is open while the saved ones are still loading, or when they could not be read: the pack
+    // that was open last time stays remembered instead of being forgotten by this save
+    let lastPackId = state.currentPack ? state.currentPack.id : '';
+    if (!state.currentPack && (state.packsLoadState !== 'ready' || state.packsLoadProblem)) {
+      lastPackId = loadPrefsSync()?.lastPackId || '';
+    }
     const payload = {
-      lastPackId: state.currentPack ? state.currentPack.id : 'default_pack',
+      lastPackId,
       packProgressMap: state.packProgressMap,
       repeatTarget: state.repeatTarget,
       previousFiniteRepeatTarget: state.previousFiniteRepeatTarget,
@@ -500,8 +514,7 @@ export function savePrefsSync() {
       hardOnly: Boolean(state.hardOnly),
       speedIndex: state.speedIndex,
       speed: SPEED_STEPS[state.speedIndex] || 1.0,
-      subMode: state.subMode,
-      demoVoiceMode: state.demoVoiceMode
+      subMode: state.subMode
     };
     safeStorage.setItem(PREFS_LS_KEY, JSON.stringify(payload));
   } catch (e) {}

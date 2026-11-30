@@ -3,7 +3,6 @@
 
 import {
   APP_VERSION,
-  DEFAULT_SENTENCES,
   state,
   escapeHtml,
   formatIdx,
@@ -302,33 +301,6 @@ export function playCueTone(kind) {
   } catch (e) {
     return false;
   }
-}
-
-// ==========================================
-// BUILT-IN PACK, DYNAMIC MERGE & NORMALIZE PCM
-// ==========================================
-export function createDefaultBuiltInPack() {
-  const items = DEFAULT_SENTENCES.map((s, idx) => {
-    const dur = Number((2.5 + (s.en.length % 15) * 0.1).toFixed(1));
-    return {
-      index: idx,
-      en: s.en,
-      zh: s.zh,
-      aiNotes: '',
-      aiGrammarNote: '',
-      wordNotes: {},
-      durationSec: dur,
-      audioDataUri: createToneWavDataUri(dur, 420 + (idx % 6) * 35, 0.05)
-    };
-  });
-  return {
-    id: 'default_pack',
-    name: '預設教材：科技職場英文 20 句',
-    createdAt: 1700000000000,
-    audioModeLabel: 'WAV 獨立音檔',
-    isDemoTTS: true,
-    items
-  };
 }
 
 // ==========================================
@@ -783,7 +755,7 @@ export function renderVadChunkListUI() {
   const listEl = document.getElementById('vadChunkPreviewList');
   if (!listEl) return;
   if (!segs.length) {
-    listEl.innerHTML = `<div class="text-center py-6 text-slate-500">請調整上方 dB 門檻，或點擊「🧪 載入模擬 GPT 10句長音檔」體驗</div>`;
+    listEl.innerHTML = `<div class="text-center py-6 text-slate-500">還沒有切出段落：請先選長音檔，或調整上方的 dB 門檻</div>`;
     return;
   }
 
@@ -932,38 +904,6 @@ export function autoFindMatchingDbThreshold() {
   refreshVadWorkbenchPreview();
 }
 
-export function generateSimulatedGpt10SentenceLongAudio() {
-  const ctx = getAudioContext();
-  const sr = 16000;
-  const demo10 = DEFAULT_SENTENCES.slice(0, 10);
-  const totalSec = 26;
-  const buf = ctx.createBuffer(1, sr * totalSec, sr);
-  const ch = buf.getChannelData(0);
-
-  // Fill background noise floor (-35 dB)
-  for (let i = 0; i < ch.length; i++) {
-    ch[i] = (Math.random() * 2 - 1) * 0.015;
-  }
-
-  let cursorSec = 0.4;
-  demo10.forEach((_, idx) => {
-    const dur = 1.9;
-    const s0 = Math.floor(cursorSec * sr);
-    const s1 = Math.min(ch.length, Math.floor((cursorSec + dur) * sr));
-    const freq = 220 + (idx % 5) * 45;
-    for (let i = s0; i < s1; i++) {
-      const t = (i - s0) / sr;
-      ch[i] += Math.sin(2 * Math.PI * freq * t) * 0.25;
-    }
-    cursorSec += dur + 0.55;
-  });
-
-  document.getElementById('textareaLongSubs').value = demo10.map(d => `${d.en} || ${d.zh}`).join('\n');
-  document.getElementById('vadAudioFileMeta').textContent = `模擬GPT長音檔 (26.0s / 16kHz)`;
-  precomputeAudioEnvelope(buf);
-  autoFindMatchingDbThreshold();
-}
-
 export function buildSplitPackFromVad(packName, normMode = 'rms') {
   if (!state.vadAudioBuffer || !state.vadSegments.length) return null;
 
@@ -1017,7 +957,6 @@ export function buildSplitPackFromVad(packName, normMode = 'rms') {
     name: `${cleanName} (${items.length}句)`,
     createdAt: Date.now(),
     audioModeLabel: '長音檔精準切分',
-    isDemoTTS: false,
     items
   };
 }
@@ -1148,37 +1087,6 @@ async function convertAudioBufferToNormalizedClip(arrBuf, filename) {
   };
 }
 
-export async function generateAndDownloadDemoZip() {
-  if (typeof window.JSZip === 'undefined') {
-    showGiantHud('⚠️', 'JSZip 尚未載入', '請確認網路連線後重新整理頁面', 'border-rose-400/90');
-    return;
-  }
-  const zip = new window.JSZip();
-  const demo10 = DEFAULT_SENTENCES.slice(0, 10);
-  const subtitleLines = [];
-
-  demo10.forEach((item, idx) => {
-    const num = formatIdx(idx + 1);
-    const dur = Number((2.2 + (item.en.length % 10) * 0.12).toFixed(1));
-    const wavDataUri = createToneWavDataUri(dur, 400 + idx * 28, 0.06);
-    const b64 = wavDataUri.split(',')[1];
-    zip.file(`${num}.wav`, b64, { base64: true });
-    subtitleLines.push(`${item.en} || ${item.zh}`);
-  });
-
-  zip.file('sentences.txt', subtitleLines.join('\n'));
-  const blob = await zip.generateAsync({ type: 'blob' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'Pack_01.zip';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 3000);
-  showGiantHud('⬇️', '已產生測試 Pack_01.zip', '內含 10 句 WAV 音檔與 sentences.txt', 'border-emerald-400/90');
-}
-
 // ==========================================
 // PACK BACKUP: EXPORT TO ZIP & RESTORE
 // ==========================================
@@ -1260,8 +1168,7 @@ function writePackBackupInto(zip, pack) {
     pack: {
       name: pack.name || '未命名教材',
       createdAt: pack.createdAt || Date.now(),
-      audioModeLabel: pack.audioModeLabel || 'WAV 獨立音檔',
-      isDemoTTS: Boolean(pack.isDemoTTS)
+      audioModeLabel: pack.audioModeLabel || 'WAV 獨立音檔'
     },
     items: manifestItems
   };
@@ -1313,13 +1220,12 @@ export const LIBRARY_BACKUP_MANIFEST_NAME = 'library-backup.json';
 const LIBRARY_BACKUP_FORMAT = 'car-shadowing-library-backup';
 const LIBRARY_BACKUP_FORMAT_VERSION = 1;
 const LIBRARY_BACKUP_SETTINGS_NAME = 'settings.json';
-const BUILT_IN_PACK_ID = 'default_pack';
 const ZIP_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 
 // The packs a library backup would hold, in library order
 export function listPacksForLibraryBackup(packs) {
   return (Array.isArray(packs) ? packs : []).filter(
-    (p) => p && p.id !== BUILT_IN_PACK_ID && Array.isArray(p.items) && p.items.length > 0
+    (p) => p && Array.isArray(p.items) && p.items.length > 0
   );
 }
 
@@ -1518,7 +1424,7 @@ export async function buildLibraryBackupZip(packs, progressMap = {}, onProgress 
     throw new Error('JSZip 元件未載入，請確認網路連線後重新整理頁面');
   }
   const own = listPacksForLibraryBackup(packs);
-  if (!own.length) throw new Error('還沒有自己的教材可以備份（內建範例不會放進備份）');
+  if (!own.length) throw new Error('還沒有教材可以備份');
 
   const digits = Math.max(3, String(own.length).length);
   const entries = [];
@@ -1712,7 +1618,6 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
     name: asText(meta.name).trim() || `還原的教材 (${items.length}句)`,
     createdAt: Number(meta.createdAt) || Date.now(),
     audioModeLabel: asText(meta.audioModeLabel) || 'WAV 獨立音檔',
-    isDemoTTS: Boolean(meta.isDemoTTS),
     restoredFromBackup: true,
     items
   };
@@ -1852,7 +1757,6 @@ export async function importZipOrMultiFiles(fileList, packNameInput, onStatusUpd
     name: `${finalName} (${items.length}句)`,
     createdAt: Date.now(),
     audioModeLabel: 'ZIP / 獨立音檔',
-    isDemoTTS: false,
     items
   };
 }

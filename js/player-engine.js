@@ -531,20 +531,6 @@ export function startProgressLoop() {
   progressRafId = requestAnimationFrame(step);
 }
 
-export function speakDemoSentenceIfEnabled(item, startOffsetSec = 0) {
-  if (!state.currentPack?.isDemoTTS) return;
-  try {
-    if ('speechSynthesis' in window && window.speechSynthesis && startOffsetSec < 0.35) {
-      window.speechSynthesis.cancel();
-      const cleanEn = String(item.en || '').replace(/^\d+[\.\)、\-\s]+/, '').trim();
-      const utter = new SpeechSynthesisUtterance(cleanEn);
-      utter.lang = 'en-US';
-      utter.rate = SPEED_STEPS[state.speedIndex] || 1.0;
-      window.speechSynthesis.speak(utter);
-    }
-  } catch (e) {}
-}
-
 export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, attemptId = playbackAttemptId) {
   const audio = document.getElementById('masterAudio');
   if (audio) {
@@ -684,7 +670,6 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       activeBlobUrl = null;
       loadedAudioDataUri = null;
       ensureMasterAudioSource(audio, targetUri);
-      audio.muted = Boolean(state.currentPack.isDemoTTS && state.demoVoiceMode === 'tts_only');
       audio.playbackRate = SPEED_STEPS[state.speedIndex] || 1.0;
       playMasterAudioAtOffset(audio, resumeAt, attemptId, true);
       startProgressLoop();
@@ -739,10 +724,7 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   lastObservedAudioTime = targetOffset;
   renderProgressBarAt(targetOffset, Number(item.durationSec) || 2.8);
 
-  speakDemoSentenceIfEnabled(item, targetOffset);
-
   if (!audio) return;
-  audio.muted = Boolean(state.currentPack.isDemoTTS && state.demoVoiceMode === 'tts_only');
   audio.playbackRate = speed;
 
   const targetUri = item.audioDataUri || createToneWavDataUri(item.durationSec || 2.8);
@@ -1027,6 +1009,10 @@ function restartCurrentSentence(hint) {
 export function actionTogglePlayPause() {
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
+  if (!state.currentPack || !state.currentPack.items.length) {
+    showGiantHud('ℹ️', '還沒有教材', '請先按「匯入素材」加入教材', 'border-sky-400/90');
+    return;
+  }
   if (state.isPlaying) {
     pausePlaybackInPlace('已暫停');
     showGiantHud('⏸️', '原地暫停', `停於 ${formatTimeSec(state.pausedOffsetSec)} (再按繼續播)`, 'border-amber-400/90');

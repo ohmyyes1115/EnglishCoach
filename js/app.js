@@ -14,6 +14,8 @@ import {
   savePackToDB,
   loadAllPacksFromDB,
   deletePackFromDB,
+  choosePacksAtStartup,
+  LEGACY_SAMPLE_PACK_ID,
   showPackSaveFailedHud,
   copyTextSynchronously,
   keyEventLogs,
@@ -49,7 +51,6 @@ import {
 
 import {
   getAudioContext,
-  createDefaultBuiltInPack,
   precomputeAudioEnvelope,
   refreshVadWorkbenchPreview,
   renderVadChunkListUI,
@@ -59,9 +60,7 @@ import {
   clearVadEditUndo,
   drawVadWaveformCanvas,
   autoFindMatchingDbThreshold,
-  generateSimulatedGpt10SentenceLongAudio,
   buildSplitPackFromVad,
-  generateAndDownloadDemoZip,
   importZipOrMultiFiles,
   buildPackBackupZip,
   buildLibraryBackupZip,
@@ -179,6 +178,14 @@ function renderCoursePackDropdown() {
   const sel = document.getElementById('selectCoursePack');
   if (!sel) return;
   sel.innerHTML = '';
+  sel.disabled = state.packs.length === 0;
+  if (state.packs.length === 0) {
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = state.packsLoadState === 'loading' ? '載入教材中…' : '（還沒有教材）';
+    sel.appendChild(none);
+    return;
+  }
   state.packs.forEach((p) => {
     const opt = document.createElement('option');
     opt.value = p.id;
@@ -250,8 +257,79 @@ function updatePlayPauseUI(customStatusText = '') {
   }
 }
 
+// What the stage says while there is no pack to practise with
+function describeEmptyLibrary() {
+  if (state.packsLoadState === 'loading') return { title: '載入教材中…', detail: '' };
+  if (state.packsLoadProblem === 'unavailable') {
+    return {
+      title: '這次開啟無法使用裝置的儲存空間',
+      detail: '讀不到之前存的教材，新匯入的也只會留到關閉 App 為止。常見原因是私密瀏覽模式；請改用一般模式或主畫面 App 重新開啟。'
+    };
+  }
+  if (state.packsLoadProblem === 'read-failed') {
+    return { title: '讀取已存的教材失敗', detail: '請把 App 完全關閉後重新開啟再試一次。' };
+  }
+  return { title: '還沒有教材', detail: '點右上角的「匯入素材」，加入長音檔、音檔 ZIP 或備份檔。' };
+}
+
+// The stage with no pack (first start, the last pack deleted, or the saved packs could not be read):
+// the counters are zeroed, the sentence area explains the situation, the settings stay usable
+function renderEmptyStage() {
+  const setText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setText('statCurrentIdx', '00');
+  setText('statTotalIdx', '00');
+  setText('statRepeatText', `–/${state.repeatTarget >= 999 ? '∞' : state.repeatTarget}`);
+  const dotsEl = document.getElementById('repeatDotsContainer');
+  if (dotsEl) dotsEl.innerHTML = '';
+
+  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  setText('statSpeedText', `${speed.toFixed(2)}x`);
+  setText('btnSpeedLabel', `${speed.toFixed(2)}x 語速`);
+  setText('timeCurrent', formatTimeSec(0));
+  setText('timeTotal', formatTimeSec(0));
+  const fillEl = document.getElementById('progressBarFill');
+  if (fillEl) fillEl.style.width = '0%';
+
+  setText('btnToggleSubMode', state.subMode === 'both'
+    ? '👁️ 字幕：英+中'
+    : (state.subMode === 'en' ? '👁️ 字幕：僅英文' : '🙈 字幕：隱藏'));
+  const plainButton = 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
+  const hardBtn = document.getElementById('btnToggleHardMark');
+  if (hardBtn) {
+    hardBtn.textContent = '☆ 難句';
+    hardBtn.className = plainButton;
+  }
+  const hardOnlyBtn = document.getElementById('btnToggleHardOnly');
+  if (hardOnlyBtn) {
+    hardOnlyBtn.textContent = '🎯 只練難句';
+    hardOnlyBtn.className = plainButton;
+  }
+  document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+
+  const { title, detail } = describeEmptyLibrary();
+  setText('displayEnglish', title);
+  const zhEl = document.getElementById('displayChinese');
+  if (zhEl) {
+    zhEl.textContent = detail;
+    zhEl.classList.toggle('hidden', !detail);
+  }
+
+  renderRepeatAndGapButtons();
+  renderCoursePackDropdown();
+  updatePlayPauseUI();
+}
+
 function renderMainStage() {
-  if (!state.currentPack || !state.currentPack.items.length) return;
+  const hasPack = Boolean(state.currentPack && state.currentPack.items.length);
+  // The "tap a word" hint only makes sense over a sentence
+  document.getElementById('stageTapHint')?.classList.toggle('hidden', !hasPack);
+  if (!hasPack) {
+    renderEmptyStage();
+    return;
+  }
   const total = state.currentPack.items.length;
   if (state.currentIndex >= total) state.currentIndex = 0;
   const item = state.currentPack.items[state.currentIndex];
@@ -282,14 +360,6 @@ function renderMainStage() {
 
   const dur = Number(item.durationSec) || 2.8;
   document.getElementById('timeTotal').textContent = formatTimeSec(dur);
-
-  const demoBtn = document.getElementById('btnDemoVoiceMode');
-  if (demoBtn) {
-    demoBtn.classList.toggle('hidden', !state.currentPack.isDemoTTS);
-    demoBtn.textContent = state.demoVoiceMode === 'tts_and_pad'
-      ? '🔊 範例人聲：語音+墊音'
-      : '🔊 範例人聲：僅TTS語音';
-  }
 
   const mergeModeBtn = document.getElementById('btnToggleMergeMode');
   if (mergeModeBtn) {
@@ -657,10 +727,10 @@ async function initApplication() {
   state.keymap = loadKeymapSync();
   refreshKeyHints();
 
-  // 1. Load default built-in pack synchronously so UI never hangs
-  const builtInPack = createDefaultBuiltInPack();
-  state.packs = [builtInPack];
-  state.currentPack = builtInPack;
+  // 1. Nothing to practise with until the saved packs have been read: the stage says "loading"
+  state.packs = [];
+  state.currentPack = null;
+  state.packsLoadState = 'loading';
 
   const prefs = loadPrefsSync();
   if (prefs) {
@@ -672,31 +742,25 @@ async function initApplication() {
     state.hardOnly = Boolean(prefs.hardOnly);
     state.speedIndex = speedIndexFromPrefs(prefs);
     state.subMode = prefs.subMode || 'both';
-    state.demoVoiceMode = prefs.demoVoiceMode || 'tts_and_pad';
   }
 
   renderMainStage();
 
   // 2. Load saved packs from IndexedDB asynchronously
-  const dbPacks = await loadAllPacksFromDB();
-  if (dbPacks && dbPacks.length > 0) {
-    const map = new Map();
-    map.set(builtInPack.id, builtInPack);
-    dbPacks.forEach(p => {
-      if (p && p.id && Array.isArray(p.items) && p.items.length > 0) {
-        map.set(p.id, p);
-      }
-    });
-    state.packs = Array.from(map.values());
+  const startup = choosePacksAtStartup(await loadAllPacksFromDB(), prefs?.lastPackId);
+  // A pack imported while the saved ones were still being read is kept, and stays the open one
+  const importedMeanwhile = state.packs.filter((p) => !startup.packs.some((saved) => saved.id === p.id));
+  state.packs = [...startup.packs, ...importedMeanwhile];
+  if (!state.currentPack) state.currentPack = startup.current;
+  state.packsLoadState = 'ready';
+  if (startup.hasLegacySample) {
+    // The built-in sample pack of earlier versions is gone from the app; so is the copy such a version saved
+    delete state.packProgressMap[LEGACY_SAMPLE_PACK_ID];
+    deletePackFromDB(LEGACY_SAMPLE_PACK_ID);
   }
 
-  if (prefs && prefs.lastPackId) {
-    const found = state.packs.find(p => p.id === prefs.lastPackId);
-    if (found) state.currentPack = found;
-  }
-
-  const savedIdx = Number(state.packProgressMap[state.currentPack.id]) || 0;
-  if (savedIdx > 0 && savedIdx < state.currentPack.items.length) {
+  const savedIdx = state.currentPack ? (Number(state.packProgressMap[state.currentPack.id]) || 0) : 0;
+  if (state.currentPack && state.currentPack === startup.current && savedIdx > 0 && savedIdx < state.currentPack.items.length) {
     state.currentIndex = savedIdx;
     const toast = document.getElementById('badgeResumeToast');
     if (toast) {
@@ -819,11 +883,6 @@ function bindAllEvents() {
     savePrefsSync();
     renderMainStage();
   });
-  safeOn('btnDemoVoiceMode', 'click', () => {
-    state.demoVoiceMode = state.demoVoiceMode === 'tts_and_pad' ? 'tts_only' : 'tts_and_pad';
-    savePrefsSync();
-    renderMainStage();
-  });
 
   // Course Pack Selector & Delete
   safeOn('selectCoursePack', 'change', (e) => {
@@ -854,11 +913,12 @@ function bindAllEvents() {
   };
 
   safeOn('btnDeletePack', 'click', async () => {
-    if (!state.currentPack || state.currentPack.id === 'default_pack') {
-      showGiantHud('ℹ️', '預設教材無法刪除', '可匯入自己的長音檔或 ZIP 新增課程', 'border-sky-400/90');
+    if (!state.currentPack) {
+      showGiantHud('ℹ️', '沒有教材可以刪除', '', 'border-sky-400/90');
       return;
     }
     const delId = state.currentPack.id;
+    const delName = state.currentPack.name;
     if (deleteArmedPackId !== delId) {
       disarmDeleteButton();
       deleteArmedPackId = delId;
@@ -872,13 +932,14 @@ function bindAllEvents() {
     await deletePackFromDB(delId);
     state.packs = state.packs.filter(p => p.id !== delId);
     delete state.packProgressMap[delId];
-    state.currentPack = state.packs[0];
-    state.currentIndex = Number(state.packProgressMap[state.currentPack.id]) || 0;
+    // The last pack may have just gone: the stage then shows that there is none
+    state.currentPack = state.packs[0] || null;
+    state.currentIndex = state.currentPack ? (Number(state.packProgressMap[state.currentPack.id]) || 0) : 0;
     state.repeatCountCurrent = 1;
     state.pausedOffsetSec = 0;
     savePrefsSync();
     renderMainStage();
-    showGiantHud('🗑️', '已刪除教材包', state.currentPack.name);
+    showGiantHud('🗑️', '已刪除教材包', state.currentPack ? `${delName}｜已切換到 ${state.currentPack.name}` : `${delName}｜這台裝置上已經沒有教材`);
   });
 
   // Export the current pack as a backup ZIP.
@@ -964,7 +1025,11 @@ function bindAllEvents() {
     // Keep hardware-key focus on the hidden catcher (iOS only grants it inside a tap)
     focusBtKeyCatcher();
     const pack = state.currentPack;
-    if (!pack || isBuildingBackup) return;
+    if (!pack) {
+      showGiantHud('ℹ️', '沒有教材可以匯出', '', 'border-sky-400/90');
+      return;
+    }
+    if (isBuildingBackup) return;
     if (readyBackup && readyBackup.packId === pack.id) {
       await deliverBackup(readyBackup);
       return;
@@ -1048,8 +1113,8 @@ function bindAllEvents() {
     }
     const own = listPacksForLibraryBackup(state.packs);
     if (!own.length) {
-      setLibraryBackupStatus('還沒有自己的教材可以備份（內建範例不會放進備份）。');
-      showGiantHud('ℹ️', '還沒有自己的教材', '內建範例不會放進備份', 'border-sky-400/90');
+      setLibraryBackupStatus('還沒有教材可以備份。');
+      showGiantHud('ℹ️', '還沒有教材', '沒有東西可以備份', 'border-sky-400/90');
       return;
     }
     const includeKeymap = Boolean(document.getElementById('chkBackupKeymap')?.checked);
@@ -2189,7 +2254,6 @@ function bindAllEvents() {
   safeOn('btnCancelTranscribeTranslate', 'click', () => {
     transcribeTranslateCancelRequested = true;
   });
-  safeOn('btnLoadSimulatedGptAudio', 'click', generateSimulatedGpt10SentenceLongAudio);
 
   safeOn('btnScrollToChunks', 'click', () => {
     document.getElementById('vadChunkListSection')?.scrollIntoView({ behavior: 'smooth' });
@@ -2220,7 +2284,7 @@ function bindAllEvents() {
     const normMode = document.getElementById('selectVadNormMode')?.value || 'rms';
     const newPack = buildSplitPackFromVad(packName, normMode);
     if (!newPack) {
-      showGiantHud('⚠️', '尚未切出音檔段落', '請先載入長音檔或點擊模擬範例', 'border-amber-400/90');
+      showGiantHud('⚠️', '尚未切出音檔段落', '請先載入長音檔', 'border-amber-400/90');
       return;
     }
 
@@ -2242,12 +2306,6 @@ function bindAllEvents() {
   });
 
   // Tab B: ZIP / Multi-File Import
-  safeOn('btnDownloadDemoZip', 'click', () => {
-    generateAndDownloadDemoZip().catch((err) => {
-      showGiantHud('❌', '測試 ZIP 產生失敗', err.message || '', 'border-rose-400/90');
-    });
-  });
-
   safeOn('inputZipOrMultiFiles', 'change', (e) => {
     const files = Array.from(e.target.files || []);
     const statusEl = document.getElementById('zipImportStatus');
@@ -2346,23 +2404,6 @@ function bindAllEvents() {
     } finally {
       if (btnConfirm) btnConfirm.disabled = false;
     }
-  });
-
-  // Reset Built-in Demo Pack
-  safeOn('btnResetBuiltinDemo', 'click', async () => {
-    const def = createDefaultBuiltInPack();
-    const existingIdx = state.packs.findIndex(p => p.id === def.id);
-    if (existingIdx >= 0) state.packs[existingIdx] = def;
-    else state.packs.unshift(def);
-    await savePackToDB(def);
-    state.currentPack = def;
-    state.currentIndex = 0;
-    state.repeatCountCurrent = 1;
-    state.pausedOffsetSec = 0;
-    savePrefsSync();
-    renderMainStage();
-    modalImport?.classList.add('hidden');
-    showGiantHud('🔄', '已重置內建 20 句範例', def.name, 'border-sky-400/90');
   });
 }
 
