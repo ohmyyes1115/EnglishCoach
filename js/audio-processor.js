@@ -473,6 +473,90 @@ export function refreshVadWorkbenchPreview() {
   drawVadWaveformCanvas();
 }
 
+// Removes the idx-th subtitle line from the text of the subtitle box, counting non-empty lines the way
+// parsePlainTextLines does. Lines below it that carried their own position as a line number ("7. …" on
+// the 7th line) move up by one, so the numbering stays continuous; other numbering is left as typed.
+// Returns null when there is no such line.
+export function removeSubtitleLineText(text, idx) {
+  const out = [];
+  let position = -1;
+  let removed = false;
+  String(text || '').split('\n').forEach((line) => {
+    if (!line.trim()) {
+      out.push(line);
+      return;
+    }
+    position += 1;
+    if (position === idx) {
+      removed = true;
+      return;
+    }
+    if (position > idx) {
+      const numbered = line.match(/^(\s*)(\d+)(?=[\.\)、](?!\d))/);
+      if (numbered && Number(numbered[2]) === position + 1) {
+        out.push(`${numbered[1]}${position}${line.slice(numbered[0].length)}`);
+        return;
+      }
+    }
+    out.push(line);
+  });
+  return removed ? out.join('\n') : null;
+}
+
+// ---- Undo for the edits made in the chunk list (split, merge, the two deletes) ----
+// A step holds the segments as they were, and the subtitle text when the edit changed it. Steps apply
+// only to the segment list they were taken from: once it is recomputed or replaced (sliders, new audio,
+// transcription) they are dropped. Typing in the subtitle box drops them too (clearVadEditUndo), so an
+// undo never throws away something typed afterwards.
+const VAD_UNDO_LIMIT = 30;
+let vadUndoSteps = [];
+
+function currentVadUndoSteps() {
+  vadUndoSteps = vadUndoSteps.filter((step) => step.segmentsRef === state.vadSegments);
+  return vadUndoSteps;
+}
+
+function pushVadUndoStep(label, textBefore = null) {
+  const steps = currentVadUndoSteps();
+  steps.push({
+    label,
+    segmentsRef: state.vadSegments,
+    segments: state.vadSegments.map((seg) => ({ ...seg })),
+    text: textBefore
+  });
+  if (steps.length > VAD_UNDO_LIMIT) steps.shift();
+}
+
+export function countVadUndoSteps() {
+  return currentVadUndoSteps().length;
+}
+
+export function clearVadEditUndo() {
+  vadUndoSteps = [];
+}
+
+export function undoLastVadEdit() {
+  const steps = currentVadUndoSteps();
+  const step = steps[steps.length - 1];
+  if (!step) return false;
+  const textarea = document.getElementById('textareaLongSubs');
+  if (step.text !== null) {
+    // The translation pass rewrites the box batch by batch; putting old text back now would be overwritten
+    if (!textarea || textarea.readOnly) {
+      showGiantHud('⏳', '翻譯進行中', '等翻譯完成後再復原', 'border-amber-400/90');
+      return false;
+    }
+    textarea.value = step.text;
+  }
+  steps.pop();
+  // In place, so that the earlier steps still belong to this list
+  state.vadSegments.splice(0, state.vadSegments.length, ...step.segments);
+  renderVadChunkListUI();
+  drawVadWaveformCanvas();
+  showGiantHud('↩', '已復原', step.label, 'border-sky-400/90');
+  return true;
+}
+
 export function renderVadChunkListUI() {
   const subs = parsePlainTextLines();
   const segs = state.vadSegments || [];
@@ -497,6 +581,9 @@ export function renderVadChunkListUI() {
     }
   }
 
+  const undoBtn = document.getElementById('btnUndoVadEdit');
+  if (undoBtn) undoBtn.classList.toggle('hidden', countVadUndoSteps() === 0);
+
   const listEl = document.getElementById('vadChunkPreviewList');
   if (!listEl) return;
   if (!segs.length) {
@@ -517,14 +604,17 @@ export function renderVadChunkListUI() {
           <span class="text-slate-400">${seg.startSec.toFixed(1)}s - ${seg.endSec.toFixed(1)}s (${dur}s)</span>
         </div>
         <div class="text-xs font-bold ${sub ? 'text-white' : 'text-amber-300'} truncate">
-          ${sub ? escapeHtml(sub.en) : '⚠️ 多出的音檔段落（無對應字幕，可合併或刪除）'}
+          ${sub ? escapeHtml(sub.en) : '⚠️ 多出的聲音（沒有對應的字幕，可合併或刪除）'}
         </div>
       </div>
-      <div class="flex items-center gap-1.5 shrink-0">
+      <div class="flex flex-wrap items-center gap-1.5 shrink-0">
         <button type="button" data-act="play" data-idx="${idx}" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-300 font-bold text-[11px]">▶ 試聽</button>
         <button type="button" data-act="split" data-idx="${idx}" class="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-300 font-bold text-[11px]">✂️ 從中切開</button>
         ${idx < segs.length - 1 ? `<button type="button" data-act="merge" data-idx="${idx}" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-300 font-bold text-[11px]">🔗 合併下段</button>` : ''}
-        <button type="button" data-act="del" data-idx="${idx}" class="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-300 font-bold text-[11px]">🗑️</button>
+        ${sub
+          ? `<button type="button" data-act="delpair" data-idx="${idx}" title="這段聲音和這行字幕一起刪除" class="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-300 font-bold text-[11px]">🗑️ 整句刪除</button>
+        <button type="button" data-act="del" data-idx="${idx}" title="只移除這段聲音，字幕不動（下面的字幕會往上遞補）" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-300 font-bold text-[11px]">🔇 只刪聲音</button>`
+          : `<button type="button" data-act="del" data-idx="${idx}" title="移除這段沒有字幕的聲音" class="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-300 font-bold text-[11px]">🗑️ 刪除這段聲音</button>`}
       </div>
     `;
     listEl.appendChild(row);
@@ -578,6 +668,7 @@ export function handleVadChunkItemAction(act, idx, btnEl) {
       }
       splitSec = minFrame * 0.01;
     }
+    pushVadUndoStep(`從中切開 #${formatIdx(idx + 1)}`);
     state.vadSegments.splice(
       idx,
       1,
@@ -588,10 +679,29 @@ export function handleVadChunkItemAction(act, idx, btnEl) {
     drawVadWaveformCanvas();
   } else if (act === 'merge' && idx < state.vadSegments.length - 1) {
     const nextSeg = state.vadSegments[idx + 1];
+    pushVadUndoStep(`合併 #${formatIdx(idx + 1)} 和下一段`);
     state.vadSegments.splice(idx, 2, { startSec: seg.startSec, endSec: nextSeg.endSec });
     renderVadChunkListUI();
     drawVadWaveformCanvas();
   } else if (act === 'del') {
+    // The sound only: the subtitle lines stay, so the ones below move up to the earlier sounds.
+    // For a stretch of sound that has no line of its own (noise, a cough, a split that went wrong).
+    pushVadUndoStep(`只刪聲音 #${formatIdx(idx + 1)}`);
+    state.vadSegments.splice(idx, 1);
+    renderVadChunkListUI();
+    drawVadWaveformCanvas();
+  } else if (act === 'delpair') {
+    // The sound and its subtitle line together: the sentences below keep their pairing
+    const textarea = document.getElementById('textareaLongSubs');
+    if (textarea?.readOnly) {
+      // The translation pass rewrites the box batch by batch; a line removed now would come back
+      showGiantHud('⏳', '翻譯進行中', '等翻譯完成後再刪除整句', 'border-amber-400/90');
+      return;
+    }
+    const textBefore = textarea ? textarea.value : '';
+    const textAfter = textarea ? removeSubtitleLineText(textBefore, idx) : null;
+    pushVadUndoStep(`整句刪除 #${formatIdx(idx + 1)}`, textAfter !== null ? textBefore : null);
+    if (textAfter !== null) textarea.value = textAfter;
     state.vadSegments.splice(idx, 1);
     renderVadChunkListUI();
     drawVadWaveformCanvas();

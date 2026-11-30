@@ -52,6 +52,8 @@ import {
   precomputeAudioEnvelope,
   refreshVadWorkbenchPreview,
   renderVadChunkListUI,
+  undoLastVadEdit,
+  clearVadEditUndo,
   drawVadWaveformCanvas,
   autoFindMatchingDbThreshold,
   generateSimulatedGpt10SentenceLongAudio,
@@ -2014,7 +2016,12 @@ function bindAllEvents() {
   ['sliderVadDb', 'sliderVadSilenceMs', 'sliderVadMinClipMs', 'sliderVadPadMs'].forEach(id => {
     safeOn(id, 'input', refreshVadWorkbenchPreview);
   });
-  safeOn('textareaLongSubs', 'input', renderVadChunkListUI);
+  safeOn('textareaLongSubs', 'input', () => {
+    // An undo puts the earlier subtitle text back; after typing, that would discard what was typed
+    clearVadEditUndo();
+    renderVadChunkListUI();
+  });
+  safeOn('btnUndoVadEdit', 'click', undoLastVadEdit);
   safeOn('chkKeepLineNumbers', 'change', renderVadChunkListUI);
   safeOn('btnAutoFindDbThreshold', 'click', autoFindMatchingDbThreshold);
   // Translate right after transcription: on unless the user switched it off
