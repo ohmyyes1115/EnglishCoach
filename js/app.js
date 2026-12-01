@@ -1074,7 +1074,13 @@ function bindSpeedButtonSwipe() {
     clearTimeout(d.holdTimer);
     clearTimeout(d.flickTimer);
     hideSpeedLadder();
-    if (!d.swiping) return;
+    if (!d.swiping) {
+      // Not a swipe: a press, decided here with the same leeway as the other control buttons (the
+      // browser's click is lost when the finger slides a little)
+      speedSwipeUsedUntil = Date.now() + 500;
+      if (!cancelled && isForgivingTapRelease(btn, d.startX, d.startY, e)) actionCycleSpeed();
+      return;
+    }
     speedSwipeUsedUntil = Date.now() + 400;
     if (cancelled) return;
     const steps = speedStepsForGesture(e.clientY - d.startY, isFlickNow(d));
@@ -1084,6 +1090,83 @@ function bindSpeedButtonSwipe() {
   };
   btn.addEventListener('pointerup', (e) => endDrag(e, false));
   btn.addEventListener('pointercancel', (e) => endDrag(e, true));
+}
+
+// ---- Forgiving taps on the big control buttons ----
+// The browser's own click is lost as soon as the finger slides a little: from about 10 px on it takes
+// the touch for the start of a scroll and sends no click. Pressed while walking, the finger nearly
+// always slides that much, so the buttons seemed not to react. These buttons therefore handle the
+// touch themselves: it counts as a press when the finger is lifted on the button or just beside it
+// (TAP_SLOP_MARGIN_PX) and has not travelled further than TAP_MAX_TRAVEL_PX, which still tells a press
+// apart from a real swipe across the screen. The press acts on lifting the finger, as a click does.
+const TAP_SLOP_MARGIN_PX = 28;
+const TAP_MAX_TRAVEL_PX = 64;
+
+function isForgivingTapRelease(btn, startX, startY, e) {
+  if (Math.hypot(e.clientX - startX, e.clientY - startY) > TAP_MAX_TRAVEL_PX) return false;
+  const r = btn.getBoundingClientRect();
+  return e.clientX >= r.left - TAP_SLOP_MARGIN_PX && e.clientX <= r.right + TAP_SLOP_MARGIN_PX
+    && e.clientY >= r.top - TAP_SLOP_MARGIN_PX && e.clientY <= r.bottom + TAP_SLOP_MARGIN_PX;
+}
+
+// onTap runs for a press; onLongPress (optional) when the finger stays down longPressMs, and then the
+// release is not a press. The browser's click is still listened to for the keyboard and for browsers
+// without pointer events, and skipped right after a press that was already handled here.
+function bindForgivingTap(id, onTap, { longPressMs = 0, onLongPress = null } = {}) {
+  const btn = document.getElementById(id);
+  if (!btn) return;
+  let handledUntil = 0;
+  btn.addEventListener('click', (e) => {
+    if (handledUntil > Date.now()) {
+      e.preventDefault();
+      return;
+    }
+    onTap(e);
+  });
+  if (!window.PointerEvent) return;
+  // Without this a small slide scrolls the page and cancels the touch before it is lifted
+  btn.style.touchAction = 'none';
+  // A press held a moment must not bring up the system's callout / context menu
+  btn.style.webkitTouchCallout = 'none';
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
+  let press = null;
+
+  btn.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const p = { id: e.pointerId, startX: e.clientX, startY: e.clientY, longTimer: null, longFired: false };
+    if (onLongPress && longPressMs > 0) {
+      p.longTimer = setTimeout(() => {
+        p.longTimer = null;
+        if (press !== p) return;
+        p.longFired = true;
+        onLongPress();
+      }, longPressMs);
+    }
+    press = p;
+    try { btn.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+
+  // Moved too far for a press: no long press either
+  btn.addEventListener('pointermove', (e) => {
+    if (!press || e.pointerId !== press.id || !press.longTimer) return;
+    if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > TAP_MAX_TRAVEL_PX) {
+      clearTimeout(press.longTimer);
+      press.longTimer = null;
+    }
+  });
+
+  const finish = (e, cancelled) => {
+    if (!press || e.pointerId !== press.id) return;
+    const p = press;
+    press = null;
+    clearTimeout(p.longTimer);
+    // The click that may still follow belongs to this touch: it was decided here
+    handledUntil = Date.now() + 500;
+    if (cancelled || p.longFired) return;
+    if (isForgivingTapRelease(btn, p.startX, p.startY, e)) onTap(e);
+  };
+  btn.addEventListener('pointerup', (e) => finish(e, false));
+  btn.addEventListener('pointercancel', (e) => finish(e, true));
 }
 
 // ==========================================
@@ -1096,8 +1179,10 @@ function bindAllEvents() {
   }
 
   // Main 5 Controls + Long-Press Speed on Play Button
-  safeOn('btnControlPrev', 'click', actionPrevSentence);
-  safeOn('btnControlNext', 'click', actionNextSentence);
+  bindForgivingTap('btnControlPrev', actionPrevSentence);
+  bindForgivingTap('btnControlNext', actionNextSentence);
+  // Long press on play: cycle the speed
+  bindForgivingTap('btnControlPlay', actionTogglePlayPause, { longPressMs: 500, onLongPress: actionCycleSpeed });
   safeOn('btnControlSpeed', 'click', (e) => {
     // The click the browser still sends at the end of a swipe is not a tap
     if (speedSwipeUsedUntil > Date.now()) {
@@ -1110,33 +1195,7 @@ function bindAllEvents() {
   safeOn('cardSpeedQuick', 'click', actionCycleSpeed);
   safeOn('btnResetToFirst', 'click', actionResetToFirstSentence);
 
-  let playPressTimer = null;
-  let playLongPressTriggered = false;
-  const playBtn = document.getElementById('btnControlPlay');
-  if (playBtn) {
-    const startPress = () => {
-      playLongPressTriggered = false;
-      playPressTimer = setTimeout(() => {
-        playLongPressTriggered = true;
-        actionCycleSpeed();
-      }, 500);
-    };
-    const endPress = () => {
-      if (playPressTimer) {
-        clearTimeout(playPressTimer);
-        playPressTimer = null;
-      }
-    };
-    playBtn.addEventListener('mousedown', startPress);
-    playBtn.addEventListener('touchstart', startPress, { passive: true });
-    playBtn.addEventListener('mouseup', endPress);
-    playBtn.addEventListener('mouseleave', endPress);
-    playBtn.addEventListener('touchend', endPress);
-    playBtn.addEventListener('touchcancel', endPress);
-    playBtn.addEventListener('click', () => {
-      if (!playLongPressTriggered) actionTogglePlayPause();
-    });
-  }
+
 
   // Repeat & Gap Buttons
   document.querySelectorAll('.repeat-btn').forEach(btn => {
@@ -2356,6 +2415,10 @@ function bindAllEvents() {
   // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
   ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish'].forEach((id) => {
     safeOn(id, 'click', focusBtKeyCatcher);
+  });
+  // The control buttons also act on a press that slid a little, and then no click follows
+  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed'].forEach((id) => {
+    safeOn(id, 'pointerup', focusBtKeyCatcher);
   });
 
   // Release hidden catcher when opening modals that contain real text inputs
