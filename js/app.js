@@ -39,7 +39,10 @@ import {
   PACK_TRANSLATE_ZH_SOURCE_PREFIX,
   countHardSentences,
   isHardOnlyActive,
-  hardSentencePosition
+  hardSentencePosition,
+  countMasteredSentences,
+  isReviewActive,
+  masteredSentencePosition
 } from './state-storage.js';
 
 import {
@@ -89,7 +92,9 @@ import {
   primeGapSpeech,
   toggleHardMarkAt,
   actionToggleHardMark,
-  actionToggleHardOnly
+  actionToggleHardOnly,
+  setMasteredMarkAt,
+  actionToggleReviewOnly
 } from './player-engine.js';
 
 import {
@@ -120,7 +125,10 @@ import {
   getWordPracticeView,
   syncWordPracticeWithStage,
   toggleWordPractice,
+  enterWordPractice,
   exitWordPractice,
+  getResumablePractice,
+  wordPracticeMarkDone,
   wordPracticeSetStart,
   wordPracticeSetEnd,
   wordPracticeReturnToStart,
@@ -328,6 +336,11 @@ function renderEmptyStage() {
     hardOnlyBtn.textContent = '🎯 只練難句';
     hardOnlyBtn.className = plainButton;
   }
+  const reviewBtn = document.getElementById('btnToggleReviewOnly');
+  if (reviewBtn) {
+    reviewBtn.textContent = '📚 總複習';
+    reviewBtn.className = plainButton;
+  }
   document.getElementById('aiExplainDrawer')?.classList.add('hidden');
   document.getElementById('badgeAiParsed')?.classList.add('hidden');
 
@@ -387,9 +400,19 @@ function highlightWordPracticeCursor(index) {
 let transportLabelsDefault = null;
 function renderWordPracticeChrome(view) {
   document.getElementById('wordPracticePanel')?.classList.toggle('hidden', !view);
+  // The practice left unfinished last time. On its own sentence the practice button says so; anywhere
+  // else (another sentence, another pack) a second button leads back to it.
+  const resumable = view ? null : getResumablePractice();
+  const resumeHere = Boolean(resumable && resumable.pack === state.currentPack && resumable.index === state.currentIndex);
+  const resumeBtn = document.getElementById('btnResumePractice');
+  if (resumeBtn) {
+    const elsewhere = Boolean(resumable && !resumeHere);
+    resumeBtn.classList.toggle('hidden', !elsewhere);
+    if (elsewhere) resumeBtn.title = `回到上次沒練完的逐字練習：${resumable.pack.name} 第 ${resumable.index + 1} 句`;
+  }
   const toggleBtn = document.getElementById('btnWordPractice');
   if (toggleBtn) {
-    toggleBtn.textContent = view ? '🔬 逐字練習中' : '🔬 逐字練習';
+    toggleBtn.textContent = view ? '🔬 逐字練習中' : (resumeHere ? '🔬 接續逐字練習' : '🔬 逐字練習');
     toggleBtn.className = view
       ? 'px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 border border-emerald-200 text-slate-950 font-sans font-black transition shadow-sm'
       : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
@@ -507,6 +530,17 @@ function renderMainStage() {
       ? 'px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-200 text-slate-950 font-sans font-black transition shadow-sm'
       : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
   }
+  const masteredCount = countMasteredSentences(state.currentPack);
+  const reviewActive = isReviewActive();
+  const reviewBtn = document.getElementById('btnToggleReviewOnly');
+  if (reviewBtn) {
+    reviewBtn.textContent = reviewActive
+      ? `📚 總複習 ${masteredSentencePosition(state.currentIndex) || '–'}/${masteredCount}`
+      : (masteredCount > 0 ? `📚 總複習 (${masteredCount})` : '📚 總複習');
+    reviewBtn.className = reviewActive
+      ? 'px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 border border-emerald-200 text-slate-950 font-sans font-black transition shadow-sm'
+      : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
+  }
 
   const zhEl = document.getElementById('displayChinese');
   if (zhEl) {
@@ -620,7 +654,9 @@ function refreshKeyHints() {
     ai: ['btnAiExplain', '一鍵翻譯本句並由 AI 簡答核心單字與句型'],
     copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
     hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
-    hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部']
+    hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部'],
+    reviewOnly: ['btnToggleReviewOnly', '只播放練好的句子，依序循環，其他句子跳過；再按一次恢復全部'],
+    wordDone: ['btnWordDone', '這一句練好了：標成練好（之後可以總複習）並結束逐字練習']
   };
   Object.entries(titledButtons).forEach(([action, [id, text]]) => {
     const el = document.getElementById(id);
@@ -855,6 +891,7 @@ async function initApplication() {
     state.gapMode = prefs.gapMode || '1';
     state.zhSpeakMode = ['first', 'every'].includes(prefs.zhSpeakMode) ? prefs.zhSpeakMode : 'off';
     state.hardOnly = Boolean(prefs.hardOnly);
+    state.reviewOnly = Boolean(prefs.reviewOnly) && !state.hardOnly;
     state.speedIndex = speedIndexFromPrefs(prefs);
     state.subMode = prefs.subMode || 'both';
   }
@@ -1307,6 +1344,7 @@ function bindAllEvents() {
   safeOn('btnCopySentence', 'click', triggerCopyCurrentSentence);
   safeOn('btnToggleHardMark', 'click', actionToggleHardMark);
   safeOn('btnToggleHardOnly', 'click', actionToggleHardOnly);
+  safeOn('btnToggleReviewOnly', 'click', actionToggleReviewOnly);
 
   // Word-by-word practice
   safeOn('btnWordPractice', 'click', () => { toggleWordPractice(); });
@@ -1315,6 +1353,8 @@ function bindAllEvents() {
   safeOn('btnWordReturn', 'click', wordPracticeReturnToStart);
   safeOn('btnWordClear', 'click', wordPracticeClearMarks);
   safeOn('btnWordExit', 'click', () => exitWordPractice());
+  safeOn('btnWordDone', 'click', wordPracticeMarkDone);
+  safeOn('btnResumePractice', 'click', actionResumeWordPractice);
   safeOn('wordSpeedChips', 'click', (e) => {
     const chip = e.target?.closest?.('[data-word-speed]');
     if (chip) wordPracticeSetSpeed(Number(chip.getAttribute('data-word-speed')));
@@ -1325,6 +1365,30 @@ function bindAllEvents() {
     savePrefsSync();
     renderMainStage();
   });
+
+  // "接續練習": back to the sentence whose word-by-word practice was left unfinished, in whatever pack
+  // it is, and straight into the practice with the marks and the speed it had. Everything happens
+  // inside the tap, which iOS needs before the practice may play.
+  function actionResumeWordPractice() {
+    const target = getResumablePractice();
+    if (!target) {
+      showGiantHud('ℹ️', '沒有可以接續的逐字練習', '', 'border-sky-400/90');
+      renderMainStage();
+      return;
+    }
+    if (getWordPracticeView()) exitWordPractice({ silent: true });
+    if (state.isPlaying) pausePlaybackInPlace('接續練習');
+    if (state.currentPack !== target.pack) {
+      setReadyBackup(null);
+      state.currentPack = target.pack;
+    }
+    state.currentIndex = target.index;
+    state.repeatCountCurrent = 1;
+    state.pausedOffsetSec = 0;
+    document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+    savePrefsSync();
+    enterWordPractice();
+  }
 
   // Course Pack Selector & Delete
   safeOn('selectCoursePack', 'change', (e) => {
@@ -1718,6 +1782,7 @@ function bindAllEvents() {
           <div class="text-[11px] text-sky-400 truncate">${escapeHtml(it.zh || '')}</div>
         </div>
         <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
+        <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
         <span class="font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
       `;
       const starBtn = div.querySelector('[data-hard-star]');
@@ -1732,6 +1797,18 @@ function bindAllEvents() {
         e.stopPropagation();
         toggleHardMarkAt(idx, false);
         paintStar();
+      });
+      const masteredBtn = div.querySelector('[data-mastered-mark]');
+      const paintMastered = () => {
+        if (!masteredBtn) return;
+        masteredBtn.textContent = it.mastered ? '✅' : '◻️';
+        masteredBtn.className = `w-8 h-8 rounded-xl border text-sm shrink-0 ${it.mastered ? 'bg-emerald-400/20 border-emerald-400/60' : 'bg-slate-900 border-slate-700 opacity-50'}`;
+      };
+      paintMastered();
+      masteredBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setMasteredMarkAt(idx, !it.mastered, false);
+        paintMastered();
       });
       div.addEventListener('click', () => {
         state.currentIndex = idx;
@@ -2189,7 +2266,7 @@ function bindAllEvents() {
   });
 
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
-  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly', 'wordMode', 'wordStart', 'wordEnd'];
+  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly', 'reviewOnly', 'wordMode', 'wordStart', 'wordEnd', 'wordDone'];
   const keyActionHandlers = {
     prev: actionPrevSentence,
     restart: actionRestartCurrentSentence,
@@ -2200,9 +2277,11 @@ function bindAllEvents() {
     ai: () => actionAiExplainCurrentSentence(false),
     hard: actionToggleHardMark,
     hardOnly: actionToggleHardOnly,
+    reviewOnly: actionToggleReviewOnly,
     wordMode: () => { toggleWordPractice(); },
     wordStart: wordPracticeSetStart,
-    wordEnd: wordPracticeSetEnd
+    wordEnd: wordPracticeSetEnd,
+    wordDone: wordPracticeMarkDone
   };
 
   let heldPlayCode = null;

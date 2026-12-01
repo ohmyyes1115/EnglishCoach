@@ -202,8 +202,15 @@
           <button id="btnToggleHardOnly" type="button" title="只播放標成難句的句子，其他句子跳過；再按一次恢復全部" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
             🎯 只練難句
           </button>
+          <button id="btnToggleReviewOnly" type="button" title="只播放練好的句子，依序循環，其他句子跳過；再按一次恢復全部" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
+            📚 總複習
+          </button>
           <button id="btnWordPractice" type="button" title="把這一句拆成一個一個字，慢速無限循環，可以設起點和終點，再逐步加速到原速" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
             🔬 逐字練習
+          </button>
+          <!-- Shown while a word-by-word practice was left unfinished on another sentence or in another pack -->
+          <button id="btnResumePractice" type="button" class="hidden px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 font-sans font-bold transition">
+            ↩️ 接續練習
           </button>
           <button id="badgeAiParsed" type="button" title="此句已有 AI 解析快取，點擊直接展開 (0ms 免消耗額度)" class="hidden px-2.5 py-1 rounded-full bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/60 text-violet-200 font-sans font-bold transition">
             ✨ 已解析
@@ -243,13 +250,14 @@
             <button id="btnWordSetEnd" type="button" title="把正在念的這個字設為終點：之後只循環起點到終點" class="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 font-bold transition">↔️ 設為終點</button>
             <button id="btnWordReturn" type="button" title="馬上跳回起點接著念；還沒設起點時回到句子開頭" class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/60 text-sky-200 font-bold transition">↩️ 回到起點</button>
             <button id="btnWordClear" type="button" title="取消起點和終點，回到整句循環" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold transition">🧹 清除起訖</button>
-            <button id="btnWordExit" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold transition ml-auto">✕ 結束</button>
+            <button id="btnWordDone" type="button" title="這一句練好了：標成練好（之後可以總複習）並結束逐字練習" class="px-2.5 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 border border-emerald-200 text-slate-950 font-black transition ml-auto">✅ 練好了</button>
+            <button id="btnWordExit" type="button" title="先停在這裡：下次按「接續練習」會回到這一句，起點、終點和語速都還在" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold transition">✕ 結束</button>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
             <span class="text-slate-400 font-bold">語速：</span>
             <div id="wordSpeedChips" class="flex flex-wrap gap-1.5"></div>
           </div>
-          <div class="text-[11px] text-slate-500 leading-relaxed">整句會一直循環。點任何一個字，或用下方的上一個字／下一個字：從那個字接著念。「設為起點」記住正在念的字，之後按「回到起點」馬上跳回那裡；再「設為終點」就只循環起點到終點。播放、加速和遙控器的對應按鍵都可以用；「回到這句開頭」的按鍵在這裡是回到起點。</div>
+          <div class="text-[11px] text-slate-500 leading-relaxed">整句會一直循環。點任何一個字，或用下方的上一個字／下一個字：從那個字接著念。「設為起點」記住正在念的字，之後按「回到起點」馬上跳回那裡；再「設為終點」就只循環起點到終點。播放、加速和遙控器的對應按鍵都可以用；「回到這句開頭」的按鍵在這裡是回到起點。還沒練完就按「結束」：之後不管在哪一份教材，按「↩️ 接續練習」都會回到這一句、同樣的起訖和語速。練完按「✅ 練好了」：這一句會加入「📚 總複習」。</div>
           <div id="wordPracticeAsrNote" class="hidden text-[11px] text-amber-300/90">這一句的文字和辨識結果對不起來，這裡顯示的是辨識出來的字。</div>
         </div>
 
@@ -622,7 +630,7 @@
       <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between">
         <div>
           <h2 class="text-sm sm:text-base font-black text-white">📋 本課句子清單與快速跳轉</h2>
-          <p class="text-[11px] text-slate-400">點擊任一句可直接跳轉播放；點 ☆ 可標成難句。系統會自動記住每個教材包的最後練習位置</p>
+          <p class="text-[11px] text-slate-400">點擊任一句可直接跳轉播放；點 ☆ 可標成難句，點 ◻️ 可標成練好（總複習會播放）。系統會自動記住每個教材包的最後練習位置</p>
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <button id="btnOpenPackTranslate" type="button" title="用你金鑰可用的最強模型，一次把整個教材包翻成中文" class="px-2.5 py-1.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/50 text-violet-200 text-xs font-bold whitespace-nowrap">

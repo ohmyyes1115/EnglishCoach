@@ -281,11 +281,13 @@ export function unlockiOSAudioAndSpeechSynchronously() {
 // CONFIRMATION TONES (actions done without looking at the screen)
 // ==========================================
 // Each cue is a short run of notes; the shape tells them apart by ear:
-// two notes = one sentence's mark, three notes = the "hard only" mode, rising = on, falling = off,
-// two low notes of the same pitch = nothing was done.
+// two notes = one sentence's mark (higher pair: "mastered"), three notes = a mode that plays only the
+// marked sentences, rising = on, falling = off, two low notes of the same pitch = nothing was done.
 const CUE_TONES = {
   hardOn: [659, 988],
   hardOff: [988, 659],
+  masteredOn: [880, 1319],
+  masteredOff: [1319, 880],
   modeOn: [523, 659, 784],
   modeOff: [784, 659, 523],
   denied: [311, 311],
@@ -1168,6 +1170,7 @@ function writePackBackupInto(zip, pack) {
       aiGrammarNote: it.aiGrammarNote || '',
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
+      mastered: Boolean(it.mastered),
       wordTimes: sanitizeWordTimes(it.wordTimes),
       durationSec: Number(it.durationSec) || 2.8,
       audioFile: null,
@@ -1633,6 +1636,7 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
       aiGrammarNote: asText(src.aiGrammarNote),
       wordNotes,
       hard: src.hard === true,
+      mastered: src.mastered === true,
       wordTimes: sanitizeWordTimes(src.wordTimes),
       audioDataUri,
       durationSec: Number(src.durationSec) > 0 ? Number(src.durationSec) : 2.8

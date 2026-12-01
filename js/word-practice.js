@@ -28,7 +28,7 @@ import {
 } from './audio-processor.js';
 
 import { estimateAudioCost, recordSpend } from './cost.js';
-import { pausePlaybackInPlace, setPlayerActionInterceptor } from './player-engine.js';
+import { pausePlaybackInPlace, setPlayerActionInterceptor, setMasteredMarkAt } from './player-engine.js';
 
 // Slow to original; the speed key goes up one step and from the original speed back to the slowest
 export const WORD_SPEED_STEPS = [0.3, 0.5, 0.75, 0.85, 1.0];
@@ -362,6 +362,23 @@ function savePractice() {
       speedIndex: practice.speedIndex
     }));
   } catch (e) {}
+}
+
+function clearSavedPractice() {
+  try { safeStorage.removeItem(WORD_PRACTICE_LS_KEY); } catch (e) {}
+}
+
+// The practice that was left unfinished: the sentence practised last, with its marks and speed.
+// It stays until that sentence is marked as mastered or another sentence is practised.
+// null when there is none, or when its pack or sentence is gone.
+export function getResumablePractice() {
+  const saved = loadSavedPractice();
+  if (!saved || typeof saved.packId !== 'string') return null;
+  const pack = state.packs.find((p) => p && p.id === saved.packId);
+  const index = Number(saved.index);
+  const item = Number.isInteger(index) ? pack?.items?.[index] : null;
+  if (!item || item.mastered || !item.audioDataUri) return null;
+  return { pack, index, item };
 }
 
 function describeWord(index) {
@@ -747,6 +764,17 @@ export function wordPracticeSetSpeed(speedIndex) {
   if (!(idx >= 0 && idx < WORD_SPEED_STEPS.length)) return;
   practice.speedIndex = idx;
   syncAudio();
+}
+
+// "練好了": the sentence is marked as mastered (it joins the review mode) and the practice ends.
+// Nothing is left to resume.
+export function wordPracticeMarkDone() {
+  if (!practice || practice.loading) return;
+  const index = practice.index;
+  clearSavedPractice();
+  exitWordPractice({ silent: true });
+  // Renders the stage and shows what was done
+  setMasteredMarkAt(index, true, true);
 }
 
 export function exitWordPractice({ silent = false } = {}) {

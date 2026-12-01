@@ -53,11 +53,13 @@ export const DEFAULT_KEYMAP = {
   ai:      { label: 'AI 簡答翻譯與解析', codes: ['KeyE', 'KeyA'] },
   hard:    { label: '標記 / 取消難句', codes: ['KeyH'] },
   hardOnly: { label: '只練難句 開 / 關', codes: ['KeyF'] },
+  reviewOnly: { label: '總複習 開 / 關（只播練好的句子）', codes: ['KeyV'] },
   // Word-by-word practice. While it runs, 上一句 / 下一句 move one word, 切換語速 speeds up and
   // 回到這句開頭 returns to the practice range.
   wordMode: { label: '逐字練習 開 / 關', codes: ['KeyW'] },
   wordStart: { label: '逐字練習：設為起點', codes: ['BracketLeft'] },
-  wordEnd: { label: '逐字練習：設為終點', codes: ['BracketRight'] }
+  wordEnd: { label: '逐字練習：設為終點', codes: ['BracketRight'] },
+  wordDone: { label: '逐字練習：這句練好了', codes: ['KeyD'] }
 };
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
@@ -92,6 +94,9 @@ export const state = {
   zhSpeakMode: 'off',
   // Practise only the sentences marked as hard (item.hard). Takes effect while the pack has at least one.
   hardOnly: false,
+  // Review: play only the sentences marked as mastered (item.mastered), with the same condition.
+  // The two modes exclude each other: switching one on switches the other off.
+  reviewOnly: false,
   speedIndex: 0,
   subMode: 'both', // 'both' | 'en' | 'hide'
   isPlaying: false,
@@ -327,6 +332,7 @@ export function sanitizePackForIndexedDB(pack) {
       aiGrammarNote: it.aiGrammarNote || '',
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
+      mastered: Boolean(it.mastered),
       wordTimes: sanitizeWordTimes(it.wordTimes),
       audioDataUri: it.audioDataUri || null,
       durationSec: Number(it.durationSec) || 2.8
@@ -335,42 +341,68 @@ export function sanitizePackForIndexedDB(pack) {
 }
 
 // ==========================================
-// HARD SENTENCES (item.hard) & "HARD ONLY" PRACTICE MODE
+// SENTENCE MARKS & THE MODES THAT PLAY ONLY THE MARKED SENTENCES
+//   item.hard     "難句"  -> "只練難句" (state.hardOnly)
+//   item.mastered "練好了" -> "總複習"   (state.reviewOnly)
 // ==========================================
 export function countHardSentences(pack) {
   return (pack?.items || []).filter((it) => it && it.hard).length;
 }
 
-// The mode only has an effect while the current pack has a marked sentence; otherwise everything plays
+export function countMasteredSentences(pack) {
+  return (pack?.items || []).filter((it) => it && it.mastered).length;
+}
+
+// The mark the running mode plays: 'hard', 'mastered', or null when everything plays.
+// A mode only has an effect while the current pack has a sentence with its mark.
+export function activeSentenceFilter() {
+  if (state.reviewOnly && countMasteredSentences(state.currentPack) > 0) return 'mastered';
+  if (state.hardOnly && countHardSentences(state.currentPack) > 0) return 'hard';
+  return null;
+}
+
 export function isHardOnlyActive() {
-  return Boolean(state.hardOnly) && countHardSentences(state.currentPack) > 0;
+  return activeSentenceFilter() === 'hard';
+}
+
+export function isReviewActive() {
+  return activeSentenceFilter() === 'mastered';
 }
 
 // The sentence that follows `fromIndex` in direction +1 / -1, wrapping around the pack.
-// In hard-only mode the sentences that are not marked are skipped.
+// While a mode runs, the sentences without its mark are skipped.
 export function stepSentenceIndex(fromIndex, direction) {
   const items = state.currentPack?.items || [];
   const total = items.length;
   if (total === 0) return 0;
-  const hardOnly = isHardOnlyActive();
+  const mark = activeSentenceFilter();
   for (let n = 1; n <= total; n++) {
     const idx = (((fromIndex + direction * n) % total) + total) % total;
-    if (!hardOnly || items[idx]?.hard) return idx;
+    if (!mark || items[idx]?.[mark]) return idx;
   }
   return fromIndex;
 }
 
-// Where "back to the first sentence" goes: the first marked sentence in hard-only mode
+// Where "back to the first sentence" goes: the first marked sentence while a mode runs
 export function firstSentenceIndex() {
-  if (!isHardOnlyActive()) return 0;
-  return Math.max(0, (state.currentPack?.items || []).findIndex((it) => it && it.hard));
+  const mark = activeSentenceFilter();
+  if (!mark) return 0;
+  return Math.max(0, (state.currentPack?.items || []).findIndex((it) => it && it[mark]));
 }
 
-// 1-based position of sentence `index` among the marked ones (0 when it is not marked)
-export function hardSentencePosition(index) {
+// 1-based position of sentence `index` among the ones with `mark` (0 when it does not have it)
+function markedSentencePosition(index, mark) {
   const items = state.currentPack?.items || [];
-  if (!items[index]?.hard) return 0;
-  return items.slice(0, index + 1).filter((it) => it && it.hard).length;
+  if (!items[index]?.[mark]) return 0;
+  return items.slice(0, index + 1).filter((it) => it && it[mark]).length;
+}
+
+export function hardSentencePosition(index) {
+  return markedSentencePosition(index, 'hard');
+}
+
+export function masteredSentencePosition(index) {
+  return markedSentencePosition(index, 'mastered');
 }
 
 let lastPackSaveErrorName = '';
@@ -540,6 +572,7 @@ export function savePrefsSync() {
       gapMode: state.gapMode,
       zhSpeakMode: state.zhSpeakMode,
       hardOnly: Boolean(state.hardOnly),
+      reviewOnly: Boolean(state.reviewOnly),
       speedIndex: state.speedIndex,
       speed: SPEED_STEPS[state.speedIndex] || 1.0,
       subMode: state.subMode

@@ -12,7 +12,9 @@ import {
   savePrefsSync,
   savePackToDB,
   countHardSentences,
+  countMasteredSentences,
   isHardOnlyActive,
+  isReviewActive,
   stepSentenceIndex,
   firstSentenceIndex
 } from './state-storage.js';
@@ -1153,7 +1155,9 @@ export function actionResetToFirstSentence() {
   playerCallbacks.onRenderMainStage();
   showGiantHud(
     '⏮️',
-    isHardOnlyActive() ? `已回到第一個難句 (#${formatIdx(state.currentIndex + 1)})` : '已回到第 #01 句',
+    isReviewActive()
+      ? `已回到第一個練好的句子 (#${formatIdx(state.currentIndex + 1)})`
+      : (isHardOnlyActive() ? `已回到第一個難句 (#${formatIdx(state.currentIndex + 1)})` : '已回到第 #01 句'),
     state.currentPack.items[state.currentIndex].en,
     'border-sky-400/90'
   );
@@ -1218,10 +1222,85 @@ export function actionToggleHardOnly() {
     showGiantHud('☆', '這份教材還沒有難句', '先在不熟的句子按「難句」標記', 'border-slate-500/90');
   } else {
     state.hardOnly = true;
+    state.reviewOnly = false; // one mode at a time
     playCueTone('modeOn');
     showGiantHud('🎯', '只練難句', `共 ${count} 句，其他句子會跳過`, 'border-amber-400/90');
     // Start from a marked sentence: the next one when the current sentence is not marked
     if (!pack.items[state.currentIndex]?.hard) {
+      state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
+      state.repeatCountCurrent = 1;
+      state.pausedOffsetSec = 0;
+      document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+      savePrefsSync();
+      if (state.isPlaying) {
+        playCurrentSentenceClip(false, 0);
+        return;
+      }
+    }
+  }
+  savePrefsSync();
+  playerCallbacks.onRenderMainStage();
+}
+
+// ==========================================
+// MASTERED SENTENCES: MARK & REVIEW MODE ("總複習")
+// ==========================================
+// A sentence is marked as mastered when its speaking practice is finished ("練好了" in the word-by-word
+// practice, or the ✅ in the sentence list). The review mode plays only those, in order, round and round.
+export async function setMasteredMarkAt(index, mastered, showHud = true) {
+  const pack = state.currentPack;
+  const item = pack?.items?.[index];
+  if (!item) return;
+  const countBefore = countMasteredSentences(pack);
+  item.mastered = Boolean(mastered);
+  const count = countMasteredSentences(pack);
+  // Same rule as the hard-only mode: no effect on a pack without marks, so the first mark in such a
+  // pack must not silently turn the mode on, and removing the last mark ends it
+  let modeEnded = false;
+  if (state.reviewOnly && (countBefore === 0 || count === 0)) {
+    modeEnded = countBefore > 0;
+    state.reviewOnly = false;
+    savePrefsSync();
+  }
+  playerCallbacks.onRenderMainStage();
+  if (showHud) {
+    playCueTone(modeEnded ? 'modeOff' : item.mastered ? 'masteredOn' : 'masteredOff');
+    showGiantHud(
+      item.mastered ? '✅' : '◻️',
+      item.mastered ? `已標為練好 (#${formatIdx(index + 1)})` : `已取消練好標記 (#${formatIdx(index + 1)})`,
+      modeEnded ? '已經沒有練好的句子，恢復播放全部句子' : `這份教材共 ${count} 句可以總複習`,
+      item.mastered ? 'border-emerald-400/90' : 'border-slate-500/90'
+    );
+  }
+  if (state.packs.includes(pack)) {
+    const saved = await savePackToDB(pack);
+    if (!saved) {
+      playCueTone('denied');
+      showGiantHud('⚠️', '練好標記沒有存進裝置', '重新整理後會遺失（詳見診斷紀錄）', 'border-rose-400/90');
+    }
+  }
+}
+
+export function actionToggleReviewOnly() {
+  unlockiOSAudioAndSpeechSynchronously();
+  const pack = state.currentPack;
+  if (!pack || !pack.items.length) return;
+  const count = countMasteredSentences(pack);
+  if (isReviewActive()) {
+    state.reviewOnly = false;
+    playCueTone('modeOff');
+    showGiantHud('📚', '已關閉總複習', '恢復播放全部句子', 'border-sky-400/90');
+  } else if (count === 0) {
+    state.reviewOnly = false;
+    playCueTone('denied');
+    showGiantHud('◻️', '這份教材還沒有練好的句子', '逐字練習完按「練好了」，或在句子清單點 ✅', 'border-slate-500/90');
+  } else {
+    state.reviewOnly = true;
+    state.hardOnly = false; // one mode at a time
+    playCueTone('modeOn');
+    showGiantHud('📚', '總複習', `共 ${count} 句練好的句子，依序循環播放`, 'border-emerald-400/90');
+    // Start from a mastered sentence: the next one when the current sentence is not marked
+    if (!pack.items[state.currentIndex]?.mastered) {
       state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
       state.repeatCountCurrent = 1;
       state.pausedOffsetSec = 0;
