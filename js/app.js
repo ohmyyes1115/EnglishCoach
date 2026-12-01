@@ -979,13 +979,15 @@ function renderSpeedLadder(btn, ladder, dy, isFlick = false) {
   rows.push(`<div class="text-[10px] font-bold text-amber-200 text-center pt-0.5 whitespace-nowrap overflow-hidden">${hint}</div>`);
   el.innerHTML = rows.join('');
 
+  // Shown before it is measured: while still hidden (display: none) its width reads as 0, and the
+  // ladder was then placed as if it had no width, running off the right edge until the next move
+  el.classList.remove('hidden');
   // Above the button, kept inside the screen
   const r = btn.getBoundingClientRect();
   const w = el.offsetWidth;
   const left = Math.max(6, Math.min(window.innerWidth - w - 6, r.left + r.width / 2 - w / 2));
   el.style.left = `${left}px`;
   el.style.bottom = `${Math.max(6, window.innerHeight - r.top + 8)}px`;
-  el.classList.remove('hidden');
   return target;
 }
 
