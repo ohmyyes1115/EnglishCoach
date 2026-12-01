@@ -70,25 +70,51 @@ export function createToneWavDataUri(durationSec = 2.8, freqHz = 440, gain = 0.0
   return 'data:audio/wav;base64,' + btoa(binary);
 }
 
+// Soft limiter: unchanged up to the knee, then bent smoothly towards full scale. The curve has no
+// step at the knee (plain tanh above 0.75 turned 0.76 into 0.64, a break in the waveform on every
+// loud peak).
+const LIMITER_KNEE = 0.75;
+const LIMITER_CEILING = 0.98;
+export function softLimitSample(value) {
+  const a = Math.abs(value);
+  if (!(a > LIMITER_KNEE)) return value;
+  const room = 1 - LIMITER_KNEE;
+  const out = Math.min(LIMITER_CEILING, LIMITER_KNEE + room * Math.tanh((a - LIMITER_KNEE) / room));
+  return value < 0 ? -out : out;
+}
+
+// How far a quiet recording may be turned up (46 dB). A recording whose loudest sentences peak at
+// -30 dB and whose quietest at -48 dB still comes out even; noise alone stays quiet.
+export const MAX_NORMALIZE_GAIN = 200;
+
 export function encodeMonoFloat32ToWavDataUri(samples, sampleRate, normMode = 'rms', globalGain = 1.0) {
   const len = samples.length;
   if (len === 0) return createToneWavDataUri(0.5, 300, 0.001);
 
   let gain = 1.0;
   if (normMode === 'rms') {
-    // Active Speech RMS (-16 dBFS target = 0.158) ignoring silence
+    // Active Speech RMS (-16 dBFS target = 0.158) ignoring silence.
+    // What counts as silence follows the clip's own level: in a normal recording everything under
+    // 0.008, in a quiet one everything 26 dB under its peak. (A fixed 0.008 left nothing to measure
+    // in a sentence recorded below -42 dB, and the correction fell back to a guess.)
+    let peak = 0;
+    for (let i = 0; i < len; i++) {
+      const v = Math.abs(samples[i]);
+      if (v > peak) peak = v;
+    }
+    const silenceBelow = Math.min(0.008, peak * 0.05);
     let sumSq = 0;
     let activeCount = 0;
     for (let i = 0; i < len; i++) {
       const v = Math.abs(samples[i]);
-      if (v > 0.008) {
+      if (v > silenceBelow) {
         sumSq += samples[i] * samples[i];
         activeCount++;
       }
     }
     const rms = activeCount > 50 ? Math.sqrt(sumSq / activeCount) : 0.05;
     const targetRms = 0.158; // -16 dBFS
-    gain = Math.min(6.0, Math.max(0.4, targetRms / Math.max(0.005, rms)));
+    gain = Math.min(MAX_NORMALIZE_GAIN, Math.max(0.4, targetRms / Math.max(targetRms / MAX_NORMALIZE_GAIN, rms)));
   } else if (normMode === 'global') {
     gain = globalGain;
   }
@@ -113,13 +139,8 @@ export function encodeMonoFloat32ToWavDataUri(samples, sampleRate, normMode = 'r
   view.setUint32(40, len * 2, true);
 
   for (let i = 0; i < len; i++) {
-    let s = samples[i] * gain;
     // Soft limiter above 0.75 to prevent plosive clipping
-    if (Math.abs(s) > 0.75) {
-      s = Math.tanh(s);
-    }
-    s = Math.max(-0.98, Math.min(0.98, s));
-    view.setInt16(44 + i * 2, s * 32767, true);
+    view.setInt16(44 + i * 2, softLimitSample(samples[i] * gain) * 32767, true);
   }
 
   const bytes = new Uint8Array(buffer);
@@ -923,7 +944,8 @@ export function buildSplitPackFromVad(packName, normMode = 'rms') {
       const a = Math.abs(raw[i]);
       if (a > maxPeak) maxPeak = a;
     }
-    globalGain = Math.min(4.0, 0.88 / maxPeak);
+    // A quiet recording is brought up to the same peak as a loud one (the limit used to be 4x)
+    globalGain = Math.min(MAX_NORMALIZE_GAIN, 0.88 / maxPeak);
   }
 
   const items = state.vadSegments.map((seg, idx) => {
@@ -1938,11 +1960,7 @@ function encodeFloat32SliceToWavArrayBuffer(samples, sampleRate) {
   view.setUint32(40, len * 2, true);
 
   for (let i = 0; i < len; i++) {
-    let s = samples[i] * gain;
-    if (Math.abs(s) > 0.75) s = Math.tanh(s);
-    if (s > 0.98) s = 0.98;
-    else if (s < -0.98) s = -0.98;
-    view.setInt16(44 + i * 2, s * 32767, true);
+    view.setInt16(44 + i * 2, softLimitSample(samples[i] * gain) * 32767, true);
   }
   return buffer;
 }
