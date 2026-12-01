@@ -892,10 +892,14 @@ async function initApplication() {
 //   - a quick flick (shorter than SPEED_FLICK_MAX_MS) is always exactly one step, however far it went
 //   - a slow drag picks the speed on the ladder: one step per SPEED_SWIPE_STEP_PX of travel
 // The speed stops at the slowest and the fastest instead of wrapping round. A tap still cycles as before.
+// Holding the finger still for SPEED_LADDER_HOLD_MS opens the ladder before any movement, so the speeds
+// can be read first; lifting the finger without dragging then leaves the speed as it is.
 const SPEED_SWIPE_STEP_PX = 44;
 // Less vertical movement than this counts as a tap
 const SPEED_SWIPE_START_PX = 12;
 const SPEED_FLICK_MAX_MS = 260;
+// Longer than a flick, so a flick never opens the ladder first; a little longer than an ordinary tap
+const SPEED_LADDER_HOLD_MS = 350;
 let speedSwipeUsedUntil = 0;
 
 // The speeds slow to fast and the current one, for the normal player or the word-by-word practice
@@ -918,6 +922,9 @@ function renderSpeedLadder(btn, ladder, dy) {
     el = document.createElement('div');
     el.id = 'speedSwipeLadder';
     el.className = 'fixed z-50 pointer-events-none bg-slate-900/95 border-2 border-amber-400/80 rounded-2xl shadow-2xl p-2 flex flex-col gap-1';
+    // A fixed width: the hint line and the "目前" mark change while dragging, and a width that
+    // followed the text made the ladder grow and shrink (and shift sideways, as it is centred)
+    el.style.width = '10.5rem';
     document.body.appendChild(el);
   }
   const { speeds, current } = ladder;
@@ -946,12 +953,16 @@ function renderSpeedLadder(btn, ladder, dy) {
     const fill = i === nextIdx && nextIdx !== target
       ? `<span class="absolute inset-y-0 left-0 bg-amber-400/35" style="width:${Math.round(progress * 100)}%"></span>`
       : '';
-    rows.push(`<div class="relative overflow-hidden rounded-lg border-2 px-3 py-1 text-sm font-black font-mono text-center ${cls}">${fill}<span class="relative">${speeds[i].toFixed(2)}x${isCurrent && !isTarget ? ' <span class="text-[10px] font-bold">目前</span>' : ''}</span></div>`);
+    // "目前" sits at the right edge on its own, so the speed itself stays put in the middle
+    const nowMark = isCurrent && !isTarget
+      ? '<span class="absolute inset-y-0 right-2 flex items-center text-[10px] font-bold">目前</span>'
+      : '';
+    rows.push(`<div class="relative overflow-hidden rounded-lg border-2 px-3 py-1 text-sm font-black font-mono text-center ${cls}">${fill}<span class="relative">${speeds[i].toFixed(2)}x</span>${nowMark}</div>`);
   }
   const hint = target === current
     ? (rawSteps === 0 ? '上滑加速・下滑減速' : (dir > 0 ? '已經是最快' : '已經是最慢'))
     : '放開套用｜拖回原處取消';
-  rows.push(`<div class="text-[10px] font-bold text-amber-200 text-center pt-0.5 whitespace-nowrap">${hint}</div>`);
+  rows.push(`<div class="text-[10px] font-bold text-amber-200 text-center pt-0.5 whitespace-nowrap overflow-hidden">${hint}</div>`);
   el.innerHTML = rows.join('');
 
   // Above the button, kept inside the screen
@@ -973,22 +984,42 @@ function bindSpeedButtonSwipe() {
   if (!btn || !window.PointerEvent) return;
   // Without this the page scrolls instead of the finger's movement reaching the button
   btn.style.touchAction = 'none';
+  // A long press must not bring up the system's callout / context menu, which would cancel the drag
+  btn.style.webkitTouchCallout = 'none';
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
   let drag = null;
+
+  const openLadder = (d, dy) => {
+    d.swiping = true;
+    d.ladder = currentSpeedLadder();
+    d.target = renderSpeedLadder(btn, d.ladder, dy);
+  };
 
   btn.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, startMs: Date.now(), swiping: false, ladder: null, target: -1 };
+    const d = { id: e.pointerId, startX: e.clientX, startY: e.clientY, startMs: Date.now(), swiping: false, ladder: null, target: -1, holdTimer: null };
+    // Held still: open the ladder now instead of waiting for the finger to move
+    d.holdTimer = setTimeout(() => {
+      d.holdTimer = null;
+      if (drag !== d || d.swiping) return;
+      openLadder(d, 0);
+      try { navigator.vibrate?.(10); } catch (err) {}
+    }, SPEED_LADDER_HOLD_MS);
+    drag = d;
     try { btn.setPointerCapture(e.pointerId); } catch (err) {}
   });
 
   btn.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.id) return;
     const dy = e.clientY - drag.startY;
+    if (Math.abs(dy) >= SPEED_SWIPE_START_PX) drag.dragged = true;
     if (!drag.swiping) {
       // Mostly vertical and far enough: a swipe from here on (a tap that wobbles stays a tap)
       if (Math.abs(dy) < SPEED_SWIPE_START_PX || Math.abs(dy) < Math.abs(e.clientX - drag.startX)) return;
-      drag.swiping = true;
-      drag.ladder = currentSpeedLadder();
+      clearTimeout(drag.holdTimer);
+      drag.holdTimer = null;
+      openLadder(drag, dy);
+      return;
     }
     const target = renderSpeedLadder(btn, drag.ladder, dy);
     if (target !== drag.target) {
@@ -1003,6 +1034,7 @@ function bindSpeedButtonSwipe() {
     if (!drag || e.pointerId !== drag.id) return;
     const d = drag;
     drag = null;
+    clearTimeout(d.holdTimer);
     hideSpeedLadder();
     if (!d.swiping) return;
     speedSwipeUsedUntil = Date.now() + 400;
@@ -1011,7 +1043,8 @@ function bindSpeedButtonSwipe() {
     const isFlick = Date.now() - d.startMs < SPEED_FLICK_MAX_MS;
     const steps = isFlick ? Math.sign(speedStepsForDrag(dy)) : speedStepsForDrag(dy);
     if (steps) actionShiftSpeed(steps);
-    else showGiantHud('↩️', '已取消調速', '', 'border-slate-500/90');
+    // Opened by holding and let go without dragging: only looked, nothing to report
+    else if (d.dragged) showGiantHud('↩️', '已取消調速', '', 'border-slate-500/90');
   };
   btn.addEventListener('pointerup', (e) => endDrag(e, false));
   btn.addEventListener('pointercancel', (e) => endDrag(e, true));
