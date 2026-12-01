@@ -79,7 +79,8 @@ import {
   actionTogglePlayPause,
   actionNextSentence,
   actionCycleSpeed,
-  actionStepSpeed,
+  actionShiftSpeed,
+  getMainSpeedLadder,
   actionToggleInfiniteLoop,
   actionResetToFirstSentence,
   triggerCopyCurrentSentence,
@@ -885,13 +886,87 @@ async function initApplication() {
 }
 
 // ---- Swipe up / down on the speed button ----
-// Up is faster, down is slower. Dragging goes on step by step: every SPEED_SWIPE_STEP_PX of travel is
-// one more step, so a short flick is exactly one step and a long drag several. The speed stops at the
-// slowest and the fastest instead of wrapping round. A tap still cycles as before.
-const SPEED_SWIPE_STEP_PX = 32;
-// Less movement than this counts as a tap
-const SPEED_SWIPE_START_PX = 14;
+// Up is faster, down is slower. While the finger is down a ladder of all the speeds shows above the
+// button: it marks the speed that will be chosen and fills up towards the next step, so it is clear how
+// much further to drag. Nothing changes until the finger is lifted; dragging back to the start cancels.
+//   - a quick flick (shorter than SPEED_FLICK_MAX_MS) is always exactly one step, however far it went
+//   - a slow drag picks the speed on the ladder: one step per SPEED_SWIPE_STEP_PX of travel
+// The speed stops at the slowest and the fastest instead of wrapping round. A tap still cycles as before.
+const SPEED_SWIPE_STEP_PX = 44;
+// Less vertical movement than this counts as a tap
+const SPEED_SWIPE_START_PX = 12;
+const SPEED_FLICK_MAX_MS = 260;
 let speedSwipeUsedUntil = 0;
+
+// The speeds slow to fast and the current one, for the normal player or the word-by-word practice
+function currentSpeedLadder() {
+  const word = getWordPracticeView();
+  if (word && !word.loading) return { speeds: word.speeds, current: word.speedIndex };
+  return getMainSpeedLadder();
+}
+
+// Steps for a drag of dy px (screen y grows downwards, so up is negative = faster)
+function speedStepsForDrag(dy) {
+  const dist = Math.abs(dy);
+  if (dist < SPEED_SWIPE_START_PX) return 0;
+  return Math.sign(-dy) * (1 + Math.floor((dist - SPEED_SWIPE_START_PX) / SPEED_SWIPE_STEP_PX));
+}
+
+function renderSpeedLadder(btn, ladder, dy) {
+  let el = document.getElementById('speedSwipeLadder');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'speedSwipeLadder';
+    el.className = 'fixed z-50 pointer-events-none bg-slate-900/95 border-2 border-amber-400/80 rounded-2xl shadow-2xl p-2 flex flex-col gap-1';
+    document.body.appendChild(el);
+  }
+  const { speeds, current } = ladder;
+  const maxIdx = speeds.length - 1;
+  const rawSteps = speedStepsForDrag(dy);
+  const target = Math.max(0, Math.min(maxIdx, current + rawSteps));
+  // How far the finger is towards the next step in the direction it is moving (0..1)
+  const dist = Math.abs(dy);
+  const dir = dy < 0 ? 1 : -1;
+  const atEnd = dist >= SPEED_SWIPE_START_PX && (target === (dir > 0 ? maxIdx : 0));
+  const progress = atEnd ? 1 : dist < SPEED_SWIPE_START_PX
+    ? dist / SPEED_SWIPE_START_PX
+    : ((dist - SPEED_SWIPE_START_PX) % SPEED_SWIPE_STEP_PX) / SPEED_SWIPE_STEP_PX;
+  const nextIdx = atEnd ? -1 : target + (dist < SPEED_SWIPE_START_PX ? (dy === 0 ? 0 : dir) : dir);
+
+  // Fastest at the top, like the direction of the swipe
+  const rows = [];
+  for (let i = maxIdx; i >= 0; i--) {
+    const isTarget = i === target;
+    const isCurrent = i === current;
+    const cls = isTarget
+      ? 'bg-amber-400 text-slate-950 border-amber-200'
+      : isCurrent
+        ? 'bg-slate-800 text-amber-200 border-amber-400/60 border-dashed'
+        : 'bg-slate-800/70 text-slate-300 border-transparent';
+    const fill = i === nextIdx && nextIdx !== target
+      ? `<span class="absolute inset-y-0 left-0 bg-amber-400/35" style="width:${Math.round(progress * 100)}%"></span>`
+      : '';
+    rows.push(`<div class="relative overflow-hidden rounded-lg border-2 px-3 py-1 text-sm font-black font-mono text-center ${cls}">${fill}<span class="relative">${speeds[i].toFixed(2)}x${isCurrent && !isTarget ? ' <span class="text-[10px] font-bold">目前</span>' : ''}</span></div>`);
+  }
+  const hint = target === current
+    ? (rawSteps === 0 ? '上滑加速・下滑減速' : (dir > 0 ? '已經是最快' : '已經是最慢'))
+    : '放開套用｜拖回原處取消';
+  rows.push(`<div class="text-[10px] font-bold text-amber-200 text-center pt-0.5 whitespace-nowrap">${hint}</div>`);
+  el.innerHTML = rows.join('');
+
+  // Above the button, kept inside the screen
+  const r = btn.getBoundingClientRect();
+  const w = el.offsetWidth;
+  const left = Math.max(6, Math.min(window.innerWidth - w - 6, r.left + r.width / 2 - w / 2));
+  el.style.left = `${left}px`;
+  el.style.bottom = `${Math.max(6, window.innerHeight - r.top + 8)}px`;
+  el.classList.remove('hidden');
+  return target;
+}
+
+function hideSpeedLadder() {
+  document.getElementById('speedSwipeLadder')?.classList.add('hidden');
+}
 
 function bindSpeedButtonSwipe() {
   const btn = document.getElementById('btnControlSpeed');
@@ -902,42 +977,44 @@ function bindSpeedButtonSwipe() {
 
   btn.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    drag = { id: e.pointerId, anchorY: e.clientY, startX: e.clientX, startY: e.clientY, swiping: false };
+    drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, startMs: Date.now(), swiping: false, ladder: null, target: -1 };
     try { btn.setPointerCapture(e.pointerId); } catch (err) {}
   });
 
   btn.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.id) return;
-    // Screen y grows downwards: moving up (smaller y) is faster
+    const dy = e.clientY - drag.startY;
     if (!drag.swiping) {
-      const dy = e.clientY - drag.startY;
-      // Mostly vertical and far enough: a swipe from here on
+      // Mostly vertical and far enough: a swipe from here on (a tap that wobbles stays a tap)
       if (Math.abs(dy) < SPEED_SWIPE_START_PX || Math.abs(dy) < Math.abs(e.clientX - drag.startX)) return;
       drag.swiping = true;
-      // The first step comes as soon as the swipe is recognised, so a short flick is one step
-      actionStepSpeed(dy < 0 ? 1 : -1);
-      drag.anchorY = e.clientY;
-      return;
+      drag.ladder = currentSpeedLadder();
     }
-    // Then one more step for every full SPEED_SWIPE_STEP_PX of travel, either way
-    while (Math.abs(e.clientY - drag.anchorY) >= SPEED_SWIPE_STEP_PX) {
-      const dir = e.clientY < drag.anchorY ? 1 : -1;
-      if (!actionStepSpeed(dir)) {
-        // At the slowest / fastest: count again from here, so turning back steps at once
-        drag.anchorY = e.clientY;
-        break;
+    const target = renderSpeedLadder(btn, drag.ladder, dy);
+    if (target !== drag.target) {
+      if (drag.target !== -1) {
+        try { navigator.vibrate?.(8); } catch (err) {}
       }
-      drag.anchorY -= dir * SPEED_SWIPE_STEP_PX;
+      drag.target = target;
     }
   });
 
-  const endDrag = (e) => {
+  const endDrag = (e, cancelled) => {
     if (!drag || e.pointerId !== drag.id) return;
-    if (drag.swiping) speedSwipeUsedUntil = Date.now() + 400;
+    const d = drag;
     drag = null;
+    hideSpeedLadder();
+    if (!d.swiping) return;
+    speedSwipeUsedUntil = Date.now() + 400;
+    if (cancelled) return;
+    const dy = e.clientY - d.startY;
+    const isFlick = Date.now() - d.startMs < SPEED_FLICK_MAX_MS;
+    const steps = isFlick ? Math.sign(speedStepsForDrag(dy)) : speedStepsForDrag(dy);
+    if (steps) actionShiftSpeed(steps);
+    else showGiantHud('↩️', '已取消調速', '', 'border-slate-500/90');
   };
-  btn.addEventListener('pointerup', endDrag);
-  btn.addEventListener('pointercancel', endDrag);
+  btn.addEventListener('pointerup', (e) => endDrag(e, false));
+  btn.addEventListener('pointercancel', (e) => endDrag(e, true));
 }
 
 // ==========================================

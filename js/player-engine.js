@@ -70,10 +70,10 @@ export function setPlayerActionInterceptor(fn) {
   actionInterceptor = typeof fn === 'function' ? fn : null;
 }
 
-function interceptedByOtherMode(action) {
+function interceptedByOtherMode(action, arg) {
   if (!actionInterceptor) return false;
   try {
-    return actionInterceptor(action) === true;
+    return actionInterceptor(action, arg) === true;
   } catch (e) {
     return false;
   }
@@ -1086,21 +1086,26 @@ export function actionCycleSpeed() {
 // speeds from slow to fast instead
 const SPEEDS_SLOW_TO_FAST = [...SPEED_STEPS].sort((a, b) => a - b);
 
-// One step faster (direction > 0) or slower. Stops at the fastest and the slowest speed instead of
-// wrapping round, so swiping on without looking never jumps from 1.3x to 0.3x.
-// Returns false when there is no further step in that direction.
-export function actionStepSpeed(direction) {
-  if (interceptedByOtherMode(direction > 0 ? 'speedUp' : 'speedDown')) return true;
+// The speeds slow to fast and where the current one is: what the swipe on the speed button shows
+export function getMainSpeedLadder() {
+  const pos = SPEEDS_SLOW_TO_FAST.indexOf(SPEED_STEPS[state.speedIndex] || 1.0);
+  return { speeds: SPEEDS_SLOW_TO_FAST, current: pos < 0 ? SPEEDS_SLOW_TO_FAST.indexOf(1.0) : pos };
+}
+
+// `steps` steps faster (> 0) or slower (< 0), applied at once. Stops at the fastest and the slowest
+// speed instead of wrapping round, so a swipe never jumps from 1.3x to 0.3x.
+export function actionShiftSpeed(steps) {
+  steps = Math.round(Number(steps) || 0);
+  if (!steps) return;
+  if (interceptedByOtherMode('speedShift', steps)) return;
   unlockiOSAudioAndSpeechSynchronously();
-  const current = SPEED_STEPS[state.speedIndex] || 1.0;
-  const pos = SPEEDS_SLOW_TO_FAST.indexOf(current);
-  const next = SPEEDS_SLOW_TO_FAST[(pos < 0 ? SPEEDS_SLOW_TO_FAST.indexOf(1.0) : pos) + (direction > 0 ? 1 : -1)];
-  if (next === undefined) {
-    showGiantHud('⚡', `語速 ${current.toFixed(2)}x`, direction > 0 ? '已經是最快' : '已經是最慢', 'border-amber-400/90');
-    return false;
+  const { speeds, current } = getMainSpeedLadder();
+  const target = Math.max(0, Math.min(speeds.length - 1, current + steps));
+  if (target === current) {
+    showGiantHud('⚡', `語速 ${speeds[current].toFixed(2)}x`, steps > 0 ? '已經是最快' : '已經是最慢', 'border-amber-400/90');
+    return;
   }
-  applySpeedIndex(SPEED_STEPS.indexOf(next), '在調速鍵上：上滑加速、下滑減速');
-  return true;
+  applySpeedIndex(SPEED_STEPS.indexOf(speeds[target]), '在調速鍵上：上滑加速、下滑減速');
 }
 
 function applySpeedIndex(newIndex, hudHint) {

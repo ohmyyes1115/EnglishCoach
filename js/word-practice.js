@@ -648,12 +648,14 @@ function speedUp() {
   syncAudio();
 }
 
-// The swipe on the speed button: one step, stopping at the slowest and the fastest (WORD_SPEED_STEPS
-// runs slow to fast)
-function stepSpeed(direction) {
-  const idx = practice.speedIndex + (direction > 0 ? 1 : -1);
-  if (idx < 0 || idx >= WORD_SPEED_STEPS.length) {
-    showGiantHud('⚡', `逐字語速 ${WORD_SPEED_STEPS[practice.speedIndex].toFixed(2)}x`, direction > 0 ? '已經是最快' : '已經是最慢', 'border-amber-400/90');
+// The swipe on the speed button: `steps` steps faster (> 0) or slower, stopping at the slowest and the
+// fastest (WORD_SPEED_STEPS runs slow to fast)
+function shiftSpeed(steps) {
+  steps = Math.round(Number(steps) || 0);
+  if (!steps) return;
+  const idx = Math.max(0, Math.min(WORD_SPEED_STEPS.length - 1, practice.speedIndex + steps));
+  if (idx === practice.speedIndex) {
+    showGiantHud('⚡', `逐字語速 ${WORD_SPEED_STEPS[idx].toFixed(2)}x`, steps > 0 ? '已經是最快' : '已經是最慢', 'border-amber-400/90');
     return;
   }
   practice.speedIndex = idx;
@@ -663,15 +665,14 @@ function stepSpeed(direction) {
 
 // The transport keys (on-screen buttons, keyboard, remote, the car's media keys) while the practice runs.
 // Returns true when the action was taken over.
-function handleTransportAction(action) {
+function handleTransportAction(action, arg) {
   if (!practice) return false;
-  if (!['prev', 'next', 'play', 'mediaPlay', 'mediaPause', 'speed', 'speedUp', 'speedDown', 'restart'].includes(action)) return false;
+  if (!['prev', 'next', 'play', 'mediaPlay', 'mediaPause', 'speed', 'speedShift', 'restart'].includes(action)) return false;
   if (practice.loading) return true;
   if (action === 'prev') stepWord(-1);
   else if (action === 'next') stepWord(1);
   else if (action === 'speed') speedUp();
-  else if (action === 'speedUp') stepSpeed(1);
-  else if (action === 'speedDown') stepSpeed(-1);
+  else if (action === 'speedShift') shiftSpeed(arg);
   else if (action === 'restart') wordPracticeReturnToStart();
   else if (action === 'mediaPause') pauseLoop();
   else if (action === 'mediaPlay') resumeLoop();
