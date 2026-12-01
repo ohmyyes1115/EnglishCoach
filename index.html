@@ -1107,7 +1107,139 @@
     </div>
   </div>
 
-  <!-- MAIN APPLICATION MODULE ENTRY -->
-  <script type="module" src="./js/app.js"></script>
+  <!-- APP LOADER
+       The host lets a browser keep every file for 10 minutes, each file on its own clock. After an
+       update a phone could therefore run new and old program files together, and when the new ones
+       use something the old ones do not have, the app stopped at "載入教材中…".
+       Here every start first asks the server (never the saved copies) which deployment is live, then
+       loads the program files and the stylesheet under addresses that carry that deployment's stamp:
+       one start = one deployment, and an update shows at the next start.
+       A new file under js/ must be added to MODULES, or it loads without the stamp as before. -->
+  <script>
+    (function () {
+      var MODULES = ['app', 'state-storage', 'player-engine', 'audio-processor', 'word-practice', 'ai-lookup', 'gpt-live', 'pack-translate', 'backup-settings', 'cost', 'prices'];
+      var SEEN_KEY = 'car_shadow_deploy_seen_v1';
+      var RELOADED_KEY = 'car_shadow_deploy_reloaded_v1';
+      var START_TIMEOUT_MS = 15000;
+      var started = false;
+      // What the sentence area shows before the app has drawn anything
+      var sentenceEl = document.getElementById('displayEnglish');
+      var sentenceAtLoad = sentenceEl ? sentenceEl.textContent : '';
+      var log = function (level, msg) { if (typeof window.logDiag === 'function') window.logDiag(level, msg); };
+      var store = function (area, key, value) {
+        try {
+          if (value === undefined) return window[area].getItem(key);
+          window[area].setItem(key, value);
+        } catch (e) {}
+        return null;
+      };
+      var importMapsSupported = function () {
+        return Boolean(window.HTMLScriptElement && HTMLScriptElement.supports && HTMLScriptElement.supports('importmap'));
+      };
+
+      // Every file again from the server, replacing the saved copies
+      function refreshSavedCopies() {
+        var files = ['./', './index.html', './styles.css'].concat(MODULES.map(function (m) { return './js/' + m + '.js'; }));
+        return Promise.all(files.map(function (f) {
+          return fetch(f, { cache: 'reload' }).then(function (r) { return r.arrayBuffer(); }).catch(function () {});
+        }));
+      }
+
+      // The app did not start: say so where "載入教材中…" would otherwise stay for ever, with a way out
+      function showStartFailure(reason) {
+        if (window.__appStarted || document.getElementById('btnBootRetry')) return;
+        // The app has drawn its own content: it is running, whatever else went wrong
+        if (sentenceEl && sentenceEl.textContent !== sentenceAtLoad) return;
+        log('ERROR', 'App 沒有啟動：' + reason);
+        var en = document.getElementById('displayEnglish');
+        var zh = document.getElementById('displayChinese');
+        if (en) en.textContent = 'App 沒有順利啟動';
+        if (zh) {
+          zh.classList.remove('hidden');
+          zh.textContent = reason + '。按下面的按鈕重新下載程式；教材存在手機裡，不會受影響。';
+        }
+        var btn = document.createElement('button');
+        btn.id = 'btnBootRetry';
+        btn.type = 'button';
+        btn.className = 'px-4 py-2.5 rounded-2xl bg-sky-500 text-slate-950 text-sm font-black shadow-lg';
+        btn.textContent = '🔄 重新下載並重新啟動';
+        btn.addEventListener('click', function () {
+          btn.disabled = true;
+          btn.textContent = '重新下載中…';
+          refreshSavedCopies().then(function () {
+            location.replace(location.pathname + '?r=' + Date.now());
+          });
+        });
+        if (zh && zh.parentNode) zh.parentNode.insertBefore(btn, zh.nextSibling);
+        else document.body.appendChild(btn);
+      }
+
+      // { stamp, time } of the live deployment; null when the server cannot be asked (offline…).
+      // The host gives every file of one deployment the same Last-Modified.
+      function askLiveDeployment() {
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 4000);
+        return fetch('./index.html', { method: 'HEAD', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
+          .then(function (res) {
+            clearTimeout(timer);
+            var time = Date.parse(res.headers.get('last-modified') || '');
+            if (!res.ok || !(time > 0)) return null;
+            return { stamp: Math.round(time / 1000).toString(36), time: time };
+          })
+          .catch(function () { clearTimeout(timer); return null; });
+      }
+
+      function startApp(stamp) {
+        if (started) return;
+        started = true;
+        var query = stamp && importMapsSupported() ? '?v=' + stamp : '';
+        if (query) {
+          // Every import of a program file, from whichever file, goes to the stamped address
+          var imports = {};
+          MODULES.forEach(function (m) { imports['./js/' + m + '.js'] = './js/' + m + '.js' + query; });
+          var map = document.createElement('script');
+          map.type = 'importmap';
+          map.textContent = JSON.stringify({ imports: imports });
+          document.head.appendChild(map);
+          var css = document.createElement('link');
+          css.rel = 'stylesheet';
+          css.href = './styles.css' + query;
+          document.head.appendChild(css);
+        }
+        var entry = document.createElement('script');
+        entry.type = 'module';
+        entry.src = './js/app.js' + query;
+        entry.addEventListener('error', function () { showStartFailure('程式檔案下載失敗（網路不穩或沒有網路）'); });
+        document.body.appendChild(entry);
+        setTimeout(function () { showStartFailure('程式沒有在 ' + START_TIMEOUT_MS / 1000 + ' 秒內啟動'); }, START_TIMEOUT_MS);
+      }
+
+      // A program file that does not fit the others stops the start at once: no need to wait for the timeout
+      window.addEventListener('error', function (e) {
+        if (window.__appStarted || !started) return;
+        if (/import|export|module/i.test(String((e && e.message) || ''))) showStartFailure('程式檔案的版本不一致');
+      });
+
+      askLiveDeployment().then(function (live) {
+        if (!live) return startApp('');
+        // This page itself is an older deployment's (a saved copy): load the live one, once per deployment
+        var pageTime = Date.parse(document.lastModified);
+        if (pageTime > 0 && live.time - pageTime > 1500 && store('sessionStorage', RELOADED_KEY) !== live.stamp) {
+          store('sessionStorage', RELOADED_KEY, live.stamp);
+          location.replace(location.pathname + '?v=' + live.stamp);
+          return;
+        }
+        if (!importMapsSupported() && store('localStorage', SEEN_KEY) !== live.stamp) {
+          // Older browsers cannot redirect the imports: replace the saved copies before anything loads
+          return refreshSavedCopies().then(function () {
+            store('localStorage', SEEN_KEY, live.stamp);
+            startApp('');
+          });
+        }
+        store('localStorage', SEEN_KEY, live.stamp);
+        startApp(live.stamp);
+      }).catch(function () { startApp(''); });
+    })();
+  </script>
 </body>
 </html>

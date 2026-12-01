@@ -2939,6 +2939,9 @@ function bindAllEvents() {
 }
 
 function bootstrapApp() {
+  // For the loader in index.html: the program files loaded and fit together
+  window.__appStarted = true;
+  document.getElementById('btnBootRetry')?.remove();
   initApplication();
   bindAllEvents();
 }
