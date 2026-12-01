@@ -889,15 +889,20 @@ async function initApplication() {
 // Up is faster, down is slower. While the finger is down a ladder of all the speeds shows above the
 // button: it marks the speed that will be chosen and fills up towards the next step, so it is clear how
 // much further to drag. Nothing changes until the finger is lifted; dragging back to the start cancels.
-//   - a quick flick (shorter than SPEED_FLICK_MAX_MS) is always exactly one step, however far it went
+//   - a quick flick is always exactly one step, however far it went
 //   - a slow drag picks the speed on the ladder: one step per SPEED_SWIPE_STEP_PX of travel
 // The speed stops at the slowest and the fastest instead of wrapping round. A tap still cycles as before.
 // Holding the finger still for SPEED_LADDER_HOLD_MS opens the ladder before any movement, so the speeds
 // can be read first; lifting the finger without dragging then leaves the speed as it is.
+//
+// A flick is timed from the moment the finger leaves the spot where it went down, not from the touch
+// itself: resting the finger a moment before swiping (which also opens the ladder) is still a flick.
+// The ladder always shows what letting go now would do, so during a flick it shows the one step.
 const SPEED_SWIPE_STEP_PX = 44;
 // Less vertical movement than this counts as a tap
 const SPEED_SWIPE_START_PX = 12;
-const SPEED_FLICK_MAX_MS = 260;
+// Leaving the starting spot and letting go within this time is a flick
+const SPEED_FLICK_MAX_MS = 300;
 // Longer than a flick, so a flick never opens the ladder first; a little longer than an ordinary tap
 const SPEED_LADDER_HOLD_MS = 350;
 let speedSwipeUsedUntil = 0;
@@ -916,7 +921,13 @@ function speedStepsForDrag(dy) {
   return Math.sign(-dy) * (1 + Math.floor((dist - SPEED_SWIPE_START_PX) / SPEED_SWIPE_STEP_PX));
 }
 
-function renderSpeedLadder(btn, ladder, dy) {
+// Steps that letting go now would make: one step for a flick, otherwise by the distance
+function speedStepsForGesture(dy, isFlick) {
+  const steps = speedStepsForDrag(dy);
+  return isFlick ? Math.sign(steps) : steps;
+}
+
+function renderSpeedLadder(btn, ladder, dy, isFlick = false) {
   let el = document.getElementById('speedSwipeLadder');
   if (!el) {
     el = document.createElement('div');
@@ -929,7 +940,7 @@ function renderSpeedLadder(btn, ladder, dy) {
   }
   const { speeds, current } = ladder;
   const maxIdx = speeds.length - 1;
-  const rawSteps = speedStepsForDrag(dy);
+  const rawSteps = speedStepsForGesture(dy, isFlick);
   const target = Math.max(0, Math.min(maxIdx, current + rawSteps));
   // How far the finger is towards the next step in the direction it is moving (0..1)
   const dist = Math.abs(dy);
@@ -938,7 +949,10 @@ function renderSpeedLadder(btn, ladder, dy) {
   const progress = atEnd ? 1 : dist < SPEED_SWIPE_START_PX
     ? dist / SPEED_SWIPE_START_PX
     : ((dist - SPEED_SWIPE_START_PX) % SPEED_SWIPE_STEP_PX) / SPEED_SWIPE_STEP_PX;
-  const nextIdx = atEnd ? -1 : target + (dist < SPEED_SWIPE_START_PX ? (dy === 0 ? 0 : dir) : dir);
+  // During a flick it stays at one step, so the fill towards a further step would only mislead
+  const nextIdx = atEnd || (isFlick && dist >= SPEED_SWIPE_START_PX)
+    ? -1
+    : target + (dist < SPEED_SWIPE_START_PX ? (dy === 0 ? 0 : dir) : dir);
 
   // Fastest at the top, like the direction of the swipe
   const rows = [];
@@ -989,20 +1003,36 @@ function bindSpeedButtonSwipe() {
   btn.addEventListener('contextmenu', (e) => e.preventDefault());
   let drag = null;
 
-  const openLadder = (d, dy) => {
+  // A flick until SPEED_FLICK_MAX_MS after the finger left its starting spot
+  const isFlickNow = (d) => d.leftSpotMs > 0 && Date.now() - d.leftSpotMs < SPEED_FLICK_MAX_MS;
+
+  const showLadder = (d) => {
+    const target = renderSpeedLadder(btn, d.ladder, d.lastDy, isFlickNow(d));
+    if (target !== d.target) {
+      if (d.target !== -1) {
+        try { navigator.vibrate?.(8); } catch (err) {}
+      }
+      d.target = target;
+    }
+  };
+
+  const openLadder = (d) => {
     d.swiping = true;
     d.ladder = currentSpeedLadder();
-    d.target = renderSpeedLadder(btn, d.ladder, dy);
+    showLadder(d);
   };
 
   btn.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const d = { id: e.pointerId, startX: e.clientX, startY: e.clientY, startMs: Date.now(), swiping: false, ladder: null, target: -1, holdTimer: null };
+    const d = {
+      id: e.pointerId, startX: e.clientX, startY: e.clientY, lastDy: 0,
+      leftSpotMs: 0, swiping: false, ladder: null, target: -1, holdTimer: null, flickTimer: null
+    };
     // Held still: open the ladder now instead of waiting for the finger to move
     d.holdTimer = setTimeout(() => {
       d.holdTimer = null;
       if (drag !== d || d.swiping) return;
-      openLadder(d, 0);
+      openLadder(d);
       try { navigator.vibrate?.(10); } catch (err) {}
     }, SPEED_LADDER_HOLD_MS);
     drag = d;
@@ -1011,23 +1041,28 @@ function bindSpeedButtonSwipe() {
 
   btn.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.id) return;
-    const dy = e.clientY - drag.startY;
-    if (Math.abs(dy) >= SPEED_SWIPE_START_PX) drag.dragged = true;
-    if (!drag.swiping) {
+    const d = drag;
+    const dy = e.clientY - d.startY;
+    d.lastDy = dy;
+    if (!d.leftSpotMs && Math.abs(dy) >= SPEED_SWIPE_START_PX) {
+      d.dragged = true;
+      d.leftSpotMs = Date.now();
+      // When the flick time is up the ladder switches to counting by distance: show that even if
+      // the finger stops right then
+      d.flickTimer = setTimeout(() => {
+        d.flickTimer = null;
+        if (drag === d && d.swiping) showLadder(d);
+      }, SPEED_FLICK_MAX_MS + 10);
+    }
+    if (!d.swiping) {
       // Mostly vertical and far enough: a swipe from here on (a tap that wobbles stays a tap)
-      if (Math.abs(dy) < SPEED_SWIPE_START_PX || Math.abs(dy) < Math.abs(e.clientX - drag.startX)) return;
-      clearTimeout(drag.holdTimer);
-      drag.holdTimer = null;
-      openLadder(drag, dy);
+      if (Math.abs(dy) < SPEED_SWIPE_START_PX || Math.abs(dy) < Math.abs(e.clientX - d.startX)) return;
+      clearTimeout(d.holdTimer);
+      d.holdTimer = null;
+      openLadder(d);
       return;
     }
-    const target = renderSpeedLadder(btn, drag.ladder, dy);
-    if (target !== drag.target) {
-      if (drag.target !== -1) {
-        try { navigator.vibrate?.(8); } catch (err) {}
-      }
-      drag.target = target;
-    }
+    showLadder(d);
   });
 
   const endDrag = (e, cancelled) => {
@@ -1035,13 +1070,12 @@ function bindSpeedButtonSwipe() {
     const d = drag;
     drag = null;
     clearTimeout(d.holdTimer);
+    clearTimeout(d.flickTimer);
     hideSpeedLadder();
     if (!d.swiping) return;
     speedSwipeUsedUntil = Date.now() + 400;
     if (cancelled) return;
-    const dy = e.clientY - d.startY;
-    const isFlick = Date.now() - d.startMs < SPEED_FLICK_MAX_MS;
-    const steps = isFlick ? Math.sign(speedStepsForDrag(dy)) : speedStepsForDrag(dy);
+    const steps = speedStepsForGesture(e.clientY - d.startY, isFlickNow(d));
     if (steps) actionShiftSpeed(steps);
     // Opened by holding and let go without dragging: only looked, nothing to report
     else if (d.dragged) showGiantHud('↩️', '已取消調速', '', 'border-slate-500/90');
