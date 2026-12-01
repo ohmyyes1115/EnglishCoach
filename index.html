@@ -190,6 +190,9 @@
       <!-- Non-Overlapping Top Toolbar -->
       <div id="stageToolbar" class="w-full flex flex-wrap items-center justify-between gap-1.5 pb-2.5 border-b border-slate-800/80 text-xs font-mono text-slate-400 shrink-0">
         <div class="flex items-center gap-1.5 flex-wrap">
+          <!-- Sideways phone only (styles.css shows it there): the header, the status cards and the
+               repeat/gap bar are hidden in that view, and this button brings them back -->
+          <button id="btnLandMenu" type="button" aria-expanded="false" title="顯示或收起教材選單、匯入、重複次數與留白設定" class="hidden px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">☰</button>
           <button id="btnGptLiveExplainSentence" type="button" title="一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問）" class="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-200 font-sans font-extrabold transition flex items-center gap-1 shadow-sm">
             <span>🗣️ Live 問這句</span>
           </button>
@@ -293,6 +296,8 @@
       <div id="stageProgress" class="w-full space-y-1.5 pt-2 border-t border-slate-800/80 shrink-0">
         <div class="flex justify-between text-xs font-mono text-slate-400">
           <span id="timeCurrent">00:00.0</span>
+          <!-- Sideways phone only: the sentence and repeat counts, whose cards are hidden in that view -->
+          <span id="stageMiniStatus" class="hidden font-bold text-slate-300"></span>
           <span id="timeTotal">00:03.2</span>
         </div>
         <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">

@@ -302,6 +302,7 @@ function renderEmptyStage() {
   setText('statCurrentIdx', '00');
   setText('statTotalIdx', '00');
   setText('statRepeatText', `–/${state.repeatTarget >= 999 ? '∞' : state.repeatTarget}`);
+  setText('stageMiniStatus', '');
   const dotsEl = document.getElementById('repeatDotsContainer');
   if (dotsEl) dotsEl.innerHTML = '';
 
@@ -442,6 +443,12 @@ function renderMainStage() {
   document.getElementById('statRepeatText').textContent = isInf
     ? `${state.repeatCountCurrent}/∞`
     : `${state.repeatCountCurrent}/${state.repeatTarget}`;
+
+  // The same two counts under the sentence: the sideways-phone layout hides the cards above
+  const miniStatusEl = document.getElementById('stageMiniStatus');
+  if (miniStatusEl) {
+    miniStatusEl.textContent = `第 ${state.currentIndex + 1}/${total} 句・第 ${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget} 遍`;
+  }
 
   const dotsEl = document.getElementById('repeatDotsContainer');
   if (dotsEl) {
@@ -1170,6 +1177,51 @@ function bindForgivingTap(id, onTap, { longPressMs = 0, onLongPress = null } = {
 }
 
 // ==========================================
+// SIDEWAYS PHONE: DRIVING VIEW
+// ==========================================
+// The layout itself is in styles.css, under the same media query. Sideways, the page is one screen
+// that cannot scroll (sentence card + control buttons); the ☰ button puts the class "land-menu-open"
+// on the body, which brings the header, the status cards and the repeat/gap bar back.
+const LANDSCAPE_PHONE_QUERY = '(orientation: landscape) and (max-height: 500px)';
+
+function setLandMenuOpen(open) {
+  document.body.classList.toggle('land-menu-open', open);
+  const btn = document.getElementById('btnLandMenu');
+  if (btn) {
+    btn.textContent = open ? '✕ 收起設定' : '☰';
+    btn.setAttribute('aria-expanded', String(open));
+  }
+  // Open: the settings are at the top of the page. Closed: the page no longer scrolls, and a scroll
+  // position left over from before must not stay.
+  window.scrollTo(0, 0);
+}
+
+function bindLandscapeDrivingView() {
+  safeOn('btnLandMenu', 'click', () => {
+    setLandMenuOpen(!document.body.classList.contains('land-menu-open'));
+  });
+
+  // Every turn of the phone starts in the driving view: nothing to put right before driving off
+  const query = window.matchMedia?.(LANDSCAPE_PHONE_QUERY);
+  const onTurn = () => setLandMenuOpen(false);
+  if (query?.addEventListener) query.addEventListener('change', onTurn);
+  else if (query?.addListener) query.addListener(onTurn);
+
+  // The AI answer opens under the sentence, inside the card's scrolling area: bring it into view
+  const drawer = document.getElementById('aiExplainDrawer');
+  if (drawer && typeof MutationObserver === 'function') {
+    let wasHidden = drawer.classList.contains('hidden');
+    new MutationObserver(() => {
+      const hidden = drawer.classList.contains('hidden');
+      if (wasHidden && !hidden && query?.matches) {
+        drawer.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      }
+      wasHidden = hidden;
+    }).observe(drawer, { attributes: true, attributeFilter: ['class'] });
+  }
+}
+
+// ==========================================
 // EVENT BINDINGS & MODAL CONTROLLERS
 // ==========================================
 function bindAllEvents() {
@@ -1241,6 +1293,8 @@ function bindAllEvents() {
       );
     });
   });
+
+  bindLandscapeDrivingView();
 
   // Stage Top Toolbar Buttons
   safeOn('btnAiExplain', 'click', () => actionAiExplainCurrentSentence(false));

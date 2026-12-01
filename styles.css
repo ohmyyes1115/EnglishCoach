@@ -140,13 +140,95 @@ body {
     line-height: 1.25rem;
   }
 
-  /* At least as tall as the room above the buttons (6px margin + 60px of buttons + 6px), so the card
-     keeps one height from sentence to sentence. vh first for browsers that do not know dvh. */
+  /* With the settings open (see below) the page scrolls: the card is then at least as tall as the room
+     above the buttons (6px margin + 60px of buttons + 6px). vh first for browsers that do not know dvh. */
   #stageCard {
     padding: 8px 12px;
     border-radius: 1rem;
     min-height: calc(100vh - 72px);
     min-height: calc(100dvh - 72px);
+  }
+
+  /* Both carry Tailwind's "hidden" in the HTML, so they stay out of every other layout */
+  #btnLandMenu {
+    display: inline-block;
+  }
+
+  #stageMiniStatus {
+    display: inline;
+  }
+
+  /* One scrolling area, not a short one inside another */
+  #aiDrawerBody {
+    max-height: none;
+    overflow: visible;
+  }
+
+  /* DRIVING VIEW: the sideways layout as long as the ☰ button has not opened the settings.
+     The page is exactly one screen and cannot scroll, so the sentence can never be off screen:
+     only the sentence card and the control buttons are left, and the card fills the room above them. */
+  :root body:not(.land-menu-open) {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  body:not(.land-menu-open) #appHeader,
+  body:not(.land-menu-open) #statusCards,
+  body:not(.land-menu-open) #repeatGapBar {
+    display: none;
+  }
+
+  body:not(.land-menu-open) #appMain {
+    margin-top: 0;
+    min-height: 0;
+  }
+
+  body:not(.land-menu-open) #stageCard {
+    min-height: 0;
+  }
+
+  /* Long content (AI answer, word-by-word practice) scrolls inside the card */
+  body:not(.land-menu-open) #subtitleTouchZone {
+    flex: 1 1 0;
+    min-height: 0;
+    margin: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    justify-content: flex-start;
+  }
+
+  /* Centred while the content fits. "justify-content: center" would put the top of longer content
+     above the scrolling area, out of reach; these two take the spare room only when there is some. */
+  body:not(.land-menu-open) #subtitleTouchZone::before,
+  body:not(.land-menu-open) #subtitleTouchZone::after {
+    content: '';
+  }
+
+  body:not(.land-menu-open) #subtitleTouchZone::before {
+    margin-top: auto;
+  }
+
+  body:not(.land-menu-open) #subtitleTouchZone::after {
+    margin-bottom: auto;
+  }
+
+  /* SETTINGS OPEN: everything is back and the page scrolls. The cards and the repeat/gap bar come
+     before the sentence card, so they are on screen without scrolling. */
+  body.land-menu-open #statusCards {
+    order: -2;
+  }
+
+  body.land-menu-open #repeatGapBar {
+    order: -1;
+  }
+
+  body.land-menu-open #btnLandMenu {
+    background-color: #f59e0b;
+    border-color: #fcd34d;
+    color: #020617;
   }
 
   #stageToolbar {
