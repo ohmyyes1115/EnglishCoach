@@ -1079,8 +1079,33 @@ export function actionNextSentence() {
 export function actionCycleSpeed() {
   if (interceptedByOtherMode('speed')) return;
   unlockiOSAudioAndSpeechSynchronously();
+  applySpeedIndex((state.speedIndex + 1) % SPEED_STEPS.length, '長按播放鍵或按調速鍵可循環切換');
+}
+
+// SPEED_STEPS is in the order the speed key cycles through; the swipe on the speed button walks the
+// speeds from slow to fast instead
+const SPEEDS_SLOW_TO_FAST = [...SPEED_STEPS].sort((a, b) => a - b);
+
+// One step faster (direction > 0) or slower. Stops at the fastest and the slowest speed instead of
+// wrapping round, so swiping on without looking never jumps from 1.3x to 0.3x.
+// Returns false when there is no further step in that direction.
+export function actionStepSpeed(direction) {
+  if (interceptedByOtherMode(direction > 0 ? 'speedUp' : 'speedDown')) return true;
+  unlockiOSAudioAndSpeechSynchronously();
+  const current = SPEED_STEPS[state.speedIndex] || 1.0;
+  const pos = SPEEDS_SLOW_TO_FAST.indexOf(current);
+  const next = SPEEDS_SLOW_TO_FAST[(pos < 0 ? SPEEDS_SLOW_TO_FAST.indexOf(1.0) : pos) + (direction > 0 ? 1 : -1)];
+  if (next === undefined) {
+    showGiantHud('⚡', `語速 ${current.toFixed(2)}x`, direction > 0 ? '已經是最快' : '已經是最慢', 'border-amber-400/90');
+    return false;
+  }
+  applySpeedIndex(SPEED_STEPS.indexOf(next), '在調速鍵上：上滑加速、下滑減速');
+  return true;
+}
+
+function applySpeedIndex(newIndex, hudHint) {
   const prevSpeed = SPEED_STEPS[state.speedIndex] || 1.0;
-  state.speedIndex = (state.speedIndex + 1) % SPEED_STEPS.length;
+  state.speedIndex = newIndex;
   const speed = SPEED_STEPS[state.speedIndex];
   const audio = document.getElementById('masterAudio');
   applySpeedToMasterAudio(audio);
@@ -1092,7 +1117,7 @@ export function actionCycleSpeed() {
   savePrefsSync();
   updateMediaSessionMetadata();
   playerCallbacks.onRenderMainStage();
-  showGiantHud('⚡', `語速 ${speed.toFixed(2)}x`, '長按播放鍵或按調速鍵可循環切換', 'border-amber-400/90');
+  showGiantHud('⚡', `語速 ${speed.toFixed(2)}x`, hudHint, 'border-amber-400/90');
 }
 
 export function actionToggleInfiniteLoop() {

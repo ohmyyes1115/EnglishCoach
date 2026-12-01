@@ -79,6 +79,7 @@ import {
   actionTogglePlayPause,
   actionNextSentence,
   actionCycleSpeed,
+  actionStepSpeed,
   actionToggleInfiniteLoop,
   actionResetToFirstSentence,
   triggerCopyCurrentSentence,
@@ -883,6 +884,62 @@ async function initApplication() {
   ensureStorageProtection();
 }
 
+// ---- Swipe up / down on the speed button ----
+// Up is faster, down is slower. Dragging goes on step by step: every SPEED_SWIPE_STEP_PX of travel is
+// one more step, so a short flick is exactly one step and a long drag several. The speed stops at the
+// slowest and the fastest instead of wrapping round. A tap still cycles as before.
+const SPEED_SWIPE_STEP_PX = 32;
+// Less movement than this counts as a tap
+const SPEED_SWIPE_START_PX = 14;
+let speedSwipeUsedUntil = 0;
+
+function bindSpeedButtonSwipe() {
+  const btn = document.getElementById('btnControlSpeed');
+  if (!btn || !window.PointerEvent) return;
+  // Without this the page scrolls instead of the finger's movement reaching the button
+  btn.style.touchAction = 'none';
+  let drag = null;
+
+  btn.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    drag = { id: e.pointerId, anchorY: e.clientY, startX: e.clientX, startY: e.clientY, swiping: false };
+    try { btn.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+
+  btn.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    // Screen y grows downwards: moving up (smaller y) is faster
+    if (!drag.swiping) {
+      const dy = e.clientY - drag.startY;
+      // Mostly vertical and far enough: a swipe from here on
+      if (Math.abs(dy) < SPEED_SWIPE_START_PX || Math.abs(dy) < Math.abs(e.clientX - drag.startX)) return;
+      drag.swiping = true;
+      // The first step comes as soon as the swipe is recognised, so a short flick is one step
+      actionStepSpeed(dy < 0 ? 1 : -1);
+      drag.anchorY = e.clientY;
+      return;
+    }
+    // Then one more step for every full SPEED_SWIPE_STEP_PX of travel, either way
+    while (Math.abs(e.clientY - drag.anchorY) >= SPEED_SWIPE_STEP_PX) {
+      const dir = e.clientY < drag.anchorY ? 1 : -1;
+      if (!actionStepSpeed(dir)) {
+        // At the slowest / fastest: count again from here, so turning back steps at once
+        drag.anchorY = e.clientY;
+        break;
+      }
+      drag.anchorY -= dir * SPEED_SWIPE_STEP_PX;
+    }
+  });
+
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (drag.swiping) speedSwipeUsedUntil = Date.now() + 400;
+    drag = null;
+  };
+  btn.addEventListener('pointerup', endDrag);
+  btn.addEventListener('pointercancel', endDrag);
+}
+
 // ==========================================
 // EVENT BINDINGS & MODAL CONTROLLERS
 // ==========================================
@@ -895,7 +952,15 @@ function bindAllEvents() {
   // Main 5 Controls + Long-Press Speed on Play Button
   safeOn('btnControlPrev', 'click', actionPrevSentence);
   safeOn('btnControlNext', 'click', actionNextSentence);
-  safeOn('btnControlSpeed', 'click', actionCycleSpeed);
+  safeOn('btnControlSpeed', 'click', (e) => {
+    // The click the browser still sends at the end of a swipe is not a tap
+    if (speedSwipeUsedUntil > Date.now()) {
+      e.preventDefault();
+      return;
+    }
+    actionCycleSpeed();
+  });
+  bindSpeedButtonSwipe();
   safeOn('cardSpeedQuick', 'click', actionCycleSpeed);
   safeOn('btnResetToFirst', 'click', actionResetToFirstSentence);
 
