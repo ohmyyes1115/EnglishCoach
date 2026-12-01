@@ -617,14 +617,29 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
   return true;
 }
 
+// load(), a new src and (on Safari) replaying after 'ended' put playbackRate back to defaultPlaybackRate,
+// so both are set, and set again right before and after every play() so each repeat keeps the chosen speed
+function applySpeedToMasterAudio(audio) {
+  if (!audio) return;
+  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  try { audio.defaultPlaybackRate = speed; } catch (e) {}
+  try { if (audio.playbackRate !== speed) audio.playbackRate = speed; } catch (e) {}
+}
+
 function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = false) {
   const applySeekAndPlay = () => {
     if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap) return;
     try {
       audio.currentTime = targetOffset;
     } catch (e) {}
+    applySpeedToMasterAudio(audio);
     ignoreMasterPlayUntil = Date.now() + 350;
     const playPromise = audio.play();
+    if (playPromise && playPromise.then) {
+      playPromise.then(() => {
+        if (attemptId === playbackAttemptId) applySpeedToMasterAudio(audio);
+      }, () => {});
+    }
     if (playPromise && playPromise.catch) {
       playPromise.catch((err) => {
         if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap) return;
@@ -691,7 +706,7 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       activeBlobUrl = null;
       loadedAudioDataUri = null;
       ensureMasterAudioSource(audio, targetUri);
-      audio.playbackRate = SPEED_STEPS[state.speedIndex] || 1.0;
+      applySpeedToMasterAudio(audio);
       playMasterAudioAtOffset(audio, resumeAt, attemptId, true);
       startProgressLoop();
     } else if (watchdogRetryCount === 1) {
@@ -733,7 +748,6 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   syncScreenWakeLock();
   const item = state.currentPack.items[state.currentIndex];
   const audio = document.getElementById('masterAudio');
-  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
 
   playerCallbacks.onRenderMainStage();
   updateMediaSessionMetadata();
@@ -746,10 +760,10 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   renderProgressBarAt(targetOffset, Number(item.durationSec) || 2.8);
 
   if (!audio) return;
-  audio.playbackRate = speed;
 
   const targetUri = item.audioDataUri || createToneWavDataUri(item.durationSec || 2.8);
   const srcChanged = ensureMasterAudioSource(audio, targetUri);
+  applySpeedToMasterAudio(audio);
 
   // Same-sentence zero-reload fast repeat or in-place resume when blob is already ready
   if (isFastSameSentenceRepeat && !srcChanged && audio.readyState >= 2) {
@@ -1069,7 +1083,7 @@ export function actionCycleSpeed() {
   state.speedIndex = (state.speedIndex + 1) % SPEED_STEPS.length;
   const speed = SPEED_STEPS[state.speedIndex];
   const audio = document.getElementById('masterAudio');
-  if (audio) audio.playbackRate = speed;
+  applySpeedToMasterAudio(audio);
   if (activeWebAudioSource && activeWebAudioCtx) {
     webAudioStartOffset += (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * prevSpeed;
     webAudioStartTimestamp = activeWebAudioCtx.currentTime;
