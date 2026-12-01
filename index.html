@@ -77,8 +77,10 @@
   </div>
 
   <!-- TOP NAVIGATION BAR -->
-  <header class="w-full max-w-4xl mx-auto bg-slate-900/90 border border-slate-800 rounded-2xl p-2.5 sm:p-3 shadow-lg space-y-2 shrink-0">
-    <div class="flex items-center gap-2">
+  <!-- The ids on the header, the cards, the sentence card and its parts are what the sideways-phone
+       layout in styles.css hooks onto -->
+  <header id="appHeader" class="w-full max-w-4xl mx-auto bg-slate-900/90 border border-slate-800 rounded-2xl p-2.5 sm:p-3 shadow-lg space-y-2 shrink-0">
+    <div id="headerPackRow" class="flex items-center gap-2">
       <!-- Car Icon & Version Badge -->
       <button id="btnOpenChangelog" type="button" title="點擊查看版本更新紀錄" class="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-sky-300 font-mono text-xs font-extrabold shrink-0 transition">
         <i class="fa-solid fa-car-side text-sm"></i>
@@ -104,7 +106,7 @@
     </div>
 
     <!-- Action Bar -->
-    <div class="flex flex-wrap items-center justify-between gap-1.5">
+    <div id="headerActionRow" class="flex flex-wrap items-center justify-between gap-1.5">
       <div class="flex items-center gap-1.5 flex-wrap">
         <button id="btnOpenAiSettings" type="button" class="px-2.5 py-1.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/50 text-violet-200 text-xs font-extrabold flex items-center gap-1.5 transition">
           <i class="fa-solid fa-robot text-violet-300"></i>
@@ -128,10 +130,10 @@
   </header>
 
   <!-- MAIN CONTENT CONTAINER -->
-  <main class="w-full max-w-4xl mx-auto flex-1 flex flex-col justify-between gap-2.5 mt-2.5">
+  <main id="appMain" class="w-full max-w-4xl mx-auto flex-1 flex flex-col justify-between gap-2.5 mt-2.5">
 
     <!-- 4 STATUS CARDS -->
-    <section class="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
+    <section id="statusCards" class="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
       <!-- Card 1: Current Index + Reset to #1 -->
       <div class="bg-slate-900/90 border border-slate-800 rounded-2xl px-3 py-2.5 flex items-center justify-between">
         <div>
@@ -184,9 +186,9 @@
     </section>
 
     <!-- MAIN SUBTITLE STAGE CARD -->
-    <section class="bg-slate-900/95 border border-slate-800 rounded-3xl p-3.5 sm:p-5 flex-1 flex flex-col justify-between shadow-xl relative overflow-hidden">
+    <section id="stageCard" class="bg-slate-900/95 border border-slate-800 rounded-3xl p-3.5 sm:p-5 flex-1 flex flex-col justify-between shadow-xl relative overflow-hidden">
       <!-- Non-Overlapping Top Toolbar -->
-      <div class="w-full flex flex-wrap items-center justify-between gap-1.5 pb-2.5 border-b border-slate-800/80 text-xs font-mono text-slate-400 shrink-0">
+      <div id="stageToolbar" class="w-full flex flex-wrap items-center justify-between gap-1.5 pb-2.5 border-b border-slate-800/80 text-xs font-mono text-slate-400 shrink-0">
         <div class="flex items-center gap-1.5 flex-wrap">
           <button id="btnGptLiveExplainSentence" type="button" title="一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問）" class="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-200 font-sans font-extrabold transition flex items-center gap-1 shadow-sm">
             <span>🗣️ Live 問這句</span>
@@ -288,7 +290,7 @@
       </div>
 
       <!-- Progress Bar -->
-      <div class="w-full space-y-1.5 pt-2 border-t border-slate-800/80 shrink-0">
+      <div id="stageProgress" class="w-full space-y-1.5 pt-2 border-t border-slate-800/80 shrink-0">
         <div class="flex justify-between text-xs font-mono text-slate-400">
           <span id="timeCurrent">00:00.0</span>
           <span id="timeTotal">00:03.2</span>
@@ -300,7 +302,7 @@
     </section>
 
     <!-- REPEAT & GAP BAR -->
-    <section class="bg-slate-900/90 border border-slate-800 rounded-2xl p-2.5 sm:p-3 flex flex-col sm:flex-row sm:flex-wrap items-start sm:items-center justify-between gap-2.5 text-xs shrink-0">
+    <section id="repeatGapBar" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-2.5 sm:p-3 flex flex-col sm:flex-row sm:flex-wrap items-start sm:items-center justify-between gap-2.5 text-xs shrink-0">
       <div class="flex items-center gap-1.5 flex-wrap">
         <span class="text-slate-400 font-bold mr-1">🔁 每句重複：</span>
         <button type="button" data-repeat="1" class="repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">1次</button>
