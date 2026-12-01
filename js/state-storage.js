@@ -44,7 +44,7 @@ export function choosePacksAtStartup(savedPacks, lastPackId) {
 
 export const DEFAULT_KEYMAP = {
   prev:    { label: '重聽這句（馬上再按一次：上一句）', codes: ['ArrowLeft', 'PageUp', 'MediaTrackPrevious'] },
-  restart: { label: '回到這句開頭', codes: ['ArrowUp', 'KeyR', 'Backspace'] },
+  restart: { label: '回到這句開頭（逐字練習：回到起點）', codes: ['ArrowUp', 'KeyR', 'Backspace'] },
   play:    { label: '播放 / 暫停 (長按調速)', codes: ['Space', 'Enter', 'MediaPlayPause'] },
   next:    { label: '下一句',       codes: ['ArrowRight', 'PageDown', 'MediaTrackNext'] },
   speed:   { label: '切換語速',     codes: ['ArrowDown', 'KeyS'] },

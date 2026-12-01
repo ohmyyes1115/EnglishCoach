@@ -49,23 +49,40 @@ body {
   margin: 0.08rem 0.06rem;
   border-radius: 0.5rem;
   border: 2px solid transparent;
-  color: #94a3b8;
+  color: #e2e8f0;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: all 0.12s ease;
 }
 
-/* inside the practice range */
+/* inside the marked range (start..end), which is what loops */
 .word-chip-range {
   background-color: rgba(16, 185, 129, 0.22);
   border-color: rgba(52, 211, 153, 0.75);
   color: #ffffff;
 }
 
-/* the word being heard alone while wandering */
-.word-chip-roam {
+/* outside a marked range */
+.word-chip-outside {
+  color: #64748b;
+}
+
+/* the start mark while no end is set: a place to jump back to */
+.word-chip-start {
+  box-shadow: inset 0 -3px 0 #34d399;
+}
+
+.word-chip-start::before {
+  content: '🎯';
+  font-size: 0.5em;
+  vertical-align: super;
+  margin-right: 0.15em;
+}
+
+/* the word that is playing */
+.word-chip-now {
   border-color: #fbbf24;
+  background-color: rgba(251, 191, 36, 0.16);
   color: #fde68a;
-  box-shadow: 0 0 12px rgba(251, 191, 36, 0.4);
 }
 
 /* Delete-pack button after the first tap: waiting for the confirming second tap */

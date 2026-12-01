@@ -1,14 +1,15 @@
 // Layer 2: Word-by-word imitation practice ("逐字練習")
 //
-// One sentence is taken apart into its words. A practice range (start word .. end word, one word by
-// default) is replayed without end at a slow speed, which the user raises step by step up to the
-// original speed. From there the user can wander to any other word to hear it alone, and come back
-// to the practice range at once.
+// One sentence is taken apart into its words and replayed without end at a slow speed, which the
+// user raises step by step up to the original speed. The user can go to any word and the playback
+// goes on from there. A word can be marked as the start: "back to the start" jumps there at once.
+// With an end mark as well, only the words start..end are replayed.
 //
 // Where each word begins and ends comes from a Whisper request with word timestamps, made once per
-// sentence and saved with the pack (item.wordTimes). The loop itself is a small WAV built from the
-// sentence's audio (the range plus a short silence) and played by its own <audio loop> element at the
-// chosen playback rate, so the browser keeps the pitch and the loop also runs with the screen off.
+// sentence and saved with the pack (item.wordTimes). The loop itself is a WAV built from the
+// sentence's audio (the whole sentence or the marked range, plus a short silence) and played by its
+// own <audio loop> element at the chosen playback rate, so the browser keeps the pitch and the loop
+// also runs with the screen off. Going to a word is a seek inside that clip.
 
 import {
   state,
@@ -33,7 +34,8 @@ import { pausePlaybackInPlace, setPlayerActionInterceptor } from './player-engin
 export const WORD_SPEED_STEPS = [0.3, 0.5, 0.75, 0.85, 1.0];
 // Pause between two repeats, in real time whatever the speed
 export const WORD_LOOP_GAP_SEC = 0.6;
-const WORD_PRACTICE_LS_KEY = 'car_shadow_word_practice_v1';
+// v2: start / end are marks that may be missing (v1 always had a range)
+const WORD_PRACTICE_LS_KEY = 'car_shadow_word_practice_v2';
 
 // ==========================================
 // PURE PARTS (no DOM, no audio)
@@ -163,52 +165,78 @@ export function buildLoopWav(samples, sampleRate, fromSec, toSec, silenceSec) {
   return buffer;
 }
 
-// Which words are being practised and which one the user is on.
-//   start..end   the practice range, replayed in 'range' mode
-//   cursor       the word the user is on; in 'roam' mode that one word is replayed, the range untouched
+// Which words loop and where the user is.
+//   start   the word marked as the start (null: none). "Back to the start" goes there; without a mark, to the first word
+//   end     the word marked as the end (null: none). With an end the words start..end loop, without one the whole sentence
+//   cursor  the word that is playing
+//   mode    'range': the marked range is looping
+//           'whole': the whole sentence is (no end is set, or the user went to a word outside the range)
 export function createWordSession(count, saved = null) {
-  const clamp = (n) => Math.max(0, Math.min(count - 1, Math.round(Number(n) || 0)));
-  let start = saved ? clamp(saved.start) : 0;
-  let end = saved ? Math.max(start, clamp(saved.end)) : start;
-  let cursor = start;
-  let mode = 'range';
+  const last = Math.max(0, count - 1);
+  const clamp = (n) => Math.max(0, Math.min(last, Math.round(Number(n) || 0)));
+  const mark = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : clamp(v));
+  let start = saved ? mark(saved.start) : null;
+  let end = saved ? mark(saved.end) : null;
+  const anchor = () => (start === null ? 0 : start);
+  if (end !== null && end < anchor()) end = anchor();
+  const inRange = (i) => end !== null && i >= anchor() && i <= end;
+  let cursor = anchor();
+  let mode = end !== null ? 'range' : 'whole';
+  const goTo = (index) => {
+    cursor = clamp(index);
+    mode = inRange(cursor) ? 'range' : 'whole';
+  };
   return {
     get start() { return start; },
     get end() { return end; },
+    get anchor() { return anchor(); },
     get cursor() { return cursor; },
     get mode() { return mode; },
-    // The words that are playing now: [first, last]
-    span: () => (mode === 'range' ? [start, end] : [cursor, cursor]),
-    // Moves to the neighbouring word and plays it alone; false at the first / last word
-    step(direction) {
-      const next = cursor + (direction < 0 ? -1 : 1);
-      if (next < 0 || next > count - 1) return false;
-      cursor = next;
-      mode = 'roam';
+    // The words of the loop that is playing now: [first, last]
+    span: () => (mode === 'range' ? [anchor(), end] : [0, last]),
+    // The playback moved on to another word by itself
+    follow(index) {
+      cursor = clamp(index);
+    },
+    // The user goes to a word: inside the marked range the range keeps looping, outside it the whole sentence plays
+    jump(index) {
+      goTo(index);
+    },
+    // To the neighbour of the word `from`; before the first word: the first word again; false after the last word
+    step(direction, from = cursor) {
+      const next = clamp(from) + (direction < 0 ? -1 : 1);
+      if (next > last) return false;
+      goTo(Math.max(0, next));
       return true;
     },
-    // Tapping a word: go there and play it alone
-    select(index) {
-      cursor = clamp(index);
-      mode = 'roam';
+    // A new start: the end mark is dropped, the whole sentence loops, the playback goes on where it is
+    setStart(index = cursor) {
+      start = clamp(index);
+      end = null;
+      mode = 'whole';
     },
-    // The practice range starts over at the word the user is on: that one word
-    setStart() {
-      start = cursor;
-      end = cursor;
+    // The end mark: from now on the words start..end loop. A word before the start: the two swap roles
+    // (no end yet) or the range is stretched back to it (an end exists). The loop starts over at its first word.
+    setEnd(index = cursor) {
+      const at = clamp(index);
+      const a = anchor();
+      if (at >= a) end = at;
+      else {
+        if (end === null) end = a;
+        start = at;
+      }
+      cursor = anchor();
       mode = 'range';
     },
-    // The practice range is stretched to the word the user is on (before the start: that word becomes the start)
-    setEnd() {
-      if (cursor >= start) end = cursor;
-      else start = cursor;
-      cursor = start;
-      mode = 'range';
+    // Back to the start mark (the first word without one), in the loop that belongs to it
+    returnToStart() {
+      goTo(anchor());
     },
-    // Back to the practice range from wherever the user wandered
-    returnToRange() {
-      cursor = start;
-      mode = 'range';
+    // Both marks removed: the whole sentence loops, the playback goes on where it is
+    clear() {
+      start = null;
+      end = null;
+      mode = 'whole';
     }
   };
 }
@@ -300,11 +328,13 @@ async function decodeItemAudio(item) {
 // THE RUNNING PRACTICE
 // ==========================================
 let practice = null;
-const callbacks = { onRender: () => {} };
+// onRender: the whole stage; onCursor(index): only the word that is playing changed
+const callbacks = { onRender: () => {}, onCursor: () => {} };
 let audioEventsBound = false;
 
 export function registerWordPracticeCallbacks(cbs = {}) {
   if (typeof cbs.onRender === 'function') callbacks.onRender = cbs.onRender;
+  if (typeof cbs.onCursor === 'function') callbacks.onCursor = cbs.onCursor;
 }
 
 export function isWordPracticeActive() {
@@ -334,17 +364,27 @@ function savePractice() {
   } catch (e) {}
 }
 
+function describeWord(index) {
+  return `第 ${index + 1} 個字：${practice.units[index].text}`;
+}
+
+function describeRange(s) {
+  return s.anchor === s.end ? `第 ${s.end + 1} 個字` : `第 ${s.anchor + 1}–${s.end + 1} 個字`;
+}
+
+// The status line. It does not name the word that is playing: that one is shown on the words themselves.
 function describeStatus() {
   const p = practice;
   if (!p) return '';
   if (p.loading) return p.loadingText;
   const s = p.session;
-  const range = s.start === s.end ? `第 ${s.start + 1} 個字` : `第 ${s.start + 1}–${s.end + 1} 個字`;
   const speed = `${WORD_SPEED_STEPS[p.speedIndex].toFixed(2)}x`;
-  const doing = s.mode === 'range'
-    ? `${p.playing ? '重播中' : '已暫停'}｜${speed}`
-    : `正在聽第 ${s.cursor + 1} 個字（練習範圍不變）｜${speed}${p.playing ? '' : '｜已暫停'}`;
-  return `練習範圍：${range}｜${doing}`;
+  const doing = p.playing ? '播放中' : '已暫停';
+  if (s.end === null) {
+    return `整句循環${s.start === null ? '' : `｜起點：${describeWord(s.start)}`}｜${doing}｜${speed}`;
+  }
+  if (s.mode === 'range') return `循環${describeRange(s)}｜${doing}｜${speed}`;
+  return `整句${doing}（循環範圍：${describeRange(s)}，按「回到起點」回去）｜${speed}`;
 }
 
 // What the screen needs; null when the practice is not running
@@ -356,10 +396,13 @@ export function getWordPracticeView() {
     status: describeStatus(),
     words: practice.units.map((u) => u.text),
     wordsFromRecognition: practice.source === 'asr',
-    start: s ? s.start : 0,
-    end: s ? s.end : 0,
+    // The marks as the user set them (null: not set)
+    start: s ? s.start : null,
+    end: s ? s.end : null,
+    // The marked range [first, last], null while no end is set
+    range: s && s.end !== null ? [s.anchor, s.end] : null,
     cursor: s ? s.cursor : 0,
-    mode: s ? s.mode : 'range',
+    mode: s ? s.mode : 'whole',
     playing: Boolean(practice.playing),
     speedIndex: practice.speedIndex,
     speeds: WORD_SPEED_STEPS
@@ -381,6 +424,61 @@ function setMediaSession(playing) {
   } catch (e) {}
 }
 
+// ---- where the playback is ----
+// Playback position in the sentence's own time (the loop clip may start later than the sentence)
+function sentenceTimeNow() {
+  const p = practice;
+  const el = wordAudioEl();
+  if (!p || !p.clip || !el) return 0;
+  const voiced = p.clip.toSec - p.clip.fromSec;
+  return p.clip.fromSec + Math.max(0, Math.min(Number(el.currentTime) || 0, voiced));
+}
+
+// Moves the cursor to the word under the playback position; true when it is another word than before.
+// During the silence between two rounds the cursor stays on the last word.
+const WORD_START_TOLERANCE_SEC = 0.012;
+function refreshCursor() {
+  const p = practice;
+  if (!p || p.loading || !p.clip || p.switching) return false;
+  const [a, b] = p.session.span();
+  const t = sentenceTimeNow() + WORD_START_TOLERANCE_SEC;
+  let i = a;
+  while (i < b && p.wordStarts[i + 1] <= t) i += 1;
+  if (i === p.session.cursor) return false;
+  p.session.follow(i);
+  return true;
+}
+
+function onPlayheadMoved() {
+  if (refreshCursor()) callbacks.onCursor(practice.session.cursor);
+}
+
+// The highlight follows the playback: every frame while the page is visible. With the screen off
+// nothing has to be drawn, and the actions read the position themselves.
+let trackingFrame = 0;
+function trackPlayhead() {
+  trackingFrame = 0;
+  if (!practice || !practice.playing) return;
+  onPlayheadMoved();
+  startTracking();
+}
+
+function startTracking() {
+  if (trackingFrame || typeof window.requestAnimationFrame !== 'function') return;
+  trackingFrame = window.requestAnimationFrame(trackPlayhead) || 0;
+}
+
+// The word an action is about. Right after the user went to a word that is this word, although the
+// playback may already have run on into the next one: stepping twice goes two words back, and
+// "next, set start" marks the word that was jumped to.
+const JUMP_HOLD_MS = 1200;
+function actionWord() {
+  const p = practice;
+  refreshCursor();
+  if (p.jump && Date.now() - p.jump.atMs < JUMP_HOLD_MS) return p.jump.index;
+  return p.session.cursor;
+}
+
 function bindAudioEvents(el) {
   if (audioEventsBound) return;
   audioEventsBound = true;
@@ -390,11 +488,13 @@ function bindAudioEvents(el) {
     const playing = !el.paused;
     if (playing === practice.playing) return;
     practice.playing = playing;
+    if (playing) startTracking();
     setMediaSession(playing);
     callbacks.onRender();
   };
   el.addEventListener('pause', follow);
   el.addEventListener('play', follow);
+  el.addEventListener('timeupdate', () => { if (practice && practice.playing) onPlayheadMoved(); });
 }
 
 // Inside the user's gesture: iOS only lets an <audio> element play later on its own once it has
@@ -415,45 +515,82 @@ function primeWordAudio() {
   }
 }
 
-// (Re)builds the loop for the words that should be playing now and starts it
-function startLoop() {
+// ---- the loop clip ----
+// The clip of the loop that should be playing: the whole sentence, or the marked range, followed by
+// the silence between two rounds. Built again only when the loop or the speed changed. true: a new clip.
+function ensureClip() {
+  const p = practice;
+  const speed = WORD_SPEED_STEPS[p.speedIndex];
+  const [a, b] = p.session.span();
+  const whole = p.session.mode !== 'range';
+  const key = `${whole ? 'whole' : `${a}-${b}`}@${speed}`;
+  if (p.clip && p.clip.key === key) return false;
+  const bounds = whole
+    ? { fromSec: 0, toSec: p.durationSec }
+    : computeSpanBounds(p.units, a, b, p.durationSec, p.loudness);
+  // The silence is stretched by the playback rate like the rest, so it is written shorter by that much
+  const wav = buildLoopWav(p.samples, p.sampleRate, bounds.fromSec, bounds.toSec, WORD_LOOP_GAP_SEC * speed);
+  const old = p.clip;
+  p.clip = { key, url: URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })), fromSec: bounds.fromSec, toSec: bounds.toSec };
+  if (old) setTimeout(() => { try { URL.revokeObjectURL(old.url); } catch (e) {} }, 1500);
+  return true;
+}
+
+// Brings the <audio> element in line with the session: the right clip, the right speed, and the
+// position at the start of the word `toWord` (null: where the playback is now). play: start or go on
+// playing; false keeps a pause.
+function syncAudio({ toWord = null, play = true } = {}) {
   const p = practice;
   const el = wordAudioEl();
   if (!p || p.loading || !el) return;
-  const [a, b] = p.session.span();
+  // Read before the clip changes: the position is kept across a change of clip
+  const atSec = toWord === null ? sentenceTimeNow() : p.wordStarts[toWord];
+  const rebuilt = ensureClip();
   const speed = WORD_SPEED_STEPS[p.speedIndex];
-  const { fromSec, toSec } = computeSpanBounds(p.units, a, b, p.durationSec, p.loudness);
-  // The silence is stretched by the playback rate like the rest, so it is written shorter by that much
-  const wav = buildLoopWav(p.samples, p.sampleRate, fromSec, toSec, WORD_LOOP_GAP_SEC * speed);
-  const url = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
-  const oldUrl = p.blobUrl;
-  p.blobUrl = url;
-  p.switching = true;
-  p.playing = true;
+  const voiced = p.clip.toSec - p.clip.fromSec;
+  const target = Math.max(0, Math.min(atSec - p.clip.fromSec, Math.max(0, voiced - 0.02)));
+  const url = p.clip.url;
   try {
     el.loop = true;
     el.preservesPitch = true;
     el.webkitPreservesPitch = true;
-    el.src = url;
-    // Loading a new source puts the rate back to the default one
-    el.defaultPlaybackRate = speed;
+    if (rebuilt) {
+      el.src = url;
+      // Loading a new source puts the rate back to the default one
+      el.defaultPlaybackRate = speed;
+      // A position set before the new clip is known can be lost: set it again once it is
+      el.addEventListener('loadedmetadata', () => {
+        if (practice !== p || p.clip.url !== url) return;
+        try {
+          if (target > 0.05 && (Number(el.currentTime) || 0) < target - 0.05) el.currentTime = target;
+        } catch (e) {}
+      }, { once: true });
+    }
     el.playbackRate = speed;
-    const started = el.play();
-    const settle = (ok) => {
-      if (practice !== p || p.blobUrl !== url) return;
-      p.switching = false;
-      if (ok) el.playbackRate = speed;
-      else p.playing = false;
-      setMediaSession(p.playing);
-      callbacks.onRender();
-    };
-    if (started && started.then) started.then(() => settle(true), () => settle(false));
-    else settle(true);
+    if (rebuilt || toWord !== null) el.currentTime = target;
+    if (play) {
+      p.switching = rebuilt;
+      p.playing = true;
+      const started = el.play();
+      const settle = (ok) => {
+        if (practice !== p || p.clip.url !== url) return;
+        p.switching = false;
+        if (ok) el.playbackRate = speed;
+        else p.playing = false;
+        if (p.playing) startTracking();
+        setMediaSession(p.playing);
+        callbacks.onRender();
+      };
+      if (started && started.then) started.then(() => settle(true), () => settle(false));
+      else settle(true);
+    } else if (rebuilt) {
+      p.playing = false;
+    }
   } catch (e) {
     p.switching = false;
     p.playing = false;
   }
-  if (oldUrl) setTimeout(() => { try { URL.revokeObjectURL(oldUrl); } catch (e) {} }, 1500);
+  if (p.playing) startTracking();
   savePractice();
   setMediaSession(p.playing);
   callbacks.onRender();
@@ -462,6 +599,7 @@ function startLoop() {
 function pauseLoop() {
   const el = wordAudioEl();
   if (!practice || !el) return;
+  refreshCursor();
   practice.playing = false;
   try { el.pause(); } catch (e) {}
   setMediaSession(false);
@@ -471,37 +609,43 @@ function pauseLoop() {
 function resumeLoop() {
   const el = wordAudioEl();
   if (!practice || practice.loading || !el) return;
-  if (!practice.blobUrl) {
-    startLoop();
+  if (!practice.clip) {
+    syncAudio({ toWord: practice.session.cursor });
     return;
   }
   practice.playing = true;
   const p = el.play();
   if (p && p.catch) p.catch(() => { if (practice) { practice.playing = false; callbacks.onRender(); } });
+  startTracking();
   setMediaSession(true);
   callbacks.onRender();
 }
 
-function describeWord(index) {
-  return `第 ${index + 1} 個字：${practice.units[index].text}`;
+// The user goes to a word: the playback jumps to its beginning and goes on from there
+function goToWord(index) {
+  const p = practice;
+  p.session.jump(index);
+  p.jump = { index: p.session.cursor, atMs: Date.now() };
+  syncAudio({ toWord: p.session.cursor });
 }
 
 function stepWord(direction) {
-  const s = practice.session;
-  if (!s.step(direction)) {
+  const p = practice;
+  const from = actionWord();
+  if (direction > 0 && from >= p.units.length - 1) {
     playCueTone('denied');
-    showGiantHud('ℹ️', direction < 0 ? '已經是第一個字' : '已經是最後一個字', '', 'border-sky-400/90');
+    showGiantHud('ℹ️', '已經是最後一個字', '', 'border-sky-400/90');
     return;
   }
-  showGiantHud(direction < 0 ? '⏮️' : '⏭️', describeWord(s.cursor), '只聽這個字，練習範圍不變', 'border-sky-400/90');
-  startLoop();
+  goToWord(Math.max(0, from + (direction < 0 ? -1 : 1)));
+  showGiantHud(direction < 0 ? '⏮️' : '⏭️', describeWord(p.session.cursor), '從這個字接著念', 'border-sky-400/90');
 }
 
 function speedUp() {
   practice.speedIndex = (practice.speedIndex + 1) % WORD_SPEED_STEPS.length;
   const speed = WORD_SPEED_STEPS[practice.speedIndex];
   showGiantHud('⚡', `逐字語速 ${speed.toFixed(2)}x`, practice.speedIndex === WORD_SPEED_STEPS.length - 1 ? '已到原速；再按一次回到最慢' : '熟了再按一次加速', 'border-amber-400/90');
-  startLoop();
+  syncAudio();
 }
 
 // The transport keys (on-screen buttons, keyboard, remote, the car's media keys) while the practice runs.
@@ -513,49 +657,72 @@ function handleTransportAction(action) {
   if (action === 'prev') stepWord(-1);
   else if (action === 'next') stepWord(1);
   else if (action === 'speed') speedUp();
-  else if (action === 'restart') wordPracticeReturnToRange();
+  else if (action === 'restart') wordPracticeReturnToStart();
   else if (action === 'mediaPause') pauseLoop();
   else if (action === 'mediaPlay') resumeLoop();
   else if (practice.playing) {
     pauseLoop();
-    showGiantHud('⏸️', '暫停重播', '再按一次繼續', 'border-amber-400/90');
+    showGiantHud('⏸️', '暫停', '再按一次從這裡接著念', 'border-amber-400/90');
   } else {
     resumeLoop();
   }
   return true;
 }
 
+// Marks the word as the start. The playback goes on where it is, now looping the whole sentence.
 export function wordPracticeSetStart() {
   if (!practice || practice.loading) return;
-  practice.session.setStart();
+  const p = practice;
+  p.session.setStart(actionWord());
   playCueTone('wordStart');
-  showGiantHud('🎯', '設為起點', `練習範圍：${describeWord(practice.session.start)}`, 'border-emerald-400/90');
-  startLoop();
+  showGiantHud('🎯', '設為起點', `${describeWord(p.session.start)}｜整句循環，按「回到起點」跳回這裡`, 'border-emerald-400/90');
+  syncAudio({ play: p.playing });
 }
 
+// Marks the word as the end. From now on only start..end loops, beginning at the start.
 export function wordPracticeSetEnd() {
   if (!practice || practice.loading) return;
-  const s = practice.session;
-  s.setEnd();
+  const p = practice;
+  const s = p.session;
+  s.setEnd(actionWord());
+  p.jump = { index: s.cursor, atMs: Date.now() };
   playCueTone('wordEnd');
-  const words = practice.units.slice(s.start, s.end + 1).map((u) => u.text).join(' ');
-  showGiantHud('↔️', '設為終點', `練習範圍：第 ${s.start + 1}–${s.end + 1} 個字｜${words}`, 'border-emerald-400/90');
-  startLoop();
+  const words = p.units.slice(s.anchor, s.end + 1).map((u) => u.text).join(' ');
+  showGiantHud('↔️', '設為終點', `只循環${describeRange(s)}｜${words}`, 'border-emerald-400/90');
+  syncAudio({ toWord: s.cursor });
 }
 
-export function wordPracticeReturnToRange() {
+// Jumps back to the start mark and goes on playing: the marked range when there is an end, otherwise
+// the whole sentence. Without a start mark: the beginning of the sentence.
+export function wordPracticeReturnToStart() {
   if (!practice || practice.loading) return;
-  const s = practice.session;
-  s.returnToRange();
-  const words = practice.units.slice(s.start, s.end + 1).map((u) => u.text).join(' ');
-  showGiantHud('↩️', '回到練習範圍', words, 'border-emerald-400/90');
-  startLoop();
+  const p = practice;
+  const s = p.session;
+  s.returnToStart();
+  p.jump = { index: s.cursor, atMs: Date.now() };
+  const what = s.end !== null ? `循環${describeRange(s)}` : (s.start === null ? '還沒設起點：回到句子開頭' : '接著念整句');
+  showGiantHud('↩️', '回到起點', `${describeWord(s.cursor)}｜${what}`, 'border-emerald-400/90');
+  syncAudio({ toWord: s.cursor });
 }
 
+// Removes the start and the end mark: the whole sentence loops, the playback goes on where it is
+export function wordPracticeClearMarks() {
+  if (!practice || practice.loading) return;
+  const p = practice;
+  if (p.session.start === null && p.session.end === null) {
+    showGiantHud('ℹ️', '沒有起點或終點可以清除', '', 'border-sky-400/90');
+    return;
+  }
+  refreshCursor();
+  p.session.clear();
+  showGiantHud('🧹', '已清除起點和終點', '整句循環', 'border-sky-400/90');
+  syncAudio({ play: p.playing });
+}
+
+// A tap on a word: the playback jumps there and goes on
 export function wordPracticeSelectWord(index) {
   if (!practice || practice.loading) return;
-  practice.session.select(index);
-  startLoop();
+  goToWord(index);
 }
 
 export function wordPracticeSetSpeed(speedIndex) {
@@ -563,7 +730,7 @@ export function wordPracticeSetSpeed(speedIndex) {
   const idx = Math.round(Number(speedIndex));
   if (!(idx >= 0 && idx < WORD_SPEED_STEPS.length)) return;
   practice.speedIndex = idx;
-  startLoop();
+  syncAudio();
 }
 
 export function exitWordPractice({ silent = false } = {}) {
@@ -580,8 +747,8 @@ export function exitWordPractice({ silent = false } = {}) {
       el.load();
     } catch (e) {}
   }
-  if (p.blobUrl) {
-    try { URL.revokeObjectURL(p.blobUrl); } catch (e) {}
+  if (p.clip) {
+    try { URL.revokeObjectURL(p.clip.url); } catch (e) {}
   }
   try {
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
@@ -620,7 +787,9 @@ export async function enterWordPractice() {
   const p = {
     pack, index, item, loading: true, loadingText: '正在準備這一句…',
     units: [], source: 'sentence', session: null, speedIndex: 0, playing: false, switching: false,
-    samples: null, sampleRate: 0, durationSec: 0, loudness: null, blobUrl: null
+    samples: null, sampleRate: 0, durationSec: 0, loudness: null,
+    // wordStarts: where each word begins in the sentence; clip: the loop clip in use; jump: the last word the user went to
+    wordStarts: [], clip: null, jump: null
   };
   practice = p;
   setPlayerActionInterceptor(handleTransportAction);
@@ -645,14 +814,22 @@ export async function enterWordPractice() {
     p.sampleRate = decoded.sampleRate;
     p.durationSec = decoded.durationSec;
     p.loudness = computeLoudnessFrames(decoded.samples, decoded.sampleRate);
+    // The beginning of each word is the same cut a range starting at that word would get
+    let latest = 0;
+    p.wordStarts = p.units.map((u, i) => {
+      latest = Math.max(latest, computeSpanBounds(p.units, i, i, p.durationSec, p.loudness).fromSec);
+      return latest;
+    });
     const saved = loadSavedPractice();
     const sameSentence = saved && saved.packId === pack.id && saved.index === index;
     p.session = createWordSession(p.units.length, sameSentence ? saved : null);
     p.speedIndex = sameSentence && saved.speedIndex >= 0 && saved.speedIndex < WORD_SPEED_STEPS.length ? Math.round(saved.speedIndex) : 0;
     p.loading = false;
     playCueTone('modeOn');
-    showGiantHud('🔬', '逐字練習', `共 ${p.units.length} 個字｜從 ${WORD_SPEED_STEPS[p.speedIndex].toFixed(2)}x 開始重播`, 'border-emerald-400/90');
-    startLoop();
+    const s = p.session;
+    const loopText = s.end !== null ? `循環${describeRange(s)}` : (s.start === null ? '整句循環' : `整句循環，從起點（第 ${s.start + 1} 個字）開始`);
+    showGiantHud('🔬', '逐字練習', `共 ${p.units.length} 個字｜${loopText}｜${WORD_SPEED_STEPS[p.speedIndex].toFixed(2)}x`, 'border-emerald-400/90');
+    syncAudio({ toWord: s.cursor });
     return true;
   } catch (err) {
     if (practice === p) exitWordPractice({ silent: true });

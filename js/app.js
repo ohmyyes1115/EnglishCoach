@@ -121,7 +121,8 @@ import {
   exitWordPractice,
   wordPracticeSetStart,
   wordPracticeSetEnd,
-  wordPracticeReturnToRange,
+  wordPracticeReturnToStart,
+  wordPracticeClearMarks,
   wordPracticeSelectWord,
   wordPracticeSetSpeed
 } from './word-practice.js';
@@ -262,12 +263,12 @@ function updatePlayPauseUI(customStatusText = '') {
     label.textContent = '暫停播放';
     dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0';
     const isInf = state.repeatTarget >= 999;
-    statText.textContent = (!wordView && customStatusText) || (wordView ? '逐字重播中' : (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget})`));
+    statText.textContent = (!wordView && customStatusText) || (wordView ? '逐字練習播放中' : (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget})`));
     statText.className = 'text-xs sm:text-sm font-extrabold text-emerald-300 truncate';
   } else {
     btn.className = 'bg-sky-500 hover:bg-sky-400 active:scale-95 border-2 border-sky-300 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-xl shadow-sky-500/25 text-slate-950';
     icon.className = 'fa-solid fa-play text-2xl sm:text-3xl my-2';
-    label.textContent = wordView ? '繼續重播' : (state.pausedOffsetSec > 0.08 ? '繼續播放' : '開始播放');
+    label.textContent = wordView ? '繼續播放' : (state.pausedOffsetSec > 0.08 ? '繼續播放' : '開始播放');
     dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
     statText.textContent = (!wordView && customStatusText) || (wordView ? (wordView.loading ? '逐字練習準備中' : '逐字練習已暫停') : (state.pausedOffsetSec > 0.08 ? `已暫停 (${formatTimeSec(state.pausedOffsetSec)})` : '待命就緒'));
     statText.className = 'text-xs sm:text-sm font-extrabold text-amber-300 truncate';
@@ -341,7 +342,8 @@ function renderEmptyStage() {
 }
 
 // ---- word-by-word practice on the stage ----
-// The sentence as tappable words: the practice range is filled in, the word being heard alone is outlined
+// The sentence as tappable words: the marked range is filled in (the other words are dimmed), a start
+// mark without an end carries a flag, the word that is playing is outlined
 function renderWordPracticeWords(view) {
   const container = document.getElementById('displayEnglish');
   if (!container) return;
@@ -352,9 +354,13 @@ function renderWordPracticeWords(view) {
   }
   view.words.forEach((word, i) => {
     const chip = document.createElement('span');
-    const inRange = i >= view.start && i <= view.end;
-    const heardAlone = view.mode === 'roam' && i === view.cursor;
-    chip.className = `word-chip${inRange ? ' word-chip-range' : ''}${heardAlone ? ' word-chip-roam' : ''}`;
+    const inRange = Boolean(view.range) && i >= view.range[0] && i <= view.range[1];
+    const classes = ['word-chip'];
+    if (inRange) classes.push('word-chip-range');
+    else if (view.range) classes.push('word-chip-outside');
+    if (!view.range && view.start === i) classes.push('word-chip-start');
+    if (i === view.cursor) classes.push('word-chip-now');
+    chip.className = classes.join(' ');
     chip.textContent = word;
     chip.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -362,6 +368,14 @@ function renderWordPracticeWords(view) {
     });
     container.appendChild(chip);
     container.appendChild(document.createTextNode(' '));
+  });
+}
+
+// Only the word that is playing changed: move the outline, leave the words themselves alone
+// (they are being tapped; rebuilding them several times a second would swallow taps)
+function highlightWordPracticeCursor(index) {
+  document.querySelectorAll('#displayEnglish .word-chip').forEach((chip, i) => {
+    chip.classList.toggle('word-chip-now', i === index);
   });
 }
 
@@ -807,7 +821,7 @@ async function initApplication() {
     onRenderMainStage: renderMainStage,
     onUpdatePlayPauseUI: updatePlayPauseUI
   });
-  registerWordPracticeCallbacks({ onRender: renderMainStage });
+  registerWordPracticeCallbacks({ onRender: renderMainStage, onCursor: highlightWordPracticeCursor });
   registerAiCallbacks({
     onRenderMainStage: renderMainStage,
     onOpenAiSettings: openAiSettingsModal,
@@ -974,7 +988,8 @@ function bindAllEvents() {
   safeOn('btnWordPractice', 'click', () => { toggleWordPractice(); });
   safeOn('btnWordSetStart', 'click', wordPracticeSetStart);
   safeOn('btnWordSetEnd', 'click', wordPracticeSetEnd);
-  safeOn('btnWordReturn', 'click', wordPracticeReturnToRange);
+  safeOn('btnWordReturn', 'click', wordPracticeReturnToStart);
+  safeOn('btnWordClear', 'click', wordPracticeClearMarks);
   safeOn('btnWordExit', 'click', () => exitWordPractice());
   safeOn('wordSpeedChips', 'click', (e) => {
     const chip = e.target?.closest?.('[data-word-speed]');
@@ -2128,7 +2143,7 @@ function bindAllEvents() {
   }
 
   // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
-  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordExit', 'wordSpeedChips', 'displayEnglish'].forEach((id) => {
+  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish'].forEach((id) => {
     safeOn(id, 'click', focusBtKeyCatcher);
   });
 
