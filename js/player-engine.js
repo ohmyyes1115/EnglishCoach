@@ -978,24 +978,29 @@ export function setupWatchdogTimer() {
 // The car's / Control Center's "previous track" key and the on-screen button both arrive here, and
 // "this sentence once more" is what shadowing needs most. So the key goes back to the start of the
 // current sentence when that sentence is under way:
-//   - it has been heard to its end (the gap after it, a later repeat, paused in the gap), or
-//   - it has been playing for more than PREV_RESTART_AFTER_SEC (measured in real time, so the slow
-//     speeds do not shorten it).
-// It goes to the sentence before when the current one has only just begun: pressed again within
-// PREV_AGAIN_WINDOW_MS of a jump (so repeated presses walk back sentence by sentence), or within the
-// first second after playback moved on by itself (the listener wants the one that just ended).
-const PREV_RESTART_AFTER_SEC = 1.0;
-const PREV_AGAIN_WINDOW_MS = 1500;
+//   - it is in the gap after the clip, or paused in that gap after it was heard to its end, or
+//   - the clip has been playing for more than PREV_RESTART_AFTER_SEC (measured in real time, so the
+//     slow speeds do not stretch it).
+// Within the first PREV_RESTART_AFTER_SEC of a clip it always goes to the sentence before, also when
+// the clip is a repeat of the same sentence (restarting a clip that has just started would change
+// nothing). Pressed again within PREV_AGAIN_WINDOW_MS of a jump it goes back too, so repeated presses
+// walk back sentence by sentence even while the new clip is still loading.
+const PREV_RESTART_AFTER_SEC = 2.0;
+const PREV_AGAIN_WINDOW_MS = 2000;
 let lastSentenceJumpMs = 0;
 let heardSentence = { pack: null, index: -1 };
 
 function prevShouldRestartCurrentSentence() {
   if (Date.now() - lastSentenceJumpMs < PREV_AGAIN_WINDOW_MS) return false;
-  if (state.repeatCountCurrent > 1) return true;
   if (state.isPlaying && state.isInGap) return true;
-  if (heardSentence.pack === state.currentPack && heardSentence.index === state.currentIndex) return true;
-  const positionSec = state.isPlaying ? getLivePlaybackTimeSec() : (Number(state.pausedOffsetSec) || 0);
-  return positionSec / (SPEED_STEPS[state.speedIndex] || 1.0) > PREV_RESTART_AFTER_SEC;
+  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  if (state.isPlaying) return getLivePlaybackTimeSec() / speed > PREV_RESTART_AFTER_SEC;
+  // Paused within the clip: by how far it had played
+  const pausedAtSec = Number(state.pausedOffsetSec) || 0;
+  if (pausedAtSec > 0.08) return pausedAtSec / speed > PREV_RESTART_AFTER_SEC;
+  // Paused at the start: after the clip was heard to its end (paused in the gap), it is "once more"
+  return state.repeatCountCurrent > 1
+    || (heardSentence.pack === state.currentPack && heardSentence.index === state.currentIndex);
 }
 
 export function actionPrevSentence() {
