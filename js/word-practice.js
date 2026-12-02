@@ -368,6 +368,21 @@ function clearSavedPractice() {
   try { safeStorage.removeItem(WORD_PRACTICE_LS_KEY); } catch (e) {}
 }
 
+// A sentence of a pack was deleted: the saved practice of that sentence is dropped, and one on a later
+// sentence moves up with it, so "continue" still opens the same sentence
+export function noteSentenceDeleted(packId, index) {
+  if (practice && practice.pack && practice.pack.id === packId) exitWordPractice({ silent: true });
+  const saved = loadSavedPractice();
+  if (!saved || saved.packId !== packId) return;
+  const savedIndex = Number(saved.index);
+  if (!Number.isInteger(savedIndex)) return;
+  if (savedIndex === index) {
+    clearSavedPractice();
+  } else if (savedIndex > index) {
+    try { safeStorage.setItem(WORD_PRACTICE_LS_KEY, JSON.stringify({ ...saved, index: savedIndex - 1 })); } catch (e) {}
+  }
+}
+
 // The practice that was left unfinished: the sentence practised last, with its marks and speed.
 // It stays until that sentence is marked as mastered or another sentence is practised.
 // null when there is none, or when its pack or sentence is gone.

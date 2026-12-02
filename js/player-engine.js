@@ -1322,6 +1322,45 @@ export async function setMasteredMarkAt(index, mastered, showHud = true) {
   }
 }
 
+// ==========================================
+// DELETE ONE SENTENCE OF AN IMPORTED PACK
+// ==========================================
+// Removes the sentence (its audio lives inside the item, so it goes too) and keeps the position on the
+// same sentence it was on: positions after the removed one move up by one. The last sentence of a pack
+// cannot be removed this way (a pack without sentences is dropped at startup): delete the pack instead.
+// Resolves to { ok, reason?, saved? }.
+export async function deleteSentenceAt(index) {
+  const pack = state.currentPack;
+  const items = pack?.items;
+  if (!items || !items[index]) return { ok: false, reason: 'missing' };
+  if (items.length <= 1) return { ok: false, reason: 'last' };
+
+  const wasCurrent = index === state.currentIndex;
+  if (state.isPlaying) pausePlaybackInPlace('刪除句子');
+  const hardBefore = countHardSentences(pack);
+  const masteredBefore = countMasteredSentences(pack);
+  items.splice(index, 1);
+
+  if (index < state.currentIndex) state.currentIndex -= 1;
+  if (state.currentIndex >= items.length) state.currentIndex = items.length - 1;
+  if (wasCurrent) {
+    state.repeatCountCurrent = 1;
+    state.pausedOffsetSec = 0;
+    document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+  }
+  state.packProgressMap[pack.id] = state.currentIndex;
+  // Positions shifted: the "already heard" memory of the previous-sentence button no longer applies
+  heardSentence = { pack: null, index: -1 };
+  // A mode whose last marked sentence was removed has nothing left to play
+  if (state.hardOnly && hardBefore > 0 && countHardSentences(pack) === 0) state.hardOnly = false;
+  if (state.reviewOnly && masteredBefore > 0 && countMasteredSentences(pack) === 0) state.reviewOnly = false;
+  savePrefsSync();
+  playerCallbacks.onRenderMainStage();
+
+  const saved = state.packs.includes(pack) ? await savePackToDB(pack) : true;
+  return { ok: true, saved };
+}
+
 export function actionToggleReviewOnly() {
   unlockiOSAudioAndSpeechSynchronously();
   const pack = state.currentPack;

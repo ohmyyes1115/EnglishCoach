@@ -68,7 +68,8 @@ import {
   buildPackBackupZip,
   buildLibraryBackupZip,
   listPacksForLibraryBackup,
-  estimateLibraryBackupBytes
+  estimateLibraryBackupBytes,
+  playCueTone
 } from './audio-processor.js';
 
 import {
@@ -94,7 +95,8 @@ import {
   actionToggleHardMark,
   actionToggleHardOnly,
   setMasteredMarkAt,
-  actionToggleReviewOnly
+  actionToggleReviewOnly,
+  deleteSentenceAt
 } from './player-engine.js';
 
 import {
@@ -134,7 +136,8 @@ import {
   wordPracticeReturnToStart,
   wordPracticeClearMarks,
   wordPracticeSelectWord,
-  wordPracticeSetSpeed
+  wordPracticeSetSpeed,
+  noteSentenceDeleted
 } from './word-practice.js';
 
 import {
@@ -1769,10 +1772,21 @@ function bindAllEvents() {
 
   // Modal: Sentence List
   const modalList = document.getElementById('modalSentenceList');
-  safeOn('btnOpenSentenceList', 'click', () => {
+  // Deleting a sentence takes two taps on its 🗑️ (like deleting a pack): the first arms it for 4s
+  let sentenceDeleteArmed = null; // { item, timerId, btn }
+  const disarmSentenceDelete = () => {
+    if (!sentenceDeleteArmed) return;
+    clearTimeout(sentenceDeleteArmed.timerId);
+    sentenceDeleteArmed.btn?.classList.remove('btn-delete-armed');
+    sentenceDeleteArmed = null;
+  };
+  const renderSentenceList = () => {
+    disarmSentenceDelete();
     const container = document.getElementById('sentenceListContainer');
+    if (!container) return;
     container.innerHTML = '';
-    (state.currentPack?.items || []).forEach((it, idx) => {
+    const pack = state.currentPack;
+    (pack?.items || []).forEach((it, idx) => {
       const active = idx === state.currentIndex;
       const div = document.createElement('div');
       div.className = `p-3 rounded-2xl border cursor-pointer transition flex items-center justify-between gap-2 ${active ? 'bg-sky-500/20 border-sky-400 text-white' : 'bg-slate-950 border-slate-800 hover:border-slate-700 text-slate-300'}`;
@@ -1784,7 +1798,39 @@ function bindAllEvents() {
         <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
         <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
         <span class="font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
+        <button type="button" data-delete-sentence="1" title="刪除這一句（聲音和字幕一起刪，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:text-rose-300 hover:border-rose-500/50">🗑️</button>
       `;
+      const deleteBtn = div.querySelector('[data-delete-sentence]');
+      deleteBtn?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (pack.items.length <= 1) {
+          playCueTone('denied');
+          showGiantHud('ℹ️', '這是最後一句', '要整份刪除請用上方的教材包刪除鈕', 'border-sky-400/90');
+          return;
+        }
+        if (!sentenceDeleteArmed || sentenceDeleteArmed.item !== it) {
+          disarmSentenceDelete();
+          deleteBtn.classList.add('btn-delete-armed');
+          sentenceDeleteArmed = { item: it, btn: deleteBtn, timerId: setTimeout(disarmSentenceDelete, 4000) };
+          showGiantHud('🗑️', `再按一次刪除 #${formatIdx(idx + 1)}`, '聲音和字幕一起刪，刪除後無法復原', 'border-rose-400/90');
+          return;
+        }
+        disarmSentenceDelete();
+        // The list may be stale if the pack changed meanwhile: find the sentence by identity
+        const at = state.currentPack === pack ? pack.items.indexOf(it) : -1;
+        if (at < 0) { renderSentenceList(); return; }
+        noteSentenceDeleted(pack.id, at);
+        const result = await deleteSentenceAt(at);
+        renderSentenceList();
+        renderCoursePackDropdown();
+        if (!result.ok) return;
+        if (result.saved === false) {
+          playCueTone('denied');
+          showGiantHud('⚠️', '刪除沒有存進裝置', '重新整理後這一句會回來（詳見診斷紀錄）', 'border-rose-400/90');
+        } else {
+          showGiantHud('🗑️', `已刪除 #${formatIdx(at + 1)}`, `這份教材剩 ${pack.items.length} 句`, 'border-rose-400/90');
+        }
+      });
       const starBtn = div.querySelector('[data-hard-star]');
       const paintStar = () => {
         if (!starBtn) return;
@@ -1820,9 +1866,15 @@ function bindAllEvents() {
       });
       container.appendChild(div);
     });
+  };
+  safeOn('btnOpenSentenceList', 'click', () => {
+    renderSentenceList();
     modalList?.classList.remove('hidden');
   });
-  safeOn('btnCloseSentenceList', 'click', () => modalList?.classList.add('hidden'));
+  safeOn('btnCloseSentenceList', 'click', () => {
+    disarmSentenceDelete();
+    modalList?.classList.add('hidden');
+  });
   safeOn('btnModalResetFirst', 'click', () => {
     modalList?.classList.add('hidden');
     actionResetToFirstSentence();
