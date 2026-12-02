@@ -7,12 +7,28 @@
   <script>
     // Top-level sandbox error shield for iOS Safari & embedded WebView preview
     (function () {
+      // Kept on the device, so what happened while the screen was off (or before iOS closed the app in the
+      // background) can still be read when the app is opened again
+      var DIAG_LS_KEY = 'car_shadow_diag_log_v1';
+      var DIAG_MAX = 150;
       window.__diagLogs = [];
-      window.logDiag = function (level, msg) {
-        const entry = `[${new Date().toLocaleTimeString()}] [${level}] ${msg}`;
-        window.__diagLogs.unshift(entry);
-        if (window.__diagLogs.length > 60) window.__diagLogs.pop();
+      try {
+        var savedLogs = JSON.parse(window.localStorage.getItem(DIAG_LS_KEY) || '[]');
+        if (Array.isArray(savedLogs)) {
+          window.__diagLogs = savedLogs.filter(function (s) { return typeof s === 'string'; }).slice(0, DIAG_MAX);
+        }
+      } catch (e) {}
+      window.__persistDiagLogs = function () {
+        try { window.localStorage.setItem(DIAG_LS_KEY, JSON.stringify(window.__diagLogs)); } catch (e) {}
       };
+      window.logDiag = function (level, msg) {
+        const d = new Date();
+        const entry = `[${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString()}] [${level}] ${msg}`;
+        window.__diagLogs.unshift(entry);
+        if (window.__diagLogs.length > DIAG_MAX) window.__diagLogs.length = DIAG_MAX;
+        window.__persistDiagLogs();
+      };
+      if (window.__diagLogs.length) window.logDiag('INFO', '── App 開啟（下面較舊的紀錄來自之前的開啟）──');
       window.addEventListener('error', function (e) {
         var el = e.target;
         if (el && el !== window && el.nodeType === 1) {
@@ -901,7 +917,7 @@
       <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between">
         <div>
           <h2 class="text-sm sm:text-base font-black text-white">🩺 診斷紀錄</h2>
-          <p class="text-[11px] text-slate-400">只保留這次開啟以來最近的紀錄（新的在上），重新整理頁面後會清空</p>
+          <p class="text-[11px] text-slate-400">錯誤與播放紀錄保留最近 150 筆（新的在上），關掉 App 再開仍會保留，按「清空」才刪除</p>
         </div>
         <button id="btnCloseDiagLog" type="button" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center shrink-0">
           <i class="fa-solid fa-xmark"></i>

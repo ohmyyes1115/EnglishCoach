@@ -124,6 +124,11 @@ function registerMediaSessionHandlers() {
         navigator.mediaSession.setActionHandler(action, (details) => {
           // Remotes that send media keys arrive here, never as keydown; trace them so that shows up
           logKeyEvent(`媒體鍵 ${action}（來自系統：控制中心、耳機或遙控器的媒體按鍵）`);
+          // Also in the kept log: a playback that starts or stops by itself (Bluetooth connecting,
+          // screen off) can then be traced afterwards
+          if (typeof window.logDiag === 'function') {
+            window.logDiag('INFO', `收到媒體鍵 ${action}｜${state.isPlaying ? '播放中' : '未播放'}｜畫面 ${document.visibilityState}`);
+          }
           handler(details);
         });
       } catch (e) {}
@@ -138,11 +143,13 @@ function registerMediaSessionHandlers() {
     safeSet('pause', () => {
       if (interceptedByOtherMode('mediaPause')) return;
       if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('pause')) {
+        logExternalPause('媒體鍵 pause（控制中心、耳機按鍵，或系統自己送的）');
         pausePlaybackInPlace('控制中心暫停');
       }
     });
     safeSet('stop', () => {
       if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('stop')) {
+        logExternalPause('媒體鍵 stop');
         pausePlaybackInPlace('系統停止');
       }
     });
@@ -278,7 +285,11 @@ function startGapKeepAlive() {
     if (!ka.src) ka.src = createSilentWavDataUri(1.0);
     if (ka.paused) {
       ignoreKeepAlivePlayUntil = Date.now() + 350;
-      ka.play().catch(() => {});
+      ka.play().catch((err) => {
+        // Nothing holds the audio session during the gap then, and iOS may refuse the next clip
+        if (err?.name === 'AbortError' || typeof window.logDiag !== 'function') return;
+        window.logDiag('WARN', `留白靜音音軌無法播放 (${err?.name || 'error'})｜${describePlaybackSnapshot()}`);
+      });
     }
   } catch (e) {}
 }
@@ -476,6 +487,29 @@ export function stopAllAudioTimers() {
   }
 }
 
+// A snapshot of the audio state for the diagnostic log, so a pause that came from outside can be
+// traced afterwards (screen off, Bluetooth, another app)
+function describePlaybackSnapshot() {
+  const audio = document.getElementById('masterAudio');
+  const ka = document.getElementById('keepAliveAudio');
+  const t = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : '?');
+  const parts = [
+    `#${state.currentIndex + 1} 第${state.repeatCountCurrent}遍`,
+    state.isInGap ? (gapSpeech ? '唸中文中' : '留白中') : '念句中',
+    audio ? `主音軌 ${audio.paused ? '暫停' : '播放'} ${t(audio.currentTime)}/${t(audio.duration)}s ready${audio.readyState}${audio.ended ? ' ended' : ''}${audio.error ? ` err${audio.error.code}` : ''}` : '無主音軌',
+    ka ? `靜音軌 ${ka.paused ? '暫停' : '播放'}` : '',
+    activeWebAudioSource ? `WebAudio備援中 (${activeWebAudioCtx?.state || '?'})` : '',
+    `畫面 ${document.visibilityState}`
+  ];
+  return parts.filter(Boolean).join('｜');
+}
+
+// Pauses that the user did not ask for on this screen are logged with the state at that moment
+function logExternalPause(source) {
+  if (typeof window.logDiag !== 'function') return;
+  window.logDiag('WARN', `播放被外部暫停：${source}｜${describePlaybackSnapshot()}`);
+}
+
 export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
   playbackAttemptId++;
   recoveryInProgress = false;
@@ -646,7 +680,7 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
       playPromise.catch((err) => {
         if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap) return;
         if (err && err.name === 'AbortError') return;
-        recoverStalledPlayback(attemptId, `play() rejected: ${err?.name || 'error'}`);
+        recoverStalledPlayback(attemptId, `play() 被拒絕: ${err?.name || 'error'}，畫面 ${document.visibilityState}`);
       });
     }
   };
@@ -694,7 +728,7 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       watchdogRetryCount = 1;
       lastProgressAdvanceMs = Date.now();
       if (typeof window.logDiag === 'function') {
-        window.logDiag('WARN', `播放自癒 #1 (${reason})：重新載入主音軌自 ${resumeAt.toFixed(1)}s 續播`);
+        window.logDiag('WARN', `播放自癒 #1 (${reason})：重新載入主音軌自 ${resumeAt.toFixed(1)}s 續播｜${describePlaybackSnapshot()}`);
       }
       stopAllAudioTimers();
       stopGapKeepAlive();
@@ -720,14 +754,13 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       }
       const ok = await startWebAudioMainPlaybackFallback(item, resumeAt, attemptId);
       if (!ok && attemptId === playbackAttemptId && state.isPlaying && !state.isInGap) {
+        logExternalPause('播放自癒 #2 失敗，WebAudio 備援也無法發聲，自動轉為暫停');
         pausePlaybackInPlace('系統暫停，點播放續播');
         showGiantHud('⏸️', '系統暫停了音訊', '點擊播放鍵即可原地繼續', 'border-amber-400/90');
       }
     } else {
       // Stage 3: Both channels blocked by OS
-      if (typeof window.logDiag === 'function') {
-        window.logDiag('WARN', `播放自癒終止 (${reason})：音訊通道遭系統中斷，自動轉為原地暫停`);
-      }
+      logExternalPause(`播放自癒終止 (${reason})：音訊通道遭系統中斷，自動轉為原地暫停`);
       pausePlaybackInPlace('系統暫停，點播放續播');
       showGiantHud('⏸️', '系統中斷音訊', '點擊播放鍵即可原地繼續', 'border-amber-400/90');
     }
@@ -864,6 +897,7 @@ export function setupWatchdogTimer() {
         if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.currentTime >= audio.duration - 0.1) {
           return;
         }
+        logExternalPause('主音軌被系統暫停（沒有收到媒體鍵：可能是藍牙切換、來電、Siri 或其他 App 搶走音訊）');
         pausePlaybackInPlace('系統面板暫停');
       });
 
@@ -872,6 +906,9 @@ export function setupWatchdogTimer() {
         if (state.isPlaying) return;
         if (Date.now() < ignoreMasterPlayUntil) return;
         if (!state.currentPack || !state.currentPack.items.length) return;
+        if (typeof window.logDiag === 'function') {
+          window.logDiag('INFO', `主音軌被系統直接續播（沒有經過媒體鍵）｜畫面 ${document.visibilityState}`);
+        }
 
         state.isPlaying = true;
         state.isInGap = false;
@@ -895,9 +932,7 @@ export function setupWatchdogTimer() {
         if (Date.now() < ignoreKeepAlivePauseUntil) return;
         // Paused by the built-in voice starting, not by the user: the reading goes on
         if (gapSpeech) return;
-        if (typeof window.logDiag === 'function') {
-          window.logDiag('WARN', '留白期間靜音音軌被系統暫停，視為外部暫停（控制中心、來電或其他 App 搶走音訊）');
-        }
+        logExternalPause('留白期間靜音音軌被系統暫停（控制中心、藍牙切換、來電或其他 App 搶走音訊）');
         pausePlaybackInPlace('系統面板暫停');
       });
 
@@ -918,6 +953,9 @@ export function setupWatchdogTimer() {
     }
 
     document.addEventListener('visibilitychange', () => {
+      if (state.isPlaying && typeof window.logDiag === 'function') {
+        window.logDiag('INFO', `畫面切到 ${document.visibilityState}（播放中）`);
+      }
       // The browser released the wake lock when the page was hidden; take it again now that it is back
       if (document.visibilityState === 'visible') acquireScreenWakeLock();
       else leaveGapSpeechForBackground();

@@ -2134,6 +2134,7 @@ function bindAllEvents() {
   });
   safeOn('btnClearDiagLog', 'click', () => {
     if (Array.isArray(window.__diagLogs)) window.__diagLogs.length = 0;
+    window.__persistDiagLogs?.();
     keyEventLogs.length = 0;
     renderDiagLogList();
     focusBtKeyCatcher();
