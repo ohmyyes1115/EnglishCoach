@@ -157,7 +157,11 @@ import {
 import {
   initGptLiveModule,
   openGptLiveModal,
-  openGptLiveAndExplainCurrentSentence
+  openGptLiveAndExplainCurrentSentence,
+  openGptLiveAndReportIssue,
+  loadIssueReports,
+  deleteIssueReport,
+  formatIssueReportsLines
 } from './gpt-live.js';
 
 // ==========================================
@@ -813,6 +817,54 @@ function renderDiagLogList() {
     box.appendChild(empty);
   };
 
+  // Voice reports left during a GPT-Live call. They stay until deleted one by one ("清空" keeps them).
+  const reports = loadIssueReports();
+  addHeading(
+    `🐞 語音回報（${reports.length}）`,
+    'GPT-Live 通話中說「我要回報 bug」，或按主畫面的「🐞 回報」留下的紀錄。「複製全部」會一起複製；「清空」不會刪掉這裡。'
+  );
+  if (reports.length === 0) {
+    addEmpty('還沒有回報。');
+  } else {
+    reports.forEach((r) => {
+      const card = document.createElement('div');
+      card.className = 'px-2 py-1.5 rounded-lg bg-slate-950 border border-emerald-500/30 font-sans space-y-1 break-words';
+      const top = document.createElement('div');
+      top.className = 'flex items-center justify-between gap-2 text-[10px] text-slate-400';
+      const when = document.createElement('span');
+      when.textContent = `${new Date(Number(r.atMs) || 0).toLocaleString()}${r.confirmed ? '' : '｜未確認'}`;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-900 border border-slate-700 text-slate-300 font-bold shrink-0';
+      del.textContent = '刪除';
+      del.addEventListener('click', () => {
+        deleteIssueReport(r.id);
+        renderDiagLogList();
+      });
+      top.append(when, del);
+      const summary = document.createElement('div');
+      summary.className = 'text-xs font-bold text-emerald-200';
+      summary.textContent = r.summary || '';
+      const detail = document.createElement('details');
+      detail.className = 'text-[11px] text-slate-400';
+      const detailHead = document.createElement('summary');
+      detailHead.className = 'cursor-pointer select-none';
+      detailHead.textContent = '對話與當時狀態';
+      const detailBody = document.createElement('div');
+      detailBody.className = 'mt-1 space-y-0.5 font-mono';
+      [r.context || '', ...(Array.isArray(r.transcript) ? r.transcript : []).map((t) => `${t.who}：${t.text}`)]
+        .filter(Boolean)
+        .forEach((text) => {
+          const row = document.createElement('div');
+          row.textContent = text;
+          detailBody.appendChild(row);
+        });
+      detail.append(detailHead, detailBody);
+      card.append(top, summary, detail);
+      box.appendChild(card);
+    });
+  }
+
   addHeading(
     `🎮 按鍵 / 遙控器事件（${keyEventLogs.length}）`,
     '開著這個視窗按遙控器，收到的事件會即時出現在這裡。按了卻什麼都沒出現，代表遙控器送的是網頁收不到的訊號（例如音量鍵）。'
@@ -852,6 +904,9 @@ function buildDiagReportText() {
     `目前教材：${pack ? `${pack.items?.length || 0} 句，第 ${state.currentIndex + 1} 句` : '無'}`,
     `儲存：${describeStorageProtection()}`,
     `螢幕恆亮：${describeScreenWakeLock()}`,
+    '',
+    `語音回報（新到舊，共 ${loadIssueReports().length} 筆）：`,
+    ...formatIssueReportsLines(),
     '',
     `按鍵 / 遙控器事件（新到舊，共 ${keyEventLogs.length} 筆）：`,
     ...(keyEventLogs.length > 0 ? keyEventLogs : ['（無）']),
@@ -2625,6 +2680,10 @@ function bindAllEvents() {
   safeOn('btnGptLiveExplainSentence', 'click', () => {
     blurBtKeyCatcher();
     openGptLiveAndExplainCurrentSentence();
+  });
+  safeOn('btnGptLiveReportIssue', 'click', () => {
+    blurBtKeyCatcher();
+    openGptLiveAndReportIssue();
   });
 
   // Modal: Import & Smart VAD Splitter Workbench (Tab A + Tab B)

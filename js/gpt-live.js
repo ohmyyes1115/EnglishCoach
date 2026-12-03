@@ -3,13 +3,15 @@
 // & one-click sentence explanation auto-start
 
 import {
+  APP_VERSION,
   state,
   safeStorage,
   safeOn,
   formatIdx,
-  showGiantHud
+  showGiantHud,
+  keyEventLogs
 } from './state-storage.js';
-import { pausePlaybackInPlace, setScreenWakeLockHold } from './player-engine.js';
+import { pausePlaybackInPlace, setScreenWakeLockHold, describePlaybackSnapshot } from './player-engine.js';
 import { recordSpend, usdToTwd } from './cost.js';
 
 const GPT_LIVE_CONFIG_LS_KEY = 'car_shadow_gpt_live_config_v1';
@@ -63,6 +65,213 @@ let liveCallbacks = {
   onBlurBtCatcher: () => {},
   onFocusBtCatcher: () => {}
 };
+
+// ==========================================
+// VOICE ISSUE REPORTS
+// ==========================================
+// The user says during a call that they want to report a bug or an idea about the app. The Live
+// model cannot call a function in the browser, so the instructions make it end such a report with a
+// fixed spoken phrase, and the app picks that phrase out of the model's transcript and stores the
+// report on this device together with what the app was doing at that moment.
+const ISSUE_REPORTS_LS_KEY = 'car_shadow_issue_reports_v1';
+const ISSUE_REPORTS_MAX = 40;
+// Spoken by the model once it has understood the report (also matched in simplified characters)
+const REPORT_CONFIRM_RE = /回[報报]已[記紀记][錄录]/;
+// The user's own words (speech recognition, so loose): marks where a report starts
+const REPORT_INTENT_RE = /[回匯汇][報报]|report\s+(?:an?\s+|this\s+|the\s+)?(?:bug|problem|issue)/i;
+// No transcript event marks the end of a turn: the confirming sentence counts as finished after this pause
+const REPORT_SETTLE_MS = 2500;
+const REPORT_BUTTON_PROMPT = '我要回報問題';
+const REPORT_BUTTON_TURN_TEXT = `[文字] ${REPORT_BUTTON_PROMPT}`;
+const REPORT_BUTTON_COMMENTARY = 'The user tapped the app\'s "report a problem" button while driving. Say only this, in Traditional Chinese (Taiwan): 「請說，你想回報什麼問題或建議？」 Then listen and follow the app feedback rule.';
+const REPORT_RULE = [
+  'App feedback rule: if the user says they want to report a bug, a problem or an improvement idea about this app',
+  '(for example "回報 bug", "我要回報問題", "幫我回報一個建議", "report a bug"), stop coaching and act as a note taker.',
+  'Do not troubleshoot, explain or defend the app. Let them describe it; if it is unclear what happened, ask one short question in Traditional Chinese.',
+  'Then say exactly one sentence that starts with "回報已記錄：" followed by a one-sentence Traditional Chinese summary of what they reported.',
+  'The app saves the report when it hears that phrase, so say it only for such a report and never for anything else.'
+].join(' ');
+
+const reportState = {
+  turns: [], // { speaker, text, savedLen } of this call, in order
+  intentIdx: -1, // turn where the user asked to report and no report has been stored since
+  confirmIdx: -1, // assistant turn holding a confirmation that is not stored yet
+  settleTimerId: null
+};
+
+export function loadIssueReports() {
+  try {
+    const parsed = JSON.parse(safeStorage.getItem(ISSUE_REPORTS_LS_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter((r) => r && typeof r === 'object') : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// True only when the list really reached the device's storage (not just this session's memory)
+function persistIssueReports(list) {
+  const json = JSON.stringify(list);
+  safeStorage.setItem(ISSUE_REPORTS_LS_KEY, json);
+  try {
+    return window.localStorage.getItem(ISSUE_REPORTS_LS_KEY) === json;
+  } catch (e) {
+    return false;
+  }
+}
+
+export function deleteIssueReport(id) {
+  persistIssueReports(loadIssueReports().filter((r) => String(r.id) !== String(id)));
+}
+
+function describeReportContext() {
+  const pack = state.currentPack;
+  const total = pack?.items?.length || 0;
+  const snap = getCurrentSentenceSnapshot();
+  const standalone = window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone === true;
+  return [
+    APP_VERSION,
+    pack ? `教材「${pack.name || '未命名'}」第 ${state.currentIndex + 1}/${total} 句` : '沒有教材',
+    snap?.en ? `句子：${snap.en.slice(0, 80)}` : '',
+    `播放：${describePlaybackSnapshot()}`,
+    `視窗 ${window.innerWidth}×${window.innerHeight}${standalone ? '（主畫面 App）' : ''}`
+  ].filter(Boolean).join('｜');
+}
+
+function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
+  const transcript = reportState.turns
+    .slice(Math.max(0, fromIdx), toIdx + 1)
+    .slice(-14)
+    .map((t) => ({ who: t.speaker === 'user' ? '你' : 'GPT', text: String(t.text || '').trim().slice(0, 600) }))
+    .filter((t) => t.text);
+  const userWords = transcript
+    .filter((t) => t.who === '你' && t.text !== REPORT_BUTTON_TURN_TEXT)
+    .map((t) => t.text)
+    .join(' ')
+    .trim();
+  // Without the model's confirmation there has to be something the user actually said
+  if (!confirmed && !userWords) return;
+
+  const report = {
+    id: String(Date.now()),
+    atMs: Date.now(),
+    confirmed: Boolean(confirmed),
+    summary: (summary || userWords || '（沒有聽到內容）').slice(0, 200),
+    transcript,
+    context: describeReportContext(),
+    diag: (Array.isArray(window.__diagLogs) ? window.__diagLogs : []).slice(0, 15),
+    keys: keyEventLogs.slice(0, 8)
+  };
+  const list = loadIssueReports();
+  list.unshift(report);
+  if (list.length > ISSUE_REPORTS_MAX) list.length = ISSUE_REPORTS_MAX;
+  const saved = persistIssueReports(list);
+
+  if (saved) {
+    appendSystemTranscriptNote(`🐞 已記錄回報${confirmed ? '' : '（未確認，保留你說的原話）'}：${report.summary}`, 'emerald');
+    showGiantHud('🐞', '已記錄回報', report.summary, 'border-emerald-400/90');
+    if (typeof window.logDiag === 'function') window.logDiag('INFO', `語音回報已記錄：${report.summary}`);
+    return;
+  }
+  appendSystemTranscriptNote('⚠️ 回報沒能存進這台裝置（儲存空間可能已滿），關掉 App 後會消失', 'rose');
+  if (typeof window.logDiag === 'function') window.logDiag('WARN', `語音回報無法寫入儲存空間：${report.summary}`);
+  // The model has just said it was recorded: have it take that back
+  sendDataChannelEvent({
+    type: 'session.commentary.append',
+    delegation_id: null,
+    content: 'The app could not save that report on this device. Tell the user so in one short Traditional Chinese sentence.'
+  });
+}
+
+function clearReportSettleTimer() {
+  if (reportState.settleTimerId) {
+    clearTimeout(reportState.settleTimerId);
+    reportState.settleTimerId = null;
+  }
+}
+
+function saveConfirmedReport() {
+  clearReportSettleTimer();
+  const idx = reportState.confirmIdx;
+  reportState.confirmIdx = -1;
+  const turn = reportState.turns[idx];
+  if (!turn) return;
+  const fresh = turn.text.slice(turn.savedLen || 0);
+  const match = REPORT_CONFIRM_RE.exec(fresh);
+  if (!match) return;
+  turn.savedLen = turn.text.length;
+  const summary = fresh
+    .slice(match.index + match[0].length)
+    .replace(/^[\s:：,，、。.\-—]+/, '')
+    .split(/[。\n！？!?]/)[0]
+    .trim();
+  const fromIdx = reportState.intentIdx >= 0 ? reportState.intentIdx : idx - 6;
+  reportState.intentIdx = -1;
+  storeIssueReport({ confirmed: true, summary, fromIdx, toIdx: idx });
+}
+
+// Called for every piece of transcript. sameBubble: it continues the bubble shown last.
+function trackReportTurn(speaker, chunk, sameBubble) {
+  const turns = reportState.turns;
+  let idx = turns.length - 1;
+  if (!sameBubble || idx < 0 || turns[idx].speaker !== speaker) {
+    turns.push({ speaker, text: '', savedLen: 0 });
+    idx = turns.length - 1;
+  }
+  const turn = turns[idx];
+  turn.text += chunk;
+
+  if (speaker === 'user') {
+    // The user talking again means the confirming sentence is over
+    if (reportState.confirmIdx >= 0) saveConfirmedReport();
+    if (reportState.intentIdx < 0 && REPORT_INTENT_RE.test(turn.text)) reportState.intentIdx = idx;
+    return;
+  }
+  if (reportState.confirmIdx < 0 && REPORT_CONFIRM_RE.test(turn.text.slice(turn.savedLen || 0))) {
+    reportState.confirmIdx = idx;
+  }
+  if (reportState.confirmIdx === idx) {
+    clearReportSettleTimer();
+    reportState.settleTimerId = setTimeout(saveConfirmedReport, REPORT_SETTLE_MS);
+  }
+}
+
+// The call is ending: store what is still waiting. A report the user started but the model never
+// confirmed (call dropped, phrase not said) is kept with the user's own words.
+function flushReportsAtCallEnd() {
+  if (reportState.confirmIdx >= 0) saveConfirmedReport();
+  clearReportSettleTimer();
+  if (reportState.intentIdx >= 0) {
+    const fromIdx = reportState.intentIdx;
+    reportState.intentIdx = -1;
+    storeIssueReport({ confirmed: false, summary: '', fromIdx, toIdx: reportState.turns.length - 1 });
+  }
+  reportState.turns = [];
+  reportState.confirmIdx = -1;
+}
+
+// Text for the diagnostic report ("複製全部"), newest first
+export function formatIssueReportsLines() {
+  const reports = loadIssueReports();
+  if (reports.length === 0) return ['（無）'];
+  const lines = [];
+  reports.forEach((r, i) => {
+    lines.push(`#${i + 1} ${new Date(Number(r.atMs) || 0).toLocaleString()}${r.confirmed ? '' : '｜未確認（通話結束前沒有聽到確認句）'}`);
+    lines.push(`摘要：${r.summary || ''}`);
+    lines.push(`情境：${r.context || ''}`);
+    lines.push('對話：');
+    (Array.isArray(r.transcript) ? r.transcript : []).forEach((t) => lines.push(`  ${t.who}：${t.text}`));
+    if (Array.isArray(r.keys) && r.keys.length) {
+      lines.push('當時最近的按鍵事件（新到舊）：');
+      r.keys.forEach((k) => lines.push(`  ${k}`));
+    }
+    if (Array.isArray(r.diag) && r.diag.length) {
+      lines.push('當時最近的診斷紀錄（新到舊）：');
+      r.diag.forEach((d) => lines.push(`  ${d}`));
+    }
+    lines.push('');
+  });
+  return lines;
+}
 
 // ==========================================
 // PERSISTED CONFIG & LOCAL BALANCE LEDGER
@@ -331,14 +540,17 @@ function buildEffectiveInstructions(cfg, opts = {}) {
   const includeSentence = Boolean(opts.forceIncludeSentence || cfg.useCurrentSentence);
   const snap = includeSentence ? getCurrentSentenceSnapshot() : null;
 
-  if (snap && snap.en) {
+  if (opts.reportMode) {
+    text += '\nThis call was opened with the app\'s "report a problem" button: the user wants to report something about the app, not to practice. After confirming a report, ask in Traditional Chinese whether there is anything else to report.';
+  } else if (snap && snap.en) {
     if (opts.autoPrompt) {
       text += `\nThe learner just tapped a quick-explain button asking "${opts.autoPrompt}" for sentence (${snap.idxLabel}): "${snap.en}"${snap.zh ? ` (Reference translation: ${snap.zh})` : ''}. Speak immediately in natural, concise Traditional Chinese (Taiwan) to explain its meaning, 1-2 key phrases, and usage tone, then invite follow-up questions.`;
     } else {
       text += `\nCurrent practice sentence (${snap.idxLabel}): "${snap.en}"${snap.zh ? ` (Meaning: ${snap.zh})` : ''}. Start by greeting briefly and inviting the learner to practice or discuss this sentence.`;
     }
   }
-  return text;
+  // Always added, also behind instructions the user has rewritten
+  return `${text}\n${REPORT_RULE}`;
 }
 
 function renderCurrentSentencePreview() {
@@ -625,6 +837,7 @@ function appendTranscriptDelta(speaker, deltaText) {
   if (!chunk) return;
   const list = ensureTranscriptReady();
   if (!list) return;
+  trackReportTurn(speaker, chunk, liveState.lastSpeaker === speaker && Boolean(liveState.lastBubbleEl));
 
   if (liveState.lastSpeaker === speaker && liveState.lastBubbleEl) {
     liveState.lastBubbleEl.textContent += chunk;
@@ -717,6 +930,7 @@ function flushPendingAutoPrompt() {
 }
 
 function cleanupLiveResources(settleReason = '') {
+  flushReportsAtCallEnd();
   if (settleReason && liveState.hasEstablishedWebRtc && !liveState.sessionSettled) {
     finalizeLiveSessionBilling(settleReason);
   }
@@ -861,6 +1075,7 @@ export async function startGptLiveSession(options = {}) {
   const autoPrompt = String(options.autoPrompt || '').trim();
   const forceIncludeSentence = Boolean(options.forceIncludeSentence);
   const immediateStart = Boolean(options.immediateStart);
+  const reportMode = Boolean(options.reportMode);
 
   const cfg = saveGptLiveConfigFromUI();
   const apiKey = String(state.aiConfig?.openaiKey || '').trim();
@@ -883,8 +1098,13 @@ export async function startGptLiveSession(options = {}) {
   resetBillingTrackers();
   liveState.usesSpeechWakePolicy = !immediateStart && cfg.standbySec >= 5 && cfg.standbySec <= 60;
   liveState.pendingAutoPromptText = autoPrompt;
-  liveState.pendingAutoCommentary = autoPrompt ? buildExplainCommentary(getCurrentSentenceSnapshot(), autoPrompt) : '';
+  liveState.pendingAutoCommentary = String(options.autoCommentary || '')
+    || (autoPrompt ? buildExplainCommentary(getCurrentSentenceSnapshot(), autoPrompt) : '');
   liveState.pendingAutoPromptSent = false;
+  reportState.turns = [];
+  reportState.intentIdx = -1;
+  reportState.confirmIdx = -1;
+  clearReportSettleTimer();
 
   liveState.status = 'connecting';
   liveState.isMuted = false;
@@ -957,7 +1177,7 @@ export async function startGptLiveSession(options = {}) {
     const buildSessionConfig = (includeIdleTimeout) => {
       const sc = {
         model: cfg.model,
-        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt }),
+        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt, reportMode }),
         audio: {
           output: {
             voice: cfg.voice
@@ -1190,6 +1410,24 @@ export function openGptLiveAndExplainCurrentSentence() {
   }
 }
 
+// One tap while driving: opens the call (or uses the one that is running) and has the model ask
+// what to report
+export function openGptLiveAndReportIssue() {
+  openGptLiveModal();
+  if (liveState.status === 'active' || liveState.status === 'standby') {
+    sendMidCallTextPrompt(REPORT_BUTTON_PROMPT, REPORT_BUTTON_COMMENTARY);
+    return;
+  }
+  if (liveState.status === 'idle') {
+    startGptLiveSession({
+      autoPrompt: REPORT_BUTTON_PROMPT,
+      autoCommentary: REPORT_BUTTON_COMMENTARY,
+      reportMode: true,
+      immediateStart: true
+    });
+  }
+}
+
 export async function closeGptLiveModal() {
   const modal = document.getElementById('modalGptLive');
   if (liveState.status !== 'idle') {
@@ -1294,6 +1532,7 @@ export function initGptLiveModule(cbs = {}) {
   });
 
   window.addEventListener('beforeunload', () => {
+    flushReportsAtCallEnd();
     if (liveState.hasEstablishedWebRtc && !liveState.sessionSettled) {
       finalizeLiveSessionBilling('page_unload');
     }

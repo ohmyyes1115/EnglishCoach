@@ -489,7 +489,7 @@ export function stopAllAudioTimers() {
 
 // A snapshot of the audio state for the diagnostic log, so a pause that came from outside can be
 // traced afterwards (screen off, Bluetooth, another app)
-function describePlaybackSnapshot() {
+export function describePlaybackSnapshot() {
   const audio = document.getElementById('masterAudio');
   const ka = document.getElementById('keepAliveAudio');
   const t = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : '?');
