@@ -938,8 +938,8 @@
 
   <!-- MODAL 7: GPT-LIVE VOICE CONVERSATION PANEL -->
   <div id="modalGptLive" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-    <div class="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-      <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+    <div id="gptLivePanel" class="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+      <div id="gptLiveHeader" class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
         <div class="flex items-center gap-2.5 min-w-0">
           <span class="w-9 h-9 rounded-2xl bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-emerald-300 shrink-0">
             <i class="fa-solid fa-headset"></i>
@@ -959,23 +959,25 @@
         </div>
       </div>
 
-      <div class="p-3.5 sm:p-4 overflow-y-auto space-y-3 flex-1 text-xs">
+      <div id="gptLiveBody" class="p-3.5 sm:p-4 overflow-y-auto space-y-3 flex-1 text-xs">
         <!-- Connection Status, Live Cost & Local Balance Bar -->
-        <div class="p-3 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-2.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
+        <div id="gptLiveStatusCard" class="p-3 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-2.5">
+          <div id="gptLiveStatusRow" class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
               <span id="gptLiveStatusDot" class="w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"></span>
               <span id="gptLiveStatusText" class="font-extrabold text-slate-300 truncate">待命就緒</span>
               <span id="gptLiveSessionIdBadge" class="hidden px-1.5 py-0.5 rounded bg-slate-800 font-mono text-[10px] text-slate-400"></span>
             </div>
-            <div class="flex items-center gap-2 font-mono text-[11px] text-slate-300">
+            <div id="gptLiveStatusMeta" class="flex items-center gap-2 font-mono text-[11px] text-slate-300">
               <span id="gptLiveTimerText">00:00</span>
               <span class="text-slate-600">|</span>
               <span id="gptLiveCostText" class="text-amber-300">Active $0.05/分｜Standby $0.02/分</span>
+              <!-- Shown only during a call (styles.css): switches between the large-text call view and the full panel -->
+              <button id="btnGptLiveCallDetails" type="button" title="切換：通話大字畫面 / 完整設定面板" class="hidden items-center px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans text-[11px] font-bold transition shrink-0">☰ 設定</button>
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800/80">
+          <div id="gptLiveBillingGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800/80">
             <!-- Current Call Real-Time Cost -->
             <div class="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-1">
               <div class="flex items-center justify-between gap-2">
@@ -1028,7 +1030,7 @@
 
         <!-- Current Practice Sentence Context -->
         <div id="gptLiveCurrentSentenceBox" class="p-2.5 rounded-2xl bg-sky-950/30 border border-sky-500/30 space-y-1.5">
-          <div class="flex items-center justify-between gap-2">
+          <div id="gptLiveSentenceOptRow" class="flex items-center justify-between gap-2">
             <label class="flex items-center gap-1.5 text-[11px] font-bold text-sky-300 cursor-pointer">
               <input id="chkGptLiveUseCurrentSentence" type="checkbox" checked class="accent-emerald-400" />
               <span>帶入目前跟讀句子作為對話練習主題</span>
@@ -1041,7 +1043,7 @@
         </div>
 
         <!-- Model / Voice / Standby Selectors -->
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 bg-slate-950/80 border border-slate-800 rounded-2xl p-3">
+        <div id="gptLiveSelectors" class="grid grid-cols-1 sm:grid-cols-3 gap-2 bg-slate-950/80 border border-slate-800 rounded-2xl p-3">
           <div>
             <label class="block text-[11px] font-bold text-slate-400 mb-1">模型 (Model)</label>
             <select id="selectGptLiveModel" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white font-bold">
@@ -1076,7 +1078,7 @@
         </div>
 
         <!-- Collapsible Advanced Settings -->
-        <details class="bg-slate-950/80 border border-slate-800 rounded-2xl p-3">
+        <details id="gptLiveAdvanced" class="bg-slate-950/80 border border-slate-800 rounded-2xl p-3">
           <summary class="cursor-pointer font-extrabold text-slate-300 select-none">⚙️ 進階設定（系統提示詞 / Proxy 端點 URL）</summary>
           <div class="space-y-2.5 mt-2.5 pt-2.5 border-t border-slate-800">
             <div>
@@ -1094,8 +1096,8 @@
         <div id="gptLiveAlertBox" class="hidden p-2.5 rounded-xl bg-rose-950/40 border border-rose-500/40 text-[11px] text-rose-200 leading-relaxed"></div>
 
         <!-- Live Transcript Box -->
-        <div class="bg-slate-950 border border-slate-800 rounded-2xl p-3 space-y-2">
-          <div class="flex items-center justify-between gap-2">
+        <div id="gptLiveTranscriptBox" class="bg-slate-950 border border-slate-800 rounded-2xl p-3 space-y-2">
+          <div id="gptLiveTranscriptHead" class="flex items-center justify-between gap-2">
             <span class="font-extrabold text-slate-300">💬 即時雙向逐字稿</span>
             <button id="btnGptLiveClearTranscript" type="button" class="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 text-[11px] font-bold">
               清空紀錄
@@ -1104,7 +1106,7 @@
           <div id="gptLiveTranscriptList" data-empty="1" class="space-y-2 min-h-[160px] max-h-[260px] overflow-y-auto pr-1 text-xs">
             <div class="text-center py-8 text-slate-500">點擊下方「🎙️ 開始即時對話」建立 WebRTC 語音連線（需授權麥克風與 OpenAI Paid Tier 金鑰）</div>
           </div>
-          <div class="flex items-center gap-1.5 pt-1 border-t border-slate-800">
+          <div id="gptLiveTextRow" class="flex items-center gap-1.5 pt-1 border-t border-slate-800">
             <input id="inputGptLiveTextPrompt" type="text" disabled placeholder="通話中可輸入文字指令（例：請放慢語速、幫我糾正剛才的文法）..." class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400 disabled:opacity-50" />
             <button id="btnGptLiveSendText" type="button" disabled class="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-bold text-xs transition disabled:opacity-40 shrink-0">
               送出
@@ -1113,7 +1115,7 @@
         </div>
       </div>
 
-      <div class="p-3.5 border-t border-slate-800 bg-slate-900 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div id="gptLiveFooter" class="p-3.5 border-t border-slate-800 bg-slate-900 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <button id="btnGptLiveMute" type="button" disabled class="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-extrabold transition disabled:opacity-40 flex items-center gap-1.5">
           <i id="iconGptLiveMute" class="fa-solid fa-microphone"></i>
           <span id="labelGptLiveMute">麥克風開啟</span>

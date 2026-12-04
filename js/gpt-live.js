@@ -53,6 +53,8 @@ const liveState = {
   serverActiveSec: null,
   serverStandbySec: null,
   contextRatio: null,
+  // During a call the panel shows the large-text call view; true while the user has switched to the full panel
+  callDetailsOpen: false,
   // Transcript DOM state
   lastSpeaker: '',
   lastBubbleEl: null,
@@ -719,9 +721,31 @@ function updateLiveTimerAndCostUI() {
   renderBalanceLedgerUI();
 }
 
+// CALL VIEW: from dialing until the call has ended the panel fills the screen and shows only the
+// topic sentence, the transcript in large text and the two call buttons (rules in styles.css), so it
+// can be read at a glance while driving. The "☰ 設定" button brings the full panel back for this call.
+function applyCallView() {
+  const modal = document.getElementById('modalGptLive');
+  if (!modal) return;
+  const inCall = liveState.status !== 'idle';
+  if (!inCall) liveState.callDetailsOpen = false;
+  const largeView = inCall && !liveState.callDetailsOpen;
+  const changed = modal.classList.contains('live-call-view') !== largeView;
+  modal.classList.toggle('live-in-call', inCall);
+  modal.classList.toggle('live-call-view', largeView);
+  const btn = document.getElementById('btnGptLiveCallDetails');
+  if (btn) btn.textContent = largeView ? '☰ 設定' : '🔠 大字';
+  if (changed) {
+    // The transcript box has a new height: stay on the newest words
+    const list = document.getElementById('gptLiveTranscriptList');
+    if (list) list.scrollTop = list.scrollHeight;
+  }
+}
+
 function updateLiveStatusUI() {
   // Every status change passes through here: keep the screen on from dialing until the call has ended
   setScreenWakeLockHold('gpt-live', liveState.status !== 'idle');
+  applyCallView();
   const dot = document.getElementById('gptLiveStatusDot');
   const text = document.getElementById('gptLiveStatusText');
   const sidBadge = document.getElementById('gptLiveSessionIdBadge');
@@ -829,7 +853,7 @@ function appendSystemTranscriptNote(text, tone = 'slate') {
       : 'bg-slate-900 border-slate-800 text-slate-400';
 
   const row = document.createElement('div');
-  row.className = `text-center text-[11px] font-bold px-2.5 py-1 rounded-xl border ${toneCls}`;
+  row.className = `live-note text-center text-[11px] font-bold px-2.5 py-1 rounded-xl border ${toneCls}`;
   row.textContent = text;
   list.appendChild(row);
   list.scrollTop = list.scrollHeight;
@@ -894,13 +918,14 @@ function appendTranscriptDelta(speaker, deltaText) {
   wrapper.className = `flex flex-col ${isUser ? 'items-end' : 'items-start'}`;
 
   const label = document.createElement('span');
-  label.className = `text-[10px] font-bold mb-0.5 ${isUser ? 'text-sky-400' : 'text-emerald-400'}`;
+  label.className = `live-speaker text-[10px] font-bold mb-0.5 ${isUser ? 'text-sky-400' : 'text-emerald-400'}`;
   label.textContent = isUser ? '你 (You)' : 'GPT-Live';
 
+  // live-bubble*: sized by the call view rules in styles.css
   const bubble = document.createElement('div');
   bubble.className = isUser
-    ? 'max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-sky-500/20 border border-sky-400/40 text-white leading-relaxed select-text'
-    : 'max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-slate-900 border border-emerald-500/30 text-slate-100 leading-relaxed select-text';
+    ? 'live-bubble live-bubble-user max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-sky-500/20 border border-sky-400/40 text-white leading-relaxed select-text'
+    : 'live-bubble live-bubble-gpt max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-slate-900 border border-emerald-500/30 text-slate-100 leading-relaxed select-text';
   bubble.textContent = chunk.trimStart();
 
   wrapper.append(label, bubble);
@@ -1510,6 +1535,10 @@ export function initGptLiveModule(cbs = {}) {
 
   safeOn('btnGptLiveMute', 'click', toggleGptLiveMute);
   safeOn('btnGptLiveClearTranscript', 'click', clearTranscriptUI);
+  safeOn('btnGptLiveCallDetails', 'click', () => {
+    liveState.callDetailsOpen = !liveState.callDetailsOpen;
+    applyCallView();
+  });
 
   safeOn('btnGptLiveToggleBalanceEditor', 'click', () => {
     const editor = document.getElementById('gptLiveBalanceEditor');

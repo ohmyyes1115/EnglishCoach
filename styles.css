@@ -325,6 +325,219 @@ body {
   }
 }
 
+/* GPT-LIVE CALL VIEW
+   The panel was built for setting things up: 10-12px text, and the transcript was a 260px box below
+   the cost and settings blocks, so nothing could be read at a glance while driving.
+   From dialing until the call has ended (class set in gpt-live.js) the panel fills the screen and
+   keeps only: one status line, the topic sentence, the transcript and the two call buttons.
+   The "☰ 設定" button in the status line brings the full panel back for the rest of the call.
+   The selectors use ids because the Tailwind classes on the same elements would otherwise win. */
+#modalGptLive.live-in-call #btnGptLiveCallDetails {
+  display: inline-flex;
+}
+
+#modalGptLive.live-call-view {
+  padding: 0;
+}
+
+#modalGptLive.live-call-view #gptLivePanel {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+}
+
+#modalGptLive.live-call-view #gptLiveHeader,
+#modalGptLive.live-call-view #gptLiveBillingGrid,
+#modalGptLive.live-call-view #gptLiveBalanceEditor,
+#modalGptLive.live-call-view #gptLiveSessionIdBadge,
+#modalGptLive.live-call-view #gptLiveSentenceOptRow > label,
+#modalGptLive.live-call-view #gptLiveSelectors,
+#modalGptLive.live-call-view #gptLiveAdvanced,
+#modalGptLive.live-call-view #gptLiveTranscriptHead,
+#modalGptLive.live-call-view #gptLiveTextRow,
+#modalGptLive.live-call-view #gptLiveTranscriptList[data-empty='1'] > * {
+  display: none;
+}
+
+/* One screen, no scrolling: the transcript takes whatever room is left */
+#modalGptLive.live-call-view #gptLiveBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 8px 10px;
+  overflow: hidden;
+}
+
+#modalGptLive.live-call-view #gptLiveBody > *,
+#modalGptLive.live-call-view #gptLiveTranscriptBox > *,
+#modalGptLive.live-call-view #gptLiveCurrentSentenceBox > * {
+  margin-top: 0;
+}
+
+#modalGptLive.live-call-view #gptLiveStatusCard {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+}
+
+#modalGptLive.live-call-view #gptLiveStatusRow,
+#modalGptLive.live-call-view #gptLiveStatusMeta,
+#modalGptLive.live-call-view #btnGptLiveCallDetails {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+#modalGptLive.live-call-view #btnGptLiveCallDetails {
+  padding: 4px 10px;
+}
+
+/* Topic sentence: wraps instead of being cut off after one line. Upright, the sentence gets the full
+   width and the "送入本句" button sits under it. */
+#modalGptLive.live-call-view #gptLiveCurrentSentenceBox {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 12px;
+}
+
+#modalGptLive.live-call-view #gptLiveCurrentSentencePreview {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 1.375rem;
+  line-height: 1.3;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+#modalGptLive.live-call-view #gptLiveSentenceOptRow {
+  flex: 0 0 auto;
+  order: 2;
+  margin-left: auto;
+}
+
+#modalGptLive.live-call-view #btnGptLiveInjectSentence {
+  padding: 8px 10px;
+  font-size: 0.875rem;
+}
+
+#modalGptLive.live-call-view #gptLiveAlertBox {
+  flex: 0 0 auto;
+  font-size: 1rem;
+  line-height: 1.4;
+}
+
+#modalGptLive.live-call-view #gptLiveTranscriptBox {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px;
+}
+
+#modalGptLive.live-call-view #gptLiveTranscriptList {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  font-size: 1.5rem;
+}
+
+/* The newest piece is the one being read: everything before it steps back */
+#modalGptLive.live-call-view #gptLiveTranscriptList > :not(:last-child) {
+  opacity: 0.55;
+}
+
+#modalGptLive.live-call-view .live-bubble {
+  max-width: 94%;
+  padding: 8px 14px;
+  line-height: 1.35;
+}
+
+/* The user's own words need less room than the reply */
+#modalGptLive.live-call-view .live-bubble-user {
+  font-size: 1.125rem;
+}
+
+#modalGptLive.live-call-view .live-speaker {
+  font-size: 0.8125rem;
+}
+
+#modalGptLive.live-call-view .live-note {
+  font-size: 0.9375rem;
+  line-height: 1.35;
+}
+
+#modalGptLive.live-call-view #gptLiveFooter {
+  padding: 8px 10px;
+  flex-wrap: nowrap;
+}
+
+#modalGptLive.live-call-view #btnGptLiveMute,
+#modalGptLive.live-call-view #btnGptLiveToggleCall {
+  min-height: 56px;
+  justify-content: center;
+  font-size: 1.0625rem;
+}
+
+#modalGptLive.live-call-view #btnGptLiveToggleCall {
+  flex: 1 1 0;
+}
+
+/* Phone held sideways: the screen is about 390px high, so the two buttons move into a column on the
+   right and the whole height is left for the text */
+@media (orientation: landscape) and (max-height: 500px) {
+  #modalGptLive.live-call-view #gptLivePanel {
+    flex-direction: row;
+  }
+
+  #modalGptLive.live-call-view #gptLiveBody {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  /* Wide enough for the sentence and the button side by side */
+  #modalGptLive.live-call-view #gptLiveCurrentSentenceBox {
+    flex-wrap: nowrap;
+    padding: 6px 12px;
+  }
+
+  #modalGptLive.live-call-view #gptLiveCurrentSentencePreview {
+    flex: 1 1 0;
+    -webkit-line-clamp: 3;
+  }
+
+  #modalGptLive.live-call-view #gptLiveFooter {
+    flex: 0 0 128px;
+    flex-direction: column;
+    align-items: stretch;
+    padding: 8px;
+    border-top: 0;
+    border-left: 1px solid #1e293b;
+  }
+
+  #modalGptLive.live-call-view #btnGptLiveMute,
+  #modalGptLive.live-call-view #btnGptLiveToggleCall {
+    flex-direction: column;
+    gap: 6px;
+    padding-left: 6px;
+    padding-right: 6px;
+    font-size: 1rem;
+  }
+
+  #modalGptLive.live-call-view #btnGptLiveMute {
+    flex: 0 0 auto;
+    min-height: 72px;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
