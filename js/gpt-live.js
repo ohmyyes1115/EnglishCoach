@@ -209,6 +209,49 @@ function saveConfirmedReport() {
   storeIssueReport({ confirmed: true, summary, fromIdx, toIdx: idx });
 }
 
+// ==========================================
+// HANG UP BY VOICE ("掰掰")
+// ==========================================
+// Checked on the user's words with spaces and punctuation removed: the turn has to END with the
+// farewell, so "bye bye 是什麼意思" does not hang up. Speech recognition may write 掰掰 as 拜拜 or "Bye-bye."
+const FAREWELL_RE = /(?:[掰拜]{2,3}[了囉啦喔嘍哦]?|byebye)$/;
+const FAREWELL_MAX_TURN_CHARS = 30;
+// Wait this long for more words before hanging up
+const FAREWELL_GRACE_MS = 1200;
+let farewellTimerId = null;
+
+function clearFarewellTimer() {
+  if (farewellTimerId) {
+    clearTimeout(farewellTimerId);
+    farewellTimerId = null;
+  }
+}
+
+async function endCallByVoice() {
+  farewellTimerId = null;
+  if (liveState.status !== 'active' && liveState.status !== 'standby') return;
+  appendSystemTranscriptNote('👋 聽到「掰掰」，結束通話', 'emerald');
+  if (typeof window.logDiag === 'function') window.logDiag('INFO', 'GPT-Live：聽到「掰掰」，結束通話');
+  // Ends the call, settles the cost and goes back to the main screen
+  await closeGptLiveModal();
+  const cost = loadBillingLedger().lastCallCostUsd;
+  showGiantHud(
+    '👋',
+    '通話已結束',
+    cost !== null ? `本通約 $${cost.toFixed(4)}（NT$${(cost * usdToTwd()).toFixed(1)}）` : '',
+    'border-emerald-400/90',
+    2000
+  );
+}
+
+function checkFarewell(userTurnText) {
+  clearFarewellTimer();
+  if (liveState.status !== 'active' && liveState.status !== 'standby') return;
+  const norm = String(userTurnText || '').toLowerCase().replace(/[\s。，、！？!?,.~～…\-—'"「」]/g, '');
+  if (norm.length > FAREWELL_MAX_TURN_CHARS || !FAREWELL_RE.test(norm)) return;
+  farewellTimerId = setTimeout(endCallByVoice, FAREWELL_GRACE_MS);
+}
+
 // Called for every piece of transcript. sameBubble: it continues the bubble shown last.
 function trackReportTurn(speaker, chunk, sameBubble) {
   const turns = reportState.turns;
@@ -224,6 +267,7 @@ function trackReportTurn(speaker, chunk, sameBubble) {
     // The user talking again means the confirming sentence is over
     if (reportState.confirmIdx >= 0) saveConfirmedReport();
     if (reportState.intentIdx < 0 && REPORT_INTENT_RE.test(turn.text)) reportState.intentIdx = idx;
+    checkFarewell(turn.text);
     return;
   }
   if (reportState.confirmIdx < 0 && REPORT_CONFIRM_RE.test(turn.text.slice(turn.savedLen || 0))) {
@@ -930,6 +974,7 @@ function flushPendingAutoPrompt() {
 }
 
 function cleanupLiveResources(settleReason = '') {
+  clearFarewellTimer();
   flushReportsAtCallEnd();
   if (settleReason && liveState.hasEstablishedWebRtc && !liveState.sessionSettled) {
     finalizeLiveSessionBilling(settleReason);
