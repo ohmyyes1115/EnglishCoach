@@ -96,7 +96,8 @@ import {
   actionToggleHardOnly,
   setMasteredMarkAt,
   actionToggleReviewOnly,
-  deleteSentenceAt
+  deleteSentenceAt,
+  mergeSentenceWithNext
 } from './player-engine.js';
 
 import {
@@ -137,7 +138,8 @@ import {
   wordPracticeClearMarks,
   wordPracticeSelectWord,
   wordPracticeSetSpeed,
-  noteSentenceDeleted
+  noteSentenceDeleted,
+  noteSentencesMerged
 } from './word-practice.js';
 
 import {
@@ -1827,8 +1829,16 @@ function bindAllEvents() {
 
   // Modal: Sentence List
   const modalList = document.getElementById('modalSentenceList');
-  // Deleting a sentence takes two taps on its 🗑️ (like deleting a pack): the first arms it for 4s
-  let sentenceDeleteArmed = null; // { item, timerId, btn }
+  // Deleting or merging a sentence takes two taps on its button (like deleting a pack): the first arms it for 4s
+  let sentenceDeleteArmed = null; // { item, kind: 'delete' | 'merge', timerId, btn }
+  let sentenceMergeBusy = false;
+  const armSentenceAction = (it, kind, btn) => {
+    if (sentenceDeleteArmed && sentenceDeleteArmed.item === it && sentenceDeleteArmed.kind === kind) return true;
+    disarmSentenceDelete();
+    btn.classList.add('btn-delete-armed');
+    sentenceDeleteArmed = { item: it, kind, btn, timerId: setTimeout(disarmSentenceDelete, 4000) };
+    return false;
+  };
   const disarmSentenceDelete = () => {
     if (!sentenceDeleteArmed) return;
     clearTimeout(sentenceDeleteArmed.timerId);
@@ -1854,8 +1864,48 @@ function bindAllEvents() {
         <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
         <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
         <span class="font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
+        ${idx < pack.items.length - 1 ? '<button type="button" data-merge-next="1" title="和下一句合併成一句（聲音和字幕一起接起來，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:border-sky-500/50">🔗</button>' : '<span class="w-8 h-8 shrink-0"></span>'}
         <button type="button" data-delete-sentence="1" title="刪除這一句（聲音和字幕一起刪，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:text-rose-300 hover:border-rose-500/50">🗑️</button>
       `;
+      const mergeBtn = div.querySelector('[data-merge-next]');
+      mergeBtn?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (sentenceMergeBusy) return;
+        if (!armSentenceAction(it, 'merge', mergeBtn)) {
+          showGiantHud('🔗', `再按一次合併 #${formatIdx(idx + 1)} 和 #${formatIdx(idx + 2)}`, '聲音和字幕接成一句，AI 解說要重新產生', 'border-sky-400/90');
+          return;
+        }
+        disarmSentenceDelete();
+        const at = state.currentPack === pack ? pack.items.indexOf(it) : -1;
+        if (at < 0 || at >= pack.items.length - 1) { renderSentenceList(); return; }
+        sentenceMergeBusy = true;
+        mergeBtn.textContent = '⏳';
+        let result;
+        try {
+          // A word practice of either half would no longer match the joined clip
+          noteSentencesMerged(pack.id, at);
+          result = await mergeSentenceWithNext(at);
+        } finally {
+          sentenceMergeBusy = false;
+        }
+        renderSentenceList();
+        renderCoursePackDropdown();
+        if (!result.ok) {
+          playCueTone('denied');
+          const why = result.reason === 'no-audio' ? '其中一句沒有音檔'
+            : result.reason === 'audio' ? '音檔無法解碼（詳見診斷紀錄）'
+            : '教材在合併時變動了，請再試一次';
+          if (result.error) console.warn('[merge sentences]', result.error);
+          showGiantHud('⚠️', '沒有合併', why, 'border-rose-400/90');
+          return;
+        }
+        if (result.saved === false) {
+          playCueTone('denied');
+          showGiantHud('⚠️', '合併沒有存進裝置', '重新整理後會變回兩句（詳見診斷紀錄）', 'border-rose-400/90');
+        } else {
+          showGiantHud('🔗', `已合併成 #${formatIdx(result.index + 1)}`, `這份教材剩 ${pack.items.length} 句`, 'border-sky-400/90');
+        }
+      });
       const deleteBtn = div.querySelector('[data-delete-sentence]');
       deleteBtn?.addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -1864,10 +1914,8 @@ function bindAllEvents() {
           showGiantHud('ℹ️', '這是最後一句', '要整份刪除請用上方的教材包刪除鈕', 'border-sky-400/90');
           return;
         }
-        if (!sentenceDeleteArmed || sentenceDeleteArmed.item !== it) {
-          disarmSentenceDelete();
-          deleteBtn.classList.add('btn-delete-armed');
-          sentenceDeleteArmed = { item: it, btn: deleteBtn, timerId: setTimeout(disarmSentenceDelete, 4000) };
+        if (sentenceMergeBusy) return;
+        if (!armSentenceAction(it, 'delete', deleteBtn)) {
           showGiantHud('🗑️', `再按一次刪除 #${formatIdx(idx + 1)}`, '聲音和字幕一起刪，刪除後無法復原', 'border-rose-400/90');
           return;
         }

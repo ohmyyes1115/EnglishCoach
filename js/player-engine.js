@@ -16,7 +16,9 @@ import {
   isHardOnlyActive,
   isReviewActive,
   stepSentenceIndex,
-  firstSentenceIndex
+  firstSentenceIndex,
+  sanitizeWordTimes,
+  stripLineNumber
 } from './state-storage.js';
 
 import {
@@ -27,6 +29,7 @@ import {
   decodeWavDataUriToPCM,
   unlockiOSAudioAndSpeechSynchronously,
   playCueTone,
+  joinSentenceClips,
 } from './audio-processor.js';
 
 // ==========================================
@@ -1359,6 +1362,75 @@ export async function deleteSentenceAt(index) {
 
   const saved = state.packs.includes(pack) ? await savePackToDB(pack) : true;
   return { ok: true, saved };
+}
+
+// ==========================================
+// MERGE ONE SENTENCE WITH THE NEXT (a sentence that the import cut in two)
+// ==========================================
+// The two clips become one clip, the two texts one text. What was worked out for a half no longer
+// fits the whole: the AI explanation is dropped (asked again on demand), the word times are kept only
+// when both halves had them. The merged sentence is hard when either half was, and mastered only
+// when both were. Resolves to { ok, reason?, saved?, index? }.
+export async function mergeSentenceWithNext(index) {
+  const pack = state.currentPack;
+  const first = pack?.items?.[index];
+  const second = pack?.items?.[index + 1];
+  if (!first || !second) return { ok: false, reason: 'missing' };
+  if (!first.audioDataUri || !second.audioDataUri) return { ok: false, reason: 'no-audio' };
+  if (state.isPlaying) pausePlaybackInPlace('合併句子');
+
+  let joined;
+  try {
+    joined = await joinSentenceClips(first.audioDataUri, second.audioDataUri);
+  } catch (e) {
+    return { ok: false, reason: 'audio', error: e };
+  }
+  // Decoding took a moment: the pack may have changed meanwhile
+  const at = state.currentPack === pack ? pack.items.indexOf(first) : -1;
+  if (at < 0 || pack.items[at + 1] !== second) return { ok: false, reason: 'changed' };
+
+  const joinText = (a, b, sep) => [a, b].map((t) => String(t || '').trim()).filter(Boolean).join(sep);
+  const timesA = sanitizeWordTimes(first.wordTimes);
+  const timesB = sanitizeWordTimes(second.wordTimes);
+  const hardBefore = countHardSentences(pack);
+  const masteredBefore = countMasteredSentences(pack);
+
+  const merged = {
+    ...first,
+    // The second half's own line number ("8. ") would end up in the middle of the sentence
+    en: joinText(first.en, stripLineNumber(second.en), ' '),
+    zh: joinText(first.zh, second.zh, ''),
+    // A source mark only says something when both halves came from the same place
+    zhSource: first.zhSource === second.zhSource ? (first.zhSource || '') : '',
+    aiNotes: '',
+    aiGrammarNote: '',
+    wordNotes: { ...(second.wordNotes || {}), ...(first.wordNotes || {}) },
+    hard: Boolean(first.hard || second.hard),
+    mastered: Boolean(first.mastered && second.mastered),
+    wordTimes: timesA && timesB
+      ? { v: 1, words: [...timesA.words, ...timesB.words.map((w) => ({ w: w.w, s: w.s + joined.firstDurationSec, e: w.e + joined.firstDurationSec }))] }
+      : null,
+    audioDataUri: joined.audioDataUri,
+    durationSec: Number(joined.durationSec.toFixed(1))
+  };
+  pack.items.splice(at, 2, merged);
+
+  const touchedCurrent = state.currentIndex === at || state.currentIndex === at + 1;
+  if (state.currentIndex > at) state.currentIndex -= 1;
+  if (touchedCurrent) {
+    state.repeatCountCurrent = 1;
+    state.pausedOffsetSec = 0;
+    document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+  }
+  state.packProgressMap[pack.id] = state.currentIndex;
+  heardSentence = { pack: null, index: -1 };
+  if (state.hardOnly && hardBefore > 0 && countHardSentences(pack) === 0) state.hardOnly = false;
+  if (state.reviewOnly && masteredBefore > 0 && countMasteredSentences(pack) === 0) state.reviewOnly = false;
+  savePrefsSync();
+  playerCallbacks.onRenderMainStage();
+
+  const saved = state.packs.includes(pack) ? await savePackToDB(pack) : true;
+  return { ok: true, saved, index: at };
 }
 
 export function actionToggleReviewOnly() {

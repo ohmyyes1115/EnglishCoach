@@ -180,6 +180,81 @@ export function decodeWavDataUriToPCM(dataUri) {
   }
 }
 
+// ==========================================
+// JOINING TWO SENTENCE CLIPS (sentence list: "merge with the next sentence")
+// ==========================================
+// The app's own clips are 16-bit mono PCM WAV with a 44-byte header: those are read directly at their
+// own rate. Anything else (a restored original file, a ZIP clip that could not be converted) goes
+// through the browser's decoder.
+function readPlainMonoWav(dataUri) {
+  const m = /^data:([^;,]*)(?:;[^;,]*)*;base64,(.*)$/s.exec(String(dataUri || ''));
+  if (!m) return null;
+  let bin;
+  try { bin = atob(m[2]); } catch (e) { return null; }
+  if (bin.length < 44) return null;
+  const head = (from, n) => bin.slice(from, from + n);
+  const u16 = (o) => bin.charCodeAt(o) | (bin.charCodeAt(o + 1) << 8);
+  if (head(0, 4) !== 'RIFF' || head(8, 4) !== 'WAVE' || head(12, 4) !== 'fmt ' || head(36, 4) !== 'data') return null;
+  if (u16(20) !== 1 || u16(22) !== 1 || u16(34) !== 16) return null;
+  return decodeWavDataUriToPCM(dataUri);
+}
+
+async function decodeClipToMono(dataUri) {
+  const plain = readPlainMonoWav(dataUri);
+  if (plain && plain.samples.length) return plain;
+  const m = /^data:[^,]*;base64,(.*)$/s.exec(String(dataUri || ''));
+  if (!m) throw new Error('這一句沒有可用的音檔');
+  const ctx = getAudioContext();
+  if (!ctx) throw new Error('這個瀏覽器無法解碼音檔');
+  const bin = atob(m[1]);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const decoded = await new Promise((resolve, reject) => {
+    const maybePromise = ctx.decodeAudioData(bytes.buffer, resolve, reject);
+    if (maybePromise && typeof maybePromise.catch === 'function') maybePromise.catch(reject);
+  });
+  const mono = new Float32Array(decoded.length);
+  for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+    const data = decoded.getChannelData(ch);
+    for (let i = 0; i < mono.length; i++) mono[i] += data[i] / decoded.numberOfChannels;
+  }
+  return { samples: mono, sampleRate: decoded.sampleRate };
+}
+
+function resampleLinear(samples, fromRate, toRate) {
+  if (fromRate === toRate) return samples;
+  const outLen = Math.max(1, Math.round(samples.length * toRate / fromRate));
+  const out = new Float32Array(outLen);
+  const step = fromRate / toRate;
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * step;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(samples.length - 1, i0 + 1);
+    const frac = pos - i0;
+    out[i] = (samples[i0] || 0) * (1 - frac) + (samples[i1] || 0) * frac;
+  }
+  return out;
+}
+
+// One clip made of clip A followed by clip B, at A's rate (16 kHz when A was decoded by the browser).
+// The levels are kept as they are: both clips were already evened out when they were imported.
+// Resolves to { audioDataUri, durationSec, firstDurationSec }: B's words begin at firstDurationSec.
+export async function joinSentenceClips(dataUriA, dataUriB) {
+  const a = await decodeClipToMono(dataUriA);
+  const b = await decodeClipToMono(dataUriB);
+  const rate = readPlainMonoWav(dataUriA) ? a.sampleRate : 16000;
+  const pcmA = resampleLinear(a.samples, a.sampleRate, rate);
+  const pcmB = resampleLinear(b.samples, b.sampleRate, rate);
+  const joined = new Float32Array(pcmA.length + pcmB.length);
+  joined.set(pcmA, 0);
+  joined.set(pcmB, pcmA.length);
+  return {
+    audioDataUri: encodeMonoFloat32ToWavDataUri(joined, rate, 'none'),
+    durationSec: joined.length / rate,
+    firstDurationSec: pcmA.length / rate
+  };
+}
+
 export function createSilentWavDataUri(durationSec = 1.0) {
   const sampleRate = 8000;
   const numSamples = Math.max(800, Math.floor(sampleRate * durationSec));

@@ -383,6 +383,21 @@ export function noteSentenceDeleted(packId, index) {
   }
 }
 
+// Sentences index and index + 1 became one: a practice of either half no longer matches its clip and
+// is dropped; one on a later sentence moves up with it
+export function noteSentencesMerged(packId, index) {
+  if (practice && practice.pack && practice.pack.id === packId) exitWordPractice({ silent: true });
+  const saved = loadSavedPractice();
+  if (!saved || saved.packId !== packId) return;
+  const savedIndex = Number(saved.index);
+  if (!Number.isInteger(savedIndex)) return;
+  if (savedIndex === index || savedIndex === index + 1) {
+    clearSavedPractice();
+  } else if (savedIndex > index + 1) {
+    try { safeStorage.setItem(WORD_PRACTICE_LS_KEY, JSON.stringify({ ...saved, index: savedIndex - 1 })); } catch (e) {}
+  }
+}
+
 // The practice that was left unfinished: the sentence practised last, with its marks and speed.
 // It stays until that sentence is marked as mastered or another sentence is practised.
 // null when there is none, or when its pack or sentence is gone.
