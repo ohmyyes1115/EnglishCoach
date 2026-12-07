@@ -39,6 +39,7 @@ const liveState = {
   timerId: null,
   // Auto-prompt & wake policy state
   usesSpeechWakePolicy: false,
+  reportMode: false, // this call was opened with the report button
   pendingAutoPromptText: '',
   pendingAutoCommentary: '',
   pendingAutoPromptSent: false,
@@ -602,6 +603,19 @@ function buildEffectiveInstructions(cfg, opts = {}) {
 function renderCurrentSentencePreview() {
   const el = document.getElementById('gptLiveCurrentSentencePreview');
   if (!el) return;
+  // A call opened with the report button has no practice sentence: the topic area names the call
+  // instead, and the sentence option and the "送入本句" button are put away
+  const isReport = Boolean(liveState.reportMode);
+  const box = document.getElementById('gptLiveCurrentSentenceBox');
+  if (box) {
+    ['bg-sky-950/30', 'border-sky-500/30'].forEach((c) => box.classList.toggle(c, !isReport));
+    ['bg-amber-950/30', 'border-amber-500/40'].forEach((c) => box.classList.toggle(c, isReport));
+  }
+  document.getElementById('gptLiveSentenceOptRow')?.classList.toggle('hidden', isReport);
+  if (isReport) {
+    el.textContent = '🐞 回報問題';
+    return;
+  }
   const snap = getCurrentSentenceSnapshot();
   if (!snap || !snap.en) {
     el.textContent = '目前教材尚無句子';
@@ -1037,6 +1051,10 @@ function cleanupLiveResources(settleReason = '') {
   liveState.sessionId = '';
   liveState.startedAtMs = 0;
   liveState.usesSpeechWakePolicy = false;
+  if (liveState.reportMode) {
+    liveState.reportMode = false;
+    renderCurrentSentencePreview();
+  }
   liveState.pendingAutoPromptText = '';
   liveState.pendingAutoCommentary = '';
   liveState.pendingAutoPromptSent = false;
@@ -1167,6 +1185,8 @@ export async function startGptLiveSession(options = {}) {
 
   resetBillingTrackers();
   liveState.usesSpeechWakePolicy = !immediateStart && cfg.standbySec >= 5 && cfg.standbySec <= 60;
+  liveState.reportMode = reportMode;
+  renderCurrentSentencePreview();
   liveState.pendingAutoPromptText = autoPrompt;
   liveState.pendingAutoCommentary = String(options.autoCommentary || '')
     || (autoPrompt ? buildExplainCommentary(getCurrentSentenceSnapshot(), autoPrompt) : '');
