@@ -1845,6 +1845,7 @@ function bindAllEvents() {
       const active = idx === state.currentIndex;
       const div = document.createElement('div');
       div.className = `p-3 rounded-2xl border cursor-pointer transition flex items-center justify-between gap-2 ${active ? 'bg-sky-500/20 border-sky-400 text-white' : 'bg-slate-950 border-slate-800 hover:border-slate-700 text-slate-300'}`;
+      if (active) div.dataset.currentSentence = '1';
       div.innerHTML = `
         <div class="space-y-0.5 min-w-0 flex-1">
           <div class="text-xs font-extrabold truncate">${escapeHtml(it.en)}</div>
@@ -1922,9 +1923,19 @@ function bindAllEvents() {
       container.appendChild(div);
     });
   };
+  // Scrolls the list (only the list, not the page) so the sentence being played sits in the middle
+  const scrollSentenceListToCurrent = () => {
+    const container = document.getElementById('sentenceListContainer');
+    const row = container?.querySelector('[data-current-sentence]');
+    if (!container || !row) return;
+    const offset = row.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    container.scrollTop = Math.max(0, offset - (container.clientHeight - row.offsetHeight) / 2);
+  };
   safeOn('btnOpenSentenceList', 'click', () => {
     renderSentenceList();
     modalList?.classList.remove('hidden');
+    // The rows only have a size once the modal is shown
+    scrollSentenceListToCurrent();
   });
   safeOn('btnCloseSentenceList', 'click', () => {
     disarmSentenceDelete();
