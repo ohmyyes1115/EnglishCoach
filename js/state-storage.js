@@ -59,7 +59,10 @@ export const DEFAULT_KEYMAP = {
   wordMode: { label: '逐字練習 開 / 關', codes: ['KeyW'] },
   wordStart: { label: '逐字練習：設為起點', codes: ['BracketLeft'] },
   wordEnd: { label: '逐字練習：設為終點', codes: ['BracketRight'] },
-  wordDone: { label: '逐字練習：這句練好了', codes: ['KeyD'] }
+  wordDone: { label: '逐字練習：這句練好了', codes: ['KeyD'] },
+  // Feedback for "逐句自動調整" (see SENTENCE_LEVELS): one level up / down for the current sentence
+  easier: { label: '這句輕鬆（升一級：更快、少念幾遍）', codes: ['KeyU'] },
+  harder: { label: '這句吃力（降一級：更慢、多念幾遍）', codes: ['KeyJ'] }
 };
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
@@ -92,6 +95,9 @@ export const state = {
   // Chinese translation read aloud by the phone's built-in voice after the shadowing gap:
   // 'off' | 'first' (first repetition of each sentence) | 'every'
   zhSpeakMode: 'off',
+  // "逐句自動調整": speed, repeats and the Chinese reading come from each sentence's own level
+  // (item.level, see SENTENCE_LEVELS) instead of the settings chosen on screen
+  adaptiveLevels: false,
   // Practise only the sentences marked as hard (item.hard). Takes effect while the pack has at least one.
   hardOnly: false,
   // Review: play only the sentences marked as mastered (item.mastered), with the same condition.
@@ -333,11 +339,67 @@ export function sanitizePackForIndexedDB(pack) {
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
       mastered: Boolean(it.mastered),
+      level: storedSentenceLevel(it.level),
       wordTimes: sanitizeWordTimes(it.wordTimes),
       audioDataUri: it.audioDataUri || null,
       durationSec: Number(it.durationSec) || 2.8
     }))
   };
+}
+
+// ==========================================
+// SENTENCE LEVELS ("逐句自動調整")
+// ==========================================
+// Every sentence has its own level, 1 (hardest for the listener) to 4 (easiest), kept in item.level.
+// While state.adaptiveLevels is on, the level decides how the sentence is played: speed, number of
+// repeats, and whether the Chinese is read aloud after the gap. The listener moves a sentence one level
+// up ("這句輕鬆") or down ("這句吃力") while it plays; a sentence nobody has rated is at the default level.
+export const SENTENCE_LEVELS = [
+  { speed: 0.5, repeat: 5, zh: 'every' },
+  { speed: 0.75, repeat: 5, zh: 'first' },
+  { speed: 0.85, repeat: 3, zh: 'off' },
+  { speed: 1.0, repeat: 2, zh: 'off' }
+];
+export const DEFAULT_SENTENCE_LEVEL = 2;
+
+// The level as it is stored: 1..SENTENCE_LEVELS.length, or 0 for a sentence that was never rated
+export function storedSentenceLevel(raw) {
+  const n = Math.round(Number(raw));
+  return n >= 1 && n <= SENTENCE_LEVELS.length ? n : 0;
+}
+
+export function sentenceLevelOf(item) {
+  return storedSentenceLevel(item?.level) || DEFAULT_SENTENCE_LEVEL;
+}
+
+// "0.85x・3 次・不唸中文"
+export function describeSentenceLevel(level) {
+  const cfg = SENTENCE_LEVELS[level - 1];
+  if (!cfg) return '';
+  const zh = cfg.zh === 'every' ? '每遍唸中文' : (cfg.zh === 'first' ? '第一遍唸中文' : '不唸中文');
+  return `${cfg.speed.toFixed(2)}x・${cfg.repeat} 次・${zh}`;
+}
+
+// The level settings in force for the current sentence, or null while "逐句自動調整" is off
+function currentLevelSettings() {
+  if (!state.adaptiveLevels) return null;
+  const item = state.currentPack?.items?.[state.currentIndex];
+  return item ? SENTENCE_LEVELS[sentenceLevelOf(item) - 1] : null;
+}
+
+// What the player uses for the current sentence: the sentence's level while "逐句自動調整" is on,
+// otherwise the settings chosen on screen. The infinite loop of one sentence wins over a level's repeats.
+export function effectiveSpeed() {
+  return currentLevelSettings()?.speed || SPEED_STEPS[state.speedIndex] || 1.0;
+}
+
+export function effectiveRepeatTarget() {
+  if (state.repeatTarget >= 999) return 999;
+  return currentLevelSettings()?.repeat || state.repeatTarget;
+}
+
+export function effectiveZhSpeakMode() {
+  return currentLevelSettings()?.zh || state.zhSpeakMode;
 }
 
 // ==========================================
@@ -571,6 +633,7 @@ export function savePrefsSync() {
       previousFiniteRepeatTarget: state.previousFiniteRepeatTarget,
       gapMode: state.gapMode,
       zhSpeakMode: state.zhSpeakMode,
+      adaptiveLevels: Boolean(state.adaptiveLevels),
       hardOnly: Boolean(state.hardOnly),
       reviewOnly: Boolean(state.reviewOnly),
       speedIndex: state.speedIndex,

@@ -181,7 +181,7 @@
       <!-- Card 3: Playback Speed -->
       <div id="cardSpeedQuick" class="bg-slate-900/90 border border-slate-800 hover:border-amber-500/40 rounded-2xl px-3 py-2.5 flex items-center justify-between cursor-pointer transition">
         <div>
-          <div class="text-[11px] font-bold text-slate-400">播放語速</div>
+          <div id="statSpeedLabel" class="text-[11px] font-bold text-slate-400">播放語速</div>
           <div class="font-mono text-lg sm:text-xl font-black text-amber-400 mt-0.5 flex items-center gap-1">
             <i class="fa-solid fa-gauge-high text-xs"></i>
             <span id="statSpeedText">1.00x</span>
@@ -357,6 +357,13 @@
         <button type="button" data-zh-speak="off" class="zh-speak-btn px-2.5 py-1 rounded-lg bg-violet-400 text-slate-950 font-black transition shadow">關</button>
         <button type="button" data-zh-speak="first" class="zh-speak-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">第一遍</button>
         <button type="button" data-zh-speak="every" class="zh-speak-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">每一遍</button>
+      </div>
+
+      <!-- Each sentence keeps its own level (speed, repeats, Chinese reading); see SENTENCE_LEVELS in js/state-storage.js -->
+      <div class="flex items-center gap-1.5 flex-wrap">
+        <span class="text-slate-400 font-bold mr-1">🎚️ 逐句自動調整：</span>
+        <button id="btnToggleAdaptive" type="button" aria-pressed="false" title="打開後，每一句用自己的等級播放（第 1 級 0.5x 念 5 次每遍唸中文 → 第 4 級原速念 2 次不唸中文），新句子從第 2 級開始。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">關</button>
+        <span id="adaptiveLevelNote" class="text-[11px] text-slate-400">每句各自記住語速、次數和唸中文</span>
       </div>
     </section>
 

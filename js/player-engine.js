@@ -3,6 +3,12 @@
 
 import {
   SPEED_STEPS,
+  SENTENCE_LEVELS,
+  sentenceLevelOf,
+  describeSentenceLevel,
+  effectiveSpeed,
+  effectiveRepeatTarget,
+  effectiveZhSpeakMode,
   state,
   formatIdx,
   formatTimeSec,
@@ -114,7 +120,7 @@ function updateMediaSessionMetadata() {
     navigator.mediaSession.metadata = new window.MediaMetadata({
       title: `#${formatIdx(state.currentIndex + 1)}/${formatIdx(pack.items.length)} ${cleanEn}`,
       artist: pack.name || '英文跟讀播放器',
-      album: `語速 ${(SPEED_STEPS[state.speedIndex] || 1.0).toFixed(2)}x`
+      album: `語速 ${effectiveSpeed().toFixed(2)}x`
     });
   } catch (e) {}
 }
@@ -332,7 +338,8 @@ function getSpeechSynth() {
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
 // gesture, so a silent utterance is spoken on the first tap or key press after the feature is on.
 export function primeGapSpeech() {
-  if (gapSpeechPrimed || state.zhSpeakMode === 'off') return;
+  // With "逐句自動調整" on, any sentence may be at a level that reads the Chinese
+  if (gapSpeechPrimed || (state.zhSpeakMode === 'off' && !state.adaptiveLevels)) return;
   const synth = getSpeechSynth();
   if (!synth) return;
   try {
@@ -354,8 +361,9 @@ function pickChineseVoice(synth) {
 }
 
 function chineseToSpeakAfterGap(item) {
-  if (state.zhSpeakMode !== 'first' && state.zhSpeakMode !== 'every') return '';
-  if (state.zhSpeakMode === 'first' && state.repeatCountCurrent !== 1) return '';
+  const mode = effectiveZhSpeakMode();
+  if (mode !== 'first' && mode !== 'every') return '';
+  if (mode === 'first' && state.repeatCountCurrent !== 1) return '';
   // The built-in voice cannot be relied on while the page is hidden (screen off, another app in
   // front); skipping keeps the rhythm instead of waiting for a voice that may never start
   if (document.visibilityState !== 'visible') return '';
@@ -522,7 +530,7 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
   if (wasInGap) {
     state.pausedOffsetSec = 0;
   } else if (activeWebAudioSource && activeWebAudioCtx && activeWebAudioCtx.state === 'running') {
-    const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * (SPEED_STEPS[state.speedIndex] || 1.0);
+    const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * effectiveSpeed();
     state.pausedOffsetSec = Math.min(webAudioDuration, webAudioStartOffset + elapsed);
   } else if (audio && !audio.paused && audio.currentTime > 0) {
     state.pausedOffsetSec = audio.currentTime;
@@ -553,7 +561,7 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
 }
 
 function getLivePlaybackTimeSec() {
-  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  const speed = effectiveSpeed();
   if (activeWebAudioSource && activeWebAudioCtx) {
     if (activeWebAudioCtx.state !== 'running') {
       return webAudioStartOffset;
@@ -631,7 +639,7 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
   buf.getChannelData(0).set(pcm.samples);
   const src = ctx.createBufferSource();
   src.buffer = buf;
-  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  const speed = effectiveSpeed();
   src.playbackRate.value = speed;
   src.connect(ctx.destination);
 
@@ -660,7 +668,7 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
 // so both are set, and set again right before and after every play() so each repeat keeps the chosen speed
 function applySpeedToMasterAudio(audio) {
   if (!audio) return;
-  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  const speed = effectiveSpeed();
   try { audio.defaultPlaybackRate = speed; } catch (e) {}
   try { if (audio.playbackRate !== speed) audio.playbackRate = speed; } catch (e) {}
 }
@@ -835,8 +843,8 @@ export function handleClipEnded() {
     if (!state.isPlaying || endedAttemptId !== playbackAttemptId) return;
     state.isInGap = false;
     stopGapKeepAlive();
-    const isInf = state.repeatTarget >= 999;
-    if (isInf || state.repeatCountCurrent < state.repeatTarget) {
+    const repeatTarget = effectiveRepeatTarget();
+    if (repeatTarget >= 999 || state.repeatCountCurrent < repeatTarget) {
       state.repeatCountCurrent++;
       playCurrentSentenceClip(true, 0);
     } else {
@@ -1040,7 +1048,7 @@ function prevShouldRestartCurrentSentence() {
   if (Date.now() - lastSentenceJumpMs < PREV_AGAIN_WINDOW_MS) return false;
   if (state.isPlaying && state.isInGap) return true;
   if (state.repeatCountCurrent > 1) return true;
-  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  const speed = effectiveSpeed();
   if (state.isPlaying) return getLivePlaybackTimeSec() / speed > PREV_RESTART_AFTER_SEC;
   // Paused within the clip: by how far it had played
   const pausedAtSec = Number(state.pausedOffsetSec) || 0;
@@ -1088,7 +1096,7 @@ function restartCurrentSentence(hint) {
   showGiantHud(
     '🔄',
     '回到這句開頭',
-    `第 #${formatIdx(state.currentIndex + 1)} 句 (重置為 1/${state.repeatTarget >= 999 ? '∞' : state.repeatTarget})${hint ? `｜${hint}` : ''}`,
+    `第 #${formatIdx(state.currentIndex + 1)} 句 (重置為 1/${effectiveRepeatTarget() >= 999 ? '∞' : effectiveRepeatTarget()})${hint ? `｜${hint}` : ''}`,
     'border-emerald-400/90'
   );
   playCurrentSentenceClip(true, 0);
@@ -1127,9 +1135,17 @@ export function actionNextSentence() {
   playCurrentSentenceClip(false, 0);
 }
 
+// With "逐句自動調整" on, the speed belongs to the sentence's level: the speed key and the swipe on the
+// speed button then change the level of the current sentence (and with it the repeats and the Chinese).
 export function actionCycleSpeed() {
   if (interceptedByOtherMode('speed')) return;
   unlockiOSAudioAndSpeechSynchronously();
+  if (adaptiveLevelsInUse()) {
+    // Slower step by step like the speed key, then back to the fastest
+    const level = sentenceLevelOf(state.currentPack.items[state.currentIndex]);
+    setCurrentSentenceLevel(level > 1 ? level - 1 : SENTENCE_LEVELS.length, '調速鍵');
+    return;
+  }
   applySpeedIndex((state.speedIndex + 1) % SPEED_STEPS.length, '長按播放鍵或按調速鍵可循環切換');
 }
 
@@ -1139,6 +1155,12 @@ const SPEEDS_SLOW_TO_FAST = [...SPEED_STEPS].sort((a, b) => a - b);
 
 // The speeds slow to fast and where the current one is: what the swipe on the speed button shows
 export function getMainSpeedLadder() {
+  if (adaptiveLevelsInUse()) {
+    return {
+      speeds: SENTENCE_LEVELS.map((cfg) => cfg.speed),
+      current: sentenceLevelOf(state.currentPack.items[state.currentIndex]) - 1
+    };
+  }
   const pos = SPEEDS_SLOW_TO_FAST.indexOf(SPEED_STEPS[state.speedIndex] || 1.0);
   return { speeds: SPEEDS_SLOW_TO_FAST, current: pos < 0 ? SPEEDS_SLOW_TO_FAST.indexOf(1.0) : pos };
 }
@@ -1150,6 +1172,10 @@ export function actionShiftSpeed(steps) {
   if (!steps) return;
   if (interceptedByOtherMode('speedShift', steps)) return;
   unlockiOSAudioAndSpeechSynchronously();
+  if (adaptiveLevelsInUse()) {
+    shiftCurrentSentenceLevel(steps, '調速鍵');
+    return;
+  }
   const { speeds, current } = getMainSpeedLadder();
   const target = Math.max(0, Math.min(speeds.length - 1, current + steps));
   if (target === current) {
@@ -1159,31 +1185,179 @@ export function actionShiftSpeed(steps) {
   applySpeedIndex(SPEED_STEPS.indexOf(speeds[target]), '在調速鍵上：上滑加速、下滑減速');
 }
 
-function applySpeedIndex(newIndex, hudHint) {
-  const prevSpeed = SPEED_STEPS[state.speedIndex] || 1.0;
-  state.speedIndex = newIndex;
-  const speed = SPEED_STEPS[state.speedIndex];
-  const audio = document.getElementById('masterAudio');
-  applySpeedToMasterAudio(audio);
+// The speed in force has just changed from prevSpeed (another speed chosen, or the sentence moved to
+// another level): the clip that is playing takes the new speed from where it is
+function applySpeedChangeToLiveAudio(prevSpeed) {
+  const speed = effectiveSpeed();
+  applySpeedToMasterAudio(document.getElementById('masterAudio'));
   if (activeWebAudioSource && activeWebAudioCtx) {
     webAudioStartOffset += (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * prevSpeed;
     webAudioStartTimestamp = activeWebAudioCtx.currentTime;
     activeWebAudioSource.playbackRate.value = speed;
   }
-  savePrefsSync();
   updateMediaSessionMetadata();
+}
+
+function applySpeedIndex(newIndex, hudHint) {
+  const prevSpeed = effectiveSpeed();
+  state.speedIndex = newIndex;
+  const speed = SPEED_STEPS[state.speedIndex];
+  applySpeedChangeToLiveAudio(prevSpeed);
+  savePrefsSync();
   playerCallbacks.onRenderMainStage();
   showGiantHud('⚡', `語速 ${speed.toFixed(2)}x`, hudHint, 'border-amber-400/90');
+}
+
+// ==========================================
+// SENTENCE LEVELS: "逐句自動調整" AND THE LISTENER'S FEEDBACK
+// ==========================================
+// See SENTENCE_LEVELS in state-storage.js. The feedback ("這句輕鬆" / "這句吃力": a swipe right / left
+// on the sentence card, a key, or the speed button) moves the current sentence one level and takes
+// effect at once: the clip that is playing changes speed, and the repeats still to come follow the
+// new level. The level is kept with the sentence in the pack.
+function adaptiveLevelsInUse() {
+  return Boolean(state.adaptiveLevels && state.currentPack?.items?.[state.currentIndex]);
+}
+
+// The pack is written a moment after the last change: two quick steps make one write, and the pack's
+// audio is not copied to storage while the listener is still swiping
+const LEVEL_SAVE_DELAY_MS = 1200;
+let levelSaveTimerId = null;
+const levelSavePacks = new Set();
+
+async function flushSentenceLevelSaves() {
+  if (levelSaveTimerId) {
+    clearTimeout(levelSaveTimerId);
+    levelSaveTimerId = null;
+  }
+  const packs = [...levelSavePacks];
+  levelSavePacks.clear();
+  for (const pack of packs) {
+    if (!state.packs.includes(pack)) continue;
+    const saved = await savePackToDB(pack);
+    if (!saved) {
+      playCueTone('denied');
+      showGiantHud('⚠️', '句子等級沒有存進裝置', '重新整理後會遺失（詳見診斷紀錄）', 'border-rose-400/90');
+    }
+  }
+}
+
+function scheduleSentenceLevelSave(pack) {
+  levelSavePacks.add(pack);
+  if (levelSaveTimerId) clearTimeout(levelSaveTimerId);
+  levelSaveTimerId = setTimeout(flushSentenceLevelSaves, LEVEL_SAVE_DELAY_MS);
+}
+
+// Leaving the app within the delay: write now, while the page still runs
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && levelSavePacks.size) flushSentenceLevelSaves();
+  });
+}
+
+// `source` says how it was asked for, for the hint line of the HUD
+function setCurrentSentenceLevel(newLevel, source = '') {
+  const pack = state.currentPack;
+  const item = pack?.items?.[state.currentIndex];
+  if (!item) return;
+  const oldLevel = sentenceLevelOf(item);
+  const level = Math.max(1, Math.min(SENTENCE_LEVELS.length, Math.round(Number(newLevel)) || oldLevel));
+  const top = SENTENCE_LEVELS.length;
+  if (level === oldLevel) {
+    playCueTone('denied');
+    showGiantHud(
+      '🎚️',
+      level === top ? `已經是最輕鬆的第 ${top} 級` : '已經是最慢的第 1 級',
+      describeSentenceLevel(level),
+      'border-slate-500/90'
+    );
+    return;
+  }
+  const prevSpeed = effectiveSpeed();
+  item.level = level;
+  // 4/5 at a level of 5 repeats is the last time at a level of 3: shown as 3/3, then the next sentence
+  if (state.repeatTarget < 999) {
+    state.repeatCountCurrent = Math.min(state.repeatCountCurrent, SENTENCE_LEVELS[level - 1].repeat);
+  }
+  applySpeedChangeToLiveAudio(prevSpeed);
+  playerCallbacks.onRenderMainStage();
+  const up = level > oldLevel;
+  playCueTone(up ? 'levelUp' : 'levelDown');
+  showGiantHud(
+    up ? '👍' : '🐢',
+    `${up ? '這句輕鬆' : '這句吃力'} → 第 ${level} 級`,
+    `${describeSentenceLevel(level)}${source ? `｜${source}` : ''}`,
+    up ? 'border-emerald-400/90' : 'border-amber-400/90'
+  );
+  scheduleSentenceLevelSave(pack);
+}
+
+function shiftCurrentSentenceLevel(steps, source = '') {
+  const item = state.currentPack?.items?.[state.currentIndex];
+  if (!item) return;
+  setCurrentSentenceLevel(sentenceLevelOf(item) + steps, source);
+}
+
+// The feedback itself: steps > 0 "這句輕鬆", steps < 0 "這句吃力". Does nothing during the word-by-word
+// practice (it has its own speeds) and, with a hint, while "逐句自動調整" is off.
+export function actionShiftSentenceLevel(steps) {
+  steps = Math.round(Number(steps) || 0);
+  if (!steps || actionInterceptor) return;
+  if (!state.currentPack || !state.currentPack.items.length) return;
+  unlockiOSAudioAndSpeechSynchronously();
+  if (!state.adaptiveLevels) {
+    playCueTone('denied');
+    showGiantHud('🎚️', '逐句自動調整還沒打開', '在設定列打開後，才能回饋這句輕鬆 / 吃力', 'border-slate-500/90');
+    return;
+  }
+  primeGapSpeech();
+  shiftCurrentSentenceLevel(steps);
+}
+
+export function actionSentenceEasier() {
+  actionShiftSentenceLevel(1);
+}
+
+export function actionSentenceHarder() {
+  actionShiftSentenceLevel(-1);
+}
+
+// Switches "逐句自動調整" on or off. The clip that is playing takes the speed that now applies.
+export function actionToggleAdaptiveLevels() {
+  unlockiOSAudioAndSpeechSynchronously();
+  const prevSpeed = effectiveSpeed();
+  state.adaptiveLevels = !state.adaptiveLevels;
+  if (state.adaptiveLevels) primeGapSpeech();
+  if (state.repeatTarget < 999) {
+    state.repeatCountCurrent = Math.min(state.repeatCountCurrent, effectiveRepeatTarget());
+  }
+  applySpeedChangeToLiveAudio(prevSpeed);
+  savePrefsSync();
+  playerCallbacks.onRenderMainStage();
+  playCueTone(state.adaptiveLevels ? 'modeOn' : 'modeOff');
+  const item = state.currentPack?.items?.[state.currentIndex];
+  if (state.adaptiveLevels) {
+    showGiantHud(
+      '🎚️',
+      '逐句自動調整：開',
+      item ? `這句第 ${sentenceLevelOf(item)} 級｜句子卡片右滑＝輕鬆、左滑＝吃力` : '句子卡片右滑＝輕鬆、左滑＝吃力',
+      'border-emerald-400/90'
+    );
+  } else {
+    showGiantHud('🎚️', '逐句自動調整：關', '恢復用畫面上選的語速、次數和唸中文', 'border-sky-400/90');
+  }
 }
 
 export function actionToggleInfiniteLoop() {
   if (state.repeatTarget >= 999) {
     state.repeatTarget = state.previousFiniteRepeatTarget || 2;
-    showGiantHud('🔁', `恢復每句重複 ${state.repeatTarget} 次`, '已關閉無限單句循環', 'border-emerald-400/90');
+    showGiantHud('🔁', `恢復每句重複 ${effectiveRepeatTarget()} 次`, '已關閉無限單句循環', 'border-emerald-400/90');
   } else {
+    // With "逐句自動調整" on, the count to go back to is the one of the sentence's level
+    const backTo = effectiveRepeatTarget();
     state.previousFiniteRepeatTarget = state.repeatTarget;
     state.repeatTarget = 999;
-    showGiantHud('♾️', '開啟無限單句循環', `再按一次可回到 ${state.previousFiniteRepeatTarget} 次`, 'border-amber-400/90');
+    showGiantHud('♾️', '開啟無限單句循環', `再按一次可回到 ${backTo} 次`, 'border-amber-400/90');
   }
   savePrefsSync();
   playerCallbacks.onRenderMainStage();
@@ -1407,6 +1581,8 @@ export async function mergeSentenceWithNext(index) {
     wordNotes: { ...(second.wordNotes || {}), ...(first.wordNotes || {}) },
     hard: Boolean(first.hard || second.hard),
     mastered: Boolean(first.mastered && second.mastered),
+    // The harder of the two levels; unrated when neither half was rated
+    level: (first.level || second.level) ? Math.min(sentenceLevelOf(first), sentenceLevelOf(second)) : 0,
     wordTimes: timesA && timesB
       ? { v: 1, words: [...timesA.words, ...timesB.words.map((w) => ({ w: w.w, s: w.s + joined.firstDurationSec, e: w.e + joined.firstDurationSec }))] }
       : null,

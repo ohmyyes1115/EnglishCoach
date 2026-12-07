@@ -42,7 +42,12 @@ import {
   hardSentencePosition,
   countMasteredSentences,
   isReviewActive,
-  masteredSentencePosition
+  masteredSentencePosition,
+  sentenceLevelOf,
+  describeSentenceLevel,
+  effectiveSpeed,
+  effectiveRepeatTarget,
+  effectiveZhSpeakMode
 } from './state-storage.js';
 
 import {
@@ -97,7 +102,11 @@ import {
   setMasteredMarkAt,
   actionToggleReviewOnly,
   deleteSentenceAt,
-  mergeSentenceWithNext
+  mergeSentenceWithNext,
+  actionShiftSentenceLevel,
+  actionSentenceEasier,
+  actionSentenceHarder,
+  actionToggleAdaptiveLevels
 } from './player-engine.js';
 
 import {
@@ -232,20 +241,41 @@ function renderCoursePackDropdown() {
 }
 
 function renderRepeatAndGapButtons() {
+  // "逐句自動調整" on: the repeats and the Chinese reading come from the sentence's level. Their
+  // buttons then show what is in force for this sentence, dimmed because they cannot be changed here.
+  const adaptive = Boolean(state.adaptiveLevels);
+  const hasSentence = Boolean(state.currentPack?.items?.[state.currentIndex]);
+  const levelRuled = adaptive && hasSentence ? ' opacity-50' : '';
+  const adaptiveBtn = document.getElementById('btnToggleAdaptive');
+  if (adaptiveBtn) {
+    adaptiveBtn.textContent = adaptive ? '開' : '關';
+    adaptiveBtn.className = adaptive
+      ? 'px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-black transition shadow'
+      : 'px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition';
+    adaptiveBtn.setAttribute('aria-pressed', String(adaptive));
+  }
+  const adaptiveNote = document.getElementById('adaptiveLevelNote');
+  if (adaptiveNote) {
+    const level = hasSentence ? sentenceLevelOf(state.currentPack.items[state.currentIndex]) : 0;
+    adaptiveNote.textContent = !adaptive
+      ? '每句各自記住語速、次數和唸中文'
+      : (level ? `這句第 ${level} 級（${describeSentenceLevel(level)}）｜句子卡片右滑＝輕鬆、左滑＝吃力` : '句子卡片右滑＝輕鬆、左滑＝吃力');
+  }
+
   document.querySelectorAll('.repeat-btn').forEach((btn) => {
     const val = Number(btn.getAttribute('data-repeat'));
-    const isActive = val === state.repeatTarget;
+    const isActive = val === (val === 999 ? state.repeatTarget : effectiveRepeatTarget());
     if (val === 999) {
       btn.textContent = isActive
-        ? `♾️ 無限單句 (再按回 ${state.previousFiniteRepeatTarget}次)`
+        ? (levelRuled ? '♾️ 無限單句 (再按回等級次數)' : `♾️ 無限單句 (再按回 ${state.previousFiniteRepeatTarget}次)`)
         : '♾️ 無限單句';
       btn.className = isActive
         ? 'repeat-btn px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black transition shadow'
         : 'repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition';
     } else {
-      btn.className = isActive
+      btn.className = (isActive
         ? 'repeat-btn px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-black transition shadow'
-        : 'repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition';
+        : 'repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition') + levelRuled;
     }
   });
 
@@ -258,10 +288,10 @@ function renderRepeatAndGapButtons() {
   });
 
   document.querySelectorAll('.zh-speak-btn').forEach((btn) => {
-    const isActive = btn.getAttribute('data-zh-speak') === state.zhSpeakMode;
-    btn.className = isActive
+    const isActive = btn.getAttribute('data-zh-speak') === effectiveZhSpeakMode();
+    btn.className = (isActive
       ? 'zh-speak-btn px-2.5 py-1 rounded-lg bg-violet-400 text-slate-950 font-black transition shadow'
-      : 'zh-speak-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition';
+      : 'zh-speak-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition') + levelRuled;
   });
 }
 
@@ -281,8 +311,8 @@ function updatePlayPauseUI(customStatusText = '') {
     icon.className = 'fa-solid fa-pause text-2xl sm:text-3xl my-2';
     label.textContent = '暫停播放';
     dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0';
-    const isInf = state.repeatTarget >= 999;
-    statText.textContent = (!wordView && customStatusText) || (wordView ? '逐字練習播放中' : (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget})`));
+    const repeatTarget = effectiveRepeatTarget();
+    statText.textContent = (!wordView && customStatusText) || (wordView ? '逐字練習播放中' : (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${repeatTarget >= 999 ? '∞' : repeatTarget})`));
     statText.className = 'text-xs sm:text-sm font-extrabold text-emerald-300 truncate';
   } else {
     btn.className = 'bg-sky-500 hover:bg-sky-400 active:scale-95 border-2 border-sky-300 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-xl shadow-sky-500/25 text-slate-950';
@@ -325,6 +355,7 @@ function renderEmptyStage() {
 
   const speed = SPEED_STEPS[state.speedIndex] || 1.0;
   setText('statSpeedText', `${speed.toFixed(2)}x`);
+  setText('statSpeedLabel', '播放語速');
   setText('btnSpeedLabel', `${speed.toFixed(2)}x 語速`);
   setText('timeCurrent', formatTimeSec(0));
   setText('timeTotal', formatTimeSec(0));
@@ -471,21 +502,26 @@ function renderMainStage() {
   document.getElementById('statCurrentIdx').textContent = formatIdx(state.currentIndex + 1);
   document.getElementById('statTotalIdx').textContent = formatIdx(total);
 
-  const isInf = state.repeatTarget >= 999;
+  // With "逐句自動調整" on, the repeats and the speed shown are those of this sentence's level
+  const repeatTarget = effectiveRepeatTarget();
+  const isInf = repeatTarget >= 999;
+  const levelText = state.adaptiveLevels ? `第 ${sentenceLevelOf(item)} 級` : '';
   document.getElementById('statRepeatText').textContent = isInf
     ? `${state.repeatCountCurrent}/∞`
-    : `${state.repeatCountCurrent}/${state.repeatTarget}`;
+    : `${state.repeatCountCurrent}/${repeatTarget}`;
 
   // The same two counts under the sentence: the sideways-phone layout hides the cards above
   const miniStatusEl = document.getElementById('stageMiniStatus');
   if (miniStatusEl) {
-    miniStatusEl.textContent = `第 ${state.currentIndex + 1}/${total} 句・第 ${state.repeatCountCurrent}/${isInf ? '∞' : state.repeatTarget} 遍`;
+    miniStatusEl.textContent = `第 ${state.currentIndex + 1}/${total} 句・第 ${state.repeatCountCurrent}/${isInf ? '∞' : repeatTarget} 遍${levelText ? `・${levelText}` : ''}`;
   }
+  const speedCardLabel = document.getElementById('statSpeedLabel');
+  if (speedCardLabel) speedCardLabel.textContent = levelText ? `播放語速・${levelText}` : '播放語速';
 
   const dotsEl = document.getElementById('repeatDotsContainer');
   if (dotsEl) {
     dotsEl.innerHTML = '';
-    const dotCount = isInf ? 3 : Math.min(5, state.repeatTarget);
+    const dotCount = isInf ? 3 : Math.min(5, repeatTarget);
     for (let i = 1; i <= dotCount; i++) {
       const d = document.createElement('span');
       const active = isInf || i <= state.repeatCountCurrent;
@@ -494,7 +530,7 @@ function renderMainStage() {
     }
   }
 
-  const speed = SPEED_STEPS[state.speedIndex] || 1.0;
+  const speed = effectiveSpeed();
   document.getElementById('statSpeedText').textContent = `${speed.toFixed(2)}x`;
   document.getElementById('btnSpeedLabel').textContent = `${speed.toFixed(2)}x 語速`;
 
@@ -950,6 +986,7 @@ async function initApplication() {
     state.previousFiniteRepeatTarget = Number(prefs.previousFiniteRepeatTarget) || 2;
     state.gapMode = prefs.gapMode || '1';
     state.zhSpeakMode = ['first', 'every'].includes(prefs.zhSpeakMode) ? prefs.zhSpeakMode : 'off';
+    state.adaptiveLevels = Boolean(prefs.adaptiveLevels);
     state.hardOnly = Boolean(prefs.hardOnly);
     state.reviewOnly = Boolean(prefs.reviewOnly) && !state.hardOnly;
     state.speedIndex = speedIndexFromPrefs(prefs);
@@ -1274,6 +1311,64 @@ function bindForgivingTap(id, onTap, { longPressMs = 0, onLongPress = null } = {
 }
 
 // ==========================================
+// SENTENCE LEVEL FEEDBACK: SWIPE RIGHT / LEFT ON THE SENTENCE CARD
+// ==========================================
+// Right = "這句輕鬆" (one level up), left = "這句吃力" (one level down); see SENTENCE_LEVELS.
+// Sideways because up and down already scroll: the page when the phone is upright, the card itself
+// when it is on its side. "touch-action: pan-y" keeps that scrolling with the browser and hands the
+// sideways movement to the page, so the two never compete for the same touch.
+// A swipe counts when the finger is lifted at least LEVEL_SWIPE_MIN_PX to the side of where it went
+// down and has moved clearly more sideways than up or down; anything less stays a tap (a word lookup).
+const LEVEL_SWIPE_MIN_PX = 70;
+const LEVEL_SWIPE_SIDEWAYS_RATIO = 2;
+
+function showLevelRuledHint(what) {
+  showGiantHud('🎚️', '逐句自動調整開啟中', `${what}由每一句的等級決定；要自己選請先關閉逐句自動調整`, 'border-slate-500/90', 1800);
+}
+
+function bindSentenceLevelSwipe() {
+  const zone = document.getElementById('subtitleTouchZone');
+  if (!zone || !window.PointerEvent) return;
+  zone.style.touchAction = 'pan-y';
+  // Pinch zoom stays where the browser knows the combined value (an unknown value is ignored)
+  zone.style.touchAction = 'pan-y pinch-zoom';
+  let swipe = null;
+  let swipeUsedUntil = 0;
+
+  zone.addEventListener('pointerdown', (e) => {
+    swipe = null;
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    // Not from the panels inside the card: their buttons and their own scrolling keep the touch
+    const target = e.target instanceof Element ? e.target : null;
+    if (target?.closest('#aiExplainDrawer, #wordPracticePanel, button, input, textarea, select')) return;
+    if (getWordPracticeView()) return;
+    swipe = { id: e.pointerId, startX: e.clientX, startY: e.clientY };
+  });
+
+  const finish = (e, cancelled) => {
+    if (!swipe || e.pointerId !== swipe.id) return;
+    const dx = e.clientX - swipe.startX;
+    const dy = e.clientY - swipe.startY;
+    swipe = null;
+    if (cancelled) return;
+    if (Math.abs(dx) < LEVEL_SWIPE_MIN_PX || Math.abs(dx) < Math.abs(dy) * LEVEL_SWIPE_SIDEWAYS_RATIO) return;
+    // The click some browsers still send when the finger is lifted must not look up a word
+    swipeUsedUntil = Date.now() + 400;
+    actionShiftSentenceLevel(dx > 0 ? 1 : -1);
+  };
+  zone.addEventListener('pointerup', (e) => finish(e, false));
+  // The browser took the touch for scrolling
+  zone.addEventListener('pointercancel', (e) => finish(e, true));
+
+  zone.addEventListener('click', (e) => {
+    if (swipeUsedUntil > Date.now()) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  }, true);
+}
+
+// ==========================================
 // SIDEWAYS PHONE: DRIVING VIEW
 // ==========================================
 // The layout itself is in styles.css, under the same media query. Sideways, the page is one screen
@@ -1352,6 +1447,8 @@ function bindAllEvents() {
       const val = Number(btn.getAttribute('data-repeat'));
       if (val === 999) {
         actionToggleInfiniteLoop();
+      } else if (state.adaptiveLevels) {
+        showLevelRuledHint('重複次數');
       } else {
         state.repeatTarget = val;
         state.previousFiniteRepeatTarget = val;
@@ -1371,6 +1468,10 @@ function bindAllEvents() {
 
   document.querySelectorAll('.zh-speak-btn').forEach(btn => {
     btn.addEventListener('click', () => {
+      if (state.adaptiveLevels) {
+        showLevelRuledHint('唸中文');
+        return;
+      }
       const mode = btn.getAttribute('data-zh-speak');
       state.zhSpeakMode = ['first', 'every'].includes(mode) ? mode : 'off';
       savePrefsSync();
@@ -1390,6 +1491,9 @@ function bindAllEvents() {
       );
     });
   });
+
+  safeOn('btnToggleAdaptive', 'click', actionToggleAdaptiveLevels);
+  bindSentenceLevelSwipe();
 
   bindLandscapeDrivingView();
 
@@ -2433,7 +2537,7 @@ function bindAllEvents() {
   });
 
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
-  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly', 'reviewOnly', 'wordMode', 'wordStart', 'wordEnd', 'wordDone'];
+  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly', 'reviewOnly', 'wordMode', 'wordStart', 'wordEnd', 'wordDone', 'easier', 'harder'];
   const keyActionHandlers = {
     prev: actionPrevSentence,
     restart: actionRestartCurrentSentence,
@@ -2448,7 +2552,9 @@ function bindAllEvents() {
     wordMode: () => { toggleWordPractice(); },
     wordStart: wordPracticeSetStart,
     wordEnd: wordPracticeSetEnd,
-    wordDone: wordPracticeMarkDone
+    wordDone: wordPracticeMarkDone,
+    easier: actionSentenceEasier,
+    harder: actionSentenceHarder
   };
 
   let heldPlayCode = null;

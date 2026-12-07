@@ -9,6 +9,7 @@ import {
   showGiantHud,
   stripLineNumber,
   sanitizeWordTimes,
+  storedSentenceLevel,
   MANUAL_ZH_SOURCE
 } from './state-storage.js';
 
@@ -366,6 +367,9 @@ const CUE_TONES = {
   modeOn: [523, 659, 784],
   modeOff: [784, 659, 523],
   denied: [311, 311],
+  // "逐句自動調整": the sentence went one level up (easier) / down (harder)
+  levelUp: [587, 784],
+  levelDown: [587, 440],
   // Word-by-word practice: the practice range was set
   wordStart: [440, 660],
   wordEnd: [660, 880]
@@ -1246,6 +1250,7 @@ function writePackBackupInto(zip, pack) {
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
       mastered: Boolean(it.mastered),
+      level: storedSentenceLevel(it.level),
       wordTimes: sanitizeWordTimes(it.wordTimes),
       durationSec: Number(it.durationSec) || 2.8,
       audioFile: null,
@@ -1712,6 +1717,7 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
       wordNotes,
       hard: src.hard === true,
       mastered: src.mastered === true,
+      level: storedSentenceLevel(src.level),
       wordTimes: sanitizeWordTimes(src.wordTimes),
       audioDataUri,
       durationSec: Number(src.durationSec) > 0 ? Number(src.durationSec) : 2.8
