@@ -104,6 +104,8 @@ import {
   deleteSentenceAt,
   mergeSentenceWithNext,
   actionShiftSentenceLevel,
+  resolveLevelFeedbackTarget,
+  levelFeedbackBlockedBy,
   actionSentenceEasier,
   actionSentenceHarder,
   actionToggleAdaptiveLevels
@@ -259,7 +261,7 @@ function renderRepeatAndGapButtons() {
     const level = hasSentence ? sentenceLevelOf(state.currentPack.items[state.currentIndex]) : 0;
     adaptiveNote.textContent = !adaptive
       ? '每句各自記住語速、次數和唸中文'
-      : (level ? `這句第 ${level} 級（${describeSentenceLevel(level)}）｜句子卡片右滑＝輕鬆、左滑＝吃力` : '句子卡片右滑＝輕鬆、左滑＝吃力');
+      : `${level ? `這句第 ${level} 級（${describeSentenceLevel(level)}）｜` : ''}右滑＝輕鬆、左滑＝吃力：在句子卡片上滑，或任何地方長按 ${LEVEL_HOLD_MS / 1000} 秒後滑`;
   }
 
   document.querySelectorAll('.repeat-btn').forEach((btn) => {
@@ -1342,19 +1344,23 @@ function bindSentenceLevelSwipe() {
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest('#aiExplainDrawer, #wordPracticePanel, button, input, textarea, select')) return;
     if (getWordPracticeView()) return;
-    swipe = { id: e.pointerId, startX: e.clientX, startY: e.clientY };
+    // Which sentence the feedback is about is settled now, when the finger goes down
+    swipe = { id: e.pointerId, startX: e.clientX, startY: e.clientY, target: resolveLevelFeedbackTarget() };
   });
 
   const finish = (e, cancelled) => {
     if (!swipe || e.pointerId !== swipe.id) return;
     const dx = e.clientX - swipe.startX;
     const dy = e.clientY - swipe.startY;
+    const target = swipe.target;
     swipe = null;
     if (cancelled) return;
+    // The same touch was a hold-then-swipe (see bindLevelGestureMode): it has been counted there
+    if (Date.now() - levelGestureConsumedAtMs < 200) return;
     if (Math.abs(dx) < LEVEL_SWIPE_MIN_PX || Math.abs(dx) < Math.abs(dy) * LEVEL_SWIPE_SIDEWAYS_RATIO) return;
     // The click some browsers still send when the finger is lifted must not look up a word
     swipeUsedUntil = Date.now() + 400;
-    actionShiftSentenceLevel(dx > 0 ? 1 : -1);
+    actionShiftSentenceLevel(dx > 0 ? 1 : -1, target);
   };
   zone.addEventListener('pointerup', (e) => finish(e, false));
   // The browser took the touch for scrolling
@@ -1366,6 +1372,178 @@ function bindSentenceLevelSwipe() {
       e.preventDefault();
     }
   }, true);
+}
+
+// ---- Hold anywhere, then swipe anywhere ----
+// The swipe on the sentence card has to start on the card, which is hard to hit without looking and
+// moves when the page is scrolled. So one finger held still for LEVEL_HOLD_MS anywhere on the page
+// (not on the docked control buttons, which have their own hold, nor in a window with text fields)
+// opens a layer over the whole screen that only listens for the feedback: swipe right = "輕鬆",
+// left = "吃力", from wherever the finger is. A note sounds when the layer opens. The swipe can follow
+// in the same touch, without lifting the finger, or in a new touch after lifting it.
+// The layer closes by itself LEVEL_MODE_IDLE_MS after the last touch, or at once with a tap.
+// The feedback is about the sentence that was playing when the finger went down for the hold (see
+// resolveLevelFeedbackTarget), not the one playing when the swipe ends.
+const LEVEL_HOLD_MS = 1500;
+// The finger may wobble this much during the hold; more is a scroll or a swipe, not a hold
+const LEVEL_HOLD_SLOP_PX = 12;
+const LEVEL_MODE_IDLE_MS = 3000;
+// The layer has no other gesture to tell the swipe from, so it may be shorter and less straight
+const LEVEL_MODE_SWIPE_MIN_PX = 50;
+const LEVEL_MODE_SIDEWAYS_RATIO = 1.2;
+const LEVEL_NO_HOLD_SELECTOR = '#controlDock, input, textarea, select, [contenteditable="true"], [id^="modal"], #levelGestureOverlay';
+// When a touch ended as a hold-then-swipe, so the sentence card's own swipe does not count it again
+let levelGestureConsumedAtMs = 0;
+
+function bindLevelGestureMode() {
+  const overlay = document.getElementById('levelGestureOverlay');
+  if (!overlay || !window.PointerEvent) return;
+  overlay.style.touchAction = 'none';
+  let hold = null;          // the touch that may become, or has become, the opening hold
+  let mode = null;          // { target, idleTimer } while the layer is open
+  let overlayTouch = null;  // a touch that began on the open layer
+  let swallowClickUntil = 0;
+
+  const paintOverlay = () => {
+    if (!mode) return;
+    const index = mode.target && mode.target.pack === state.currentPack ? mode.target.pack.items.indexOf(mode.target.item) : -1;
+    const item = index >= 0 ? mode.target.item : state.currentPack?.items?.[state.currentIndex];
+    const shownIndex = index >= 0 ? index : state.currentIndex;
+    const level = item ? sentenceLevelOf(item) : 0;
+    const setText = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    setText('levelGestureTitle', `${shownIndex === state.currentIndex ? '這句' : '上一句'} #${formatIdx(shownIndex + 1)}・第 ${level} 級`);
+    setText('levelGestureDetail', describeSentenceLevel(level));
+  };
+
+  const closeMode = () => {
+    if (mode) clearTimeout(mode.idleTimer);
+    mode = null;
+    overlayTouch = null;
+    overlay.classList.add('hidden');
+  };
+
+  // (Re)starts the countdown to closing; called when no finger is on the screen
+  const keepModeOpen = () => {
+    if (!mode) return;
+    clearTimeout(mode.idleTimer);
+    mode.idleTimer = setTimeout(closeMode, LEVEL_MODE_IDLE_MS);
+  };
+
+  // True when the movement was a feedback swipe (and was acted on)
+  const applySwipe = (dx, dy) => {
+    if (!mode) return false;
+    if (Math.abs(dx) < LEVEL_MODE_SWIPE_MIN_PX || Math.abs(dx) < Math.abs(dy) * LEVEL_MODE_SIDEWAYS_RATIO) return false;
+    actionShiftSentenceLevel(dx > 0 ? 1 : -1, mode.target);
+    paintOverlay();
+    return true;
+  };
+
+  const dropHold = () => {
+    if (hold) clearTimeout(hold.timer);
+    hold = null;
+  };
+
+  const arm = (h) => {
+    h.timer = null;
+    // "逐句自動調整" off: holding a finger on the page means nothing, as before
+    if (hold !== h || levelFeedbackBlockedBy() !== '') {
+      if (hold === h) hold = null;
+      return;
+    }
+    h.armed = true;
+    // The touch is a command now: what it rests on must not be clicked as well when it is lifted.
+    // Limited in time in case the end of the touch never arrives.
+    swallowClickUntil = Date.now() + 15000;
+    mode = { target: h.target, idleTimer: null };
+    paintOverlay();
+    overlay.classList.remove('hidden');
+    playCueTone('gestureOn');
+  };
+
+  window.addEventListener('pointerdown', (e) => {
+    if (mode && !hold) return; // the open layer takes the touch itself
+    if (!e.isPrimary) {
+      // A second finger: a pinch, not a hold
+      if (hold && !hold.armed) dropHold();
+      return;
+    }
+    if (hold) {
+      // A new first touch while the old one never ended (its end got lost)
+      dropHold();
+      swallowClickUntil = 0;
+      if (mode) return;
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const el = e.target instanceof Element ? e.target : null;
+    if (!el || el.closest(LEVEL_NO_HOLD_SELECTOR)) return;
+    if (levelFeedbackBlockedBy() !== '') return;
+    const h = { id: e.pointerId, x: e.clientX, y: e.clientY, armed: false, timer: null, target: resolveLevelFeedbackTarget() };
+    h.timer = setTimeout(() => arm(h), LEVEL_HOLD_MS);
+    hold = h;
+  }, true);
+
+  window.addEventListener('pointermove', (e) => {
+    if (!hold || e.pointerId !== hold.id || hold.armed) return;
+    if (Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > LEVEL_HOLD_SLOP_PX) dropHold();
+  }, true);
+
+  const endHold = (e, cancelled) => {
+    if (!hold || e.pointerId !== hold.id) return;
+    const h = hold;
+    dropHold();
+    if (!h.armed) return;
+    swallowClickUntil = Date.now() + 500;
+    levelGestureConsumedAtMs = Date.now();
+    if (!cancelled) applySwipe(e.clientX - h.x, e.clientY - h.y);
+    keepModeOpen();
+  };
+  window.addEventListener('pointerup', (e) => endHold(e, false), true);
+  window.addEventListener('pointercancel', (e) => endHold(e, true), true);
+
+  // After the hold the same finger may swipe: the browser must not take that movement for scrolling.
+  // (Which touches may scroll is otherwise decided when the finger goes down, before the hold is known.)
+  document.addEventListener('touchmove', (e) => {
+    if (hold && hold.armed && e.cancelable) e.preventDefault();
+  }, { passive: false });
+
+  // Browsers that open a menu on a long press: not during the hold
+  window.addEventListener('contextmenu', (e) => {
+    if (hold) e.preventDefault();
+  }, true);
+
+  window.addEventListener('click', (e) => {
+    if (swallowClickUntil > Date.now()) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  }, true);
+
+  overlay.addEventListener('pointerdown', (e) => {
+    if (!mode || !e.isPrimary || hold) return;
+    overlayTouch = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    // The layer stays as long as a finger is on it
+    clearTimeout(mode.idleTimer);
+  });
+  const endOverlayTouch = (e, cancelled) => {
+    if (!overlayTouch || e.pointerId !== overlayTouch.id) return;
+    const t = overlayTouch;
+    overlayTouch = null;
+    if (!mode) return;
+    const dx = e.clientX - t.x;
+    const dy = e.clientY - t.y;
+    if (!cancelled && !applySwipe(dx, dy) && Math.hypot(dx, dy) <= LEVEL_HOLD_SLOP_PX) {
+      // A tap: leave now. The click that follows must not reach what was under the layer.
+      swallowClickUntil = Date.now() + 500;
+      closeMode();
+      return;
+    }
+    keepModeOpen();
+  };
+  overlay.addEventListener('pointerup', (e) => endOverlayTouch(e, false));
+  overlay.addEventListener('pointercancel', (e) => endOverlayTouch(e, true));
 }
 
 // ==========================================
@@ -1494,6 +1672,7 @@ function bindAllEvents() {
 
   safeOn('btnToggleAdaptive', 'click', actionToggleAdaptiveLevels);
   bindSentenceLevelSwipe();
+  bindLevelGestureMode();
 
   bindLandscapeDrivingView();
 

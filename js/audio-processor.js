@@ -370,6 +370,8 @@ const CUE_TONES = {
   // "逐句自動調整": the sentence went one level up (easier) / down (harder)
   levelUp: [587, 784],
   levelDown: [587, 440],
+  // One note: the hold was long enough, the whole screen now listens for the feedback swipe
+  gestureOn: [1047],
   // Word-by-word practice: the practice range was set
   wordStart: [440, 660],
   wordEnd: [660, 880]

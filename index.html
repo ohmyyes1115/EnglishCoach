@@ -95,6 +95,19 @@
   <!-- TOP NAVIGATION BAR -->
   <!-- The ids on the header, the cards, the sentence card and its parts are what the sideways-phone
        layout in styles.css hooks onto -->
+  <!-- LEVEL FEEDBACK LAYER: opened by holding one finger still anywhere (see bindLevelGestureMode in
+       js/app.js). While it shows, the whole screen only listens for the swipe right / left. Under the
+       giant HUD, so the result of a swipe shows on top of it. -->
+  <div id="levelGestureOverlay" class="hidden fixed inset-0 z-[65] bg-slate-950/85 flex flex-col items-center justify-center gap-3 px-6 text-center">
+    <div id="levelGestureTitle" class="text-xl sm:text-2xl font-black text-white"></div>
+    <div id="levelGestureDetail" class="text-sm font-bold text-slate-300"></div>
+    <div class="w-full max-w-md flex items-center justify-between text-2xl sm:text-3xl font-black pt-2">
+      <span class="text-amber-300">← 吃力</span>
+      <span class="text-emerald-300">輕鬆 →</span>
+    </div>
+    <div class="text-xs text-slate-400 pt-1">在畫面任何地方左右滑｜點一下，或停 3 秒自動離開</div>
+  </div>
+
   <header id="appHeader" class="w-full max-w-4xl mx-auto bg-slate-900/90 border border-slate-800 rounded-2xl p-2.5 sm:p-3 shadow-lg space-y-2 shrink-0">
     <div id="headerPackRow" class="flex items-center gap-2">
       <!-- Car Icon & Version Badge -->
@@ -362,7 +375,7 @@
       <!-- Each sentence keeps its own level (speed, repeats, Chinese reading); see SENTENCE_LEVELS in js/state-storage.js -->
       <div class="flex items-center gap-1.5 flex-wrap">
         <span class="text-slate-400 font-bold mr-1">🎚️ 逐句自動調整：</span>
-        <button id="btnToggleAdaptive" type="button" aria-pressed="false" title="打開後，每一句用自己的等級播放（第 1 級 0.5x 念 5 次每遍唸中文 → 第 4 級原速念 2 次不唸中文），新句子從第 2 級開始。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">關</button>
+        <button id="btnToggleAdaptive" type="button" aria-pressed="false" title="打開後，每一句用自己的等級播放（第 1 級 0.5x 念 5 次每遍唸中文 → 第 4 級原速念 2 次不唸中文），新句子從第 2 級開始。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）。不想對準句子卡片：在畫面任何地方（下方大按鈕除外）用一根手指按住 1.5 秒，聽到提示音後左右滑" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">關</button>
         <span id="adaptiveLevelNote" class="text-[11px] text-slate-400">每句各自記住語速、次數和唸中文</span>
       </div>
     </section>

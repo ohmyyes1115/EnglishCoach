@@ -826,7 +826,7 @@ export function handleClipEnded() {
   if (!state.isPlaying || state.isInGap) return;
   const endedAttemptId = playbackAttemptId;
   // The "previous" key replays a sentence that has been heard to its end (see actionPrevSentence)
-  heardSentence = { pack: state.currentPack, index: state.currentIndex };
+  heardSentence = { pack: state.currentPack, index: state.currentIndex, atMs: Date.now() };
   stopAllAudioTimers();
   state.pausedOffsetSec = 0;
   watchdogRetryCount = 0;
@@ -1255,11 +1255,46 @@ if (typeof document !== 'undefined') {
   });
 }
 
-// `source` says how it was asked for, for the hint line of the HUD
-function setCurrentSentenceLevel(newLevel, source = '') {
+// Which sentence a feedback given right now is about: { pack, item }, or null without a sentence.
+// Normally the current one. But a sentence cannot be judged in the first moments of its first time:
+// a feedback given within LEVEL_FEEDBACK_PREV_WITHIN_SEC of that start (real time, like the "previous"
+// key) is about the sentence that was just heard to its end, the listener's hand having arrived a
+// little after playback moved on. Gestures that take a while (hold, then swipe) ask at the moment the
+// finger goes down and pass the answer on, so the time the gesture takes does not count.
+const LEVEL_FEEDBACK_PREV_WITHIN_SEC = 2.0;
+// "Just heard": the gap and the Chinese reading after that sentence fit well inside this
+const LEVEL_FEEDBACK_PREV_HEARD_WITHIN_MS = 30000;
+
+export function resolveLevelFeedbackTarget() {
   const pack = state.currentPack;
-  const item = pack?.items?.[state.currentIndex];
+  const currentItem = pack?.items?.[state.currentIndex];
+  if (!currentItem) return null;
+  const current = { pack, item: currentItem };
+  if (state.repeatCountCurrent !== 1 || state.isInGap) return current;
+  const heardItem = heardSentence.pack === pack ? pack.items[heardSentence.index] : null;
+  if (!heardItem || heardItem === currentItem) return current;
+  if (Date.now() - (heardSentence.atMs || 0) > LEVEL_FEEDBACK_PREV_HEARD_WITHIN_MS) return current;
+  const speed = effectiveSpeed();
+  const playedSec = (state.isPlaying ? getLivePlaybackTimeSec() : (Number(state.pausedOffsetSec) || 0)) / speed;
+  return playedSec <= LEVEL_FEEDBACK_PREV_WITHIN_SEC ? { pack, item: heardItem } : current;
+}
+
+// Where the target of a feedback is now: its index in the current pack, or -1 when it is gone
+// (another pack was opened, the sentence was deleted or merged)
+function levelFeedbackTargetIndex(target) {
+  if (!target || target.pack !== state.currentPack) return -1;
+  return target.pack.items.indexOf(target.item);
+}
+
+// Sets the level of sentence `index` of the current pack. `source` says how it was asked for, for the
+// hint line of the HUD. A sentence other than the current one (the one just heard, see
+// resolveLevelFeedbackTarget) only gets its level changed: what is playing stays as it is.
+function setSentenceLevelAt(index, newLevel, source = '') {
+  const pack = state.currentPack;
+  const item = pack?.items?.[index];
   if (!item) return;
+  const isCurrent = index === state.currentIndex;
+  const who = isCurrent ? '這句' : `上一句 (#${formatIdx(index + 1)}) `;
   const oldLevel = sentenceLevelOf(item);
   const level = Math.max(1, Math.min(SENTENCE_LEVELS.length, Math.round(Number(newLevel)) || oldLevel));
   const top = SENTENCE_LEVELS.length;
@@ -1267,7 +1302,7 @@ function setCurrentSentenceLevel(newLevel, source = '') {
     playCueTone('denied');
     showGiantHud(
       '🎚️',
-      level === top ? `已經是最輕鬆的第 ${top} 級` : '已經是最慢的第 1 級',
+      `${isCurrent ? '' : who}${level === top ? `已經是最輕鬆的第 ${top} 級` : '已經是最慢的第 1 級'}`,
       describeSentenceLevel(level),
       'border-slate-500/90'
     );
@@ -1275,21 +1310,27 @@ function setCurrentSentenceLevel(newLevel, source = '') {
   }
   const prevSpeed = effectiveSpeed();
   item.level = level;
-  // 4/5 at a level of 5 repeats is the last time at a level of 3: shown as 3/3, then the next sentence
-  if (state.repeatTarget < 999) {
-    state.repeatCountCurrent = Math.min(state.repeatCountCurrent, SENTENCE_LEVELS[level - 1].repeat);
+  if (isCurrent) {
+    // 4/5 at a level of 5 repeats is the last time at a level of 3: shown as 3/3, then the next sentence
+    if (state.repeatTarget < 999) {
+      state.repeatCountCurrent = Math.min(state.repeatCountCurrent, SENTENCE_LEVELS[level - 1].repeat);
+    }
+    applySpeedChangeToLiveAudio(prevSpeed);
   }
-  applySpeedChangeToLiveAudio(prevSpeed);
   playerCallbacks.onRenderMainStage();
   const up = level > oldLevel;
   playCueTone(up ? 'levelUp' : 'levelDown');
   showGiantHud(
     up ? '👍' : '🐢',
-    `${up ? '這句輕鬆' : '這句吃力'} → 第 ${level} 級`,
+    `${who}${up ? '輕鬆' : '吃力'} → 第 ${level} 級`,
     `${describeSentenceLevel(level)}${source ? `｜${source}` : ''}`,
     up ? 'border-emerald-400/90' : 'border-amber-400/90'
   );
   scheduleSentenceLevelSave(pack);
+}
+
+function setCurrentSentenceLevel(newLevel, source = '') {
+  setSentenceLevelAt(state.currentIndex, newLevel, source);
 }
 
 function shiftCurrentSentenceLevel(steps, source = '') {
@@ -1298,20 +1339,36 @@ function shiftCurrentSentenceLevel(steps, source = '') {
   setCurrentSentenceLevel(sentenceLevelOf(item) + steps, source);
 }
 
-// The feedback itself: steps > 0 "這句輕鬆", steps < 0 "這句吃力". Does nothing during the word-by-word
-// practice (it has its own speeds) and, with a hint, while "逐句自動調整" is off.
-export function actionShiftSentenceLevel(steps) {
+// Why a feedback cannot be taken right now: '' (it can), 'none' (no sentence, or the word-by-word
+// practice is running: it has its own speeds), 'off' ("逐句自動調整" is switched off)
+export function levelFeedbackBlockedBy() {
+  if (actionInterceptor || !state.currentPack || !state.currentPack.items.length) return 'none';
+  return state.adaptiveLevels ? '' : 'off';
+}
+
+function showLevelFeedbackOffHint() {
+  playCueTone('denied');
+  showGiantHud('🎚️', '逐句自動調整還沒打開', '在設定列打開後，才能回饋這句輕鬆 / 吃力', 'border-slate-500/90');
+}
+
+// The feedback itself: steps > 0 "這句輕鬆", steps < 0 "這句吃力". `target` is the sentence it is about
+// when the caller asked resolveLevelFeedbackTarget() earlier (at the start of its gesture); without
+// it, the question is asked now.
+export function actionShiftSentenceLevel(steps, target = null) {
   steps = Math.round(Number(steps) || 0);
-  if (!steps || actionInterceptor) return;
-  if (!state.currentPack || !state.currentPack.items.length) return;
+  if (!steps) return;
+  const blockedBy = levelFeedbackBlockedBy();
+  if (blockedBy === 'none') return;
   unlockiOSAudioAndSpeechSynchronously();
-  if (!state.adaptiveLevels) {
-    playCueTone('denied');
-    showGiantHud('🎚️', '逐句自動調整還沒打開', '在設定列打開後，才能回饋這句輕鬆 / 吃力', 'border-slate-500/90');
+  if (blockedBy === 'off') {
+    showLevelFeedbackOffHint();
     return;
   }
   primeGapSpeech();
-  shiftCurrentSentenceLevel(steps);
+  let index = levelFeedbackTargetIndex(target);
+  if (index < 0) index = levelFeedbackTargetIndex(resolveLevelFeedbackTarget());
+  if (index < 0) return;
+  setSentenceLevelAt(index, sentenceLevelOf(state.currentPack.items[index]) + steps);
 }
 
 export function actionSentenceEasier() {
@@ -1340,7 +1397,7 @@ export function actionToggleAdaptiveLevels() {
     showGiantHud(
       '🎚️',
       '逐句自動調整：開',
-      item ? `這句第 ${sentenceLevelOf(item)} 級｜句子卡片右滑＝輕鬆、左滑＝吃力` : '句子卡片右滑＝輕鬆、左滑＝吃力',
+      item ? `這句第 ${sentenceLevelOf(item)} 級｜右滑＝輕鬆、左滑＝吃力（句子卡片上，或任何地方長按後）` : '右滑＝輕鬆、左滑＝吃力（句子卡片上，或任何地方長按後）',
       'border-emerald-400/90'
     );
   } else {
