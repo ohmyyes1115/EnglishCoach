@@ -277,7 +277,7 @@ function ensureMasterAudioSource(audio, targetDataUri) {
   if (loadedAudioDataUri === targetDataUri && activeBlobUrl && audio.src === activeBlobUrl) {
     return false; // Already loaded
   }
-  ignoreMasterPauseUntil = Date.now() + 350;
+  ignoreMasterPauseUntil = Date.now() + 500;
   if (activeBlobUrl && activeBlobUrl.startsWith('blob:')) {
     try { URL.revokeObjectURL(activeBlobUrl); } catch (e) {}
   }
@@ -547,7 +547,7 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
   syncScreenWakeLock();
 
   if (audio) {
-    ignoreMasterPauseUntil = Date.now() + 350;
+    ignoreMasterPauseUntil = Date.now() + 500;
     try { audio.pause(); } catch (e) {}
   }
   try {
@@ -602,7 +602,7 @@ export function startProgressLoop() {
 export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, attemptId = playbackAttemptId) {
   const audio = document.getElementById('masterAudio');
   if (audio) {
-    ignoreMasterPauseUntil = Date.now() + 350;
+    ignoreMasterPauseUntil = Date.now() + 500;
     try { audio.pause(); } catch (e) {}
   }
   stopGapKeepAlive();
@@ -676,8 +676,13 @@ function applySpeedToMasterAudio(audio) {
 function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = false) {
   const applySeekAndPlay = () => {
     if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap) return;
+    if (audio.ended) {
+      ignoreMasterPauseUntil = Date.now() + 500;
+    }
     try {
-      audio.currentTime = targetOffset;
+      if (targetOffset > 0.02 || audio.currentTime > 0.02) {
+        audio.currentTime = targetOffset;
+      }
     } catch (e) {}
     applySpeedToMasterAudio(audio);
     ignoreMasterPlayUntil = Date.now() + 350;
@@ -697,7 +702,7 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
   };
 
   if (forceReload) {
-    ignoreMasterPauseUntil = Date.now() + 350;
+    ignoreMasterPauseUntil = Date.now() + 500;
     try { audio.load(); } catch (e) {}
   }
 
@@ -743,7 +748,7 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       }
       stopAllAudioTimers();
       stopGapKeepAlive();
-      ignoreMasterPauseUntil = Date.now() + 350;
+      ignoreMasterPauseUntil = Date.now() + 500;
       try { audio.pause(); } catch (e) {}
 
       const targetUri = item.audioDataUri || createToneWavDataUri(item.durationSec || 2.8);
@@ -811,14 +816,17 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   const srcChanged = ensureMasterAudioSource(audio, targetUri);
   applySpeedToMasterAudio(audio);
 
-  // Same-sentence zero-reload fast repeat or in-place resume when blob is already ready
-  if (isFastSameSentenceRepeat && !srcChanged && audio.readyState >= 2) {
+  // Only skip load() when resuming mid-sentence or already poised at 0; replaying an ended clip
+  // on iOS Safari via currentTime = 0 + play() without load() frequently stalls CoreMedia at 0.00s
+  // or delivers a stale pause event after play() has already started.
+  const needsPipelineReset = srcChanged || audio.ended || (targetOffset <= 0.08 && audio.currentTime > 0.05);
+  if (isFastSameSentenceRepeat && !needsPipelineReset && audio.readyState >= 2) {
     playMasterAudioAtOffset(audio, targetOffset, attemptId, false);
     startProgressLoop();
     return;
   }
 
-  playMasterAudioAtOffset(audio, targetOffset, attemptId, srcChanged);
+  playMasterAudioAtOffset(audio, targetOffset, attemptId, needsPipelineReset);
   startProgressLoop();
 }
 
@@ -903,6 +911,9 @@ export function setupWatchdogTimer() {
       // Respect external pause (iOS Control Center, Lock Screen, AirPods removal, phone call)
       audio.addEventListener('pause', () => {
         if (!state.isPlaying || state.isInGap || activeWebAudioSource) return;
+        // Stale queued pause event: masterAudio is already playing again (e.g. a repeat started
+        // before WebKit delivered the previous clip-end pause event)
+        if (!audio.paused) return;
         if (Date.now() < ignoreMasterPauseUntil) return;
         if (audio.ended) return;
         if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.currentTime >= audio.duration - 0.1) {
@@ -940,6 +951,7 @@ export function setupWatchdogTimer() {
       // Respect external pause tapped in iOS Control Center during inter-sentence gap
       ka.addEventListener('pause', () => {
         if (!state.isPlaying || !state.isInGap) return;
+        if (!ka.paused) return;
         if (Date.now() < ignoreKeepAlivePauseUntil) return;
         // Paused by the built-in voice starting, not by the user: the reading goes on
         if (gapSpeech) return;
