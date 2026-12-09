@@ -213,7 +213,14 @@ function renderInteractiveEnglishTokens(enText) {
     span.textContent = tok;
     span.addEventListener('click', (e) => {
       e.stopPropagation();
-      handleTapEnglishWordLookup(cleanAlpha, span);
+      // The tap may be the first of a double tap (see bindLevelGestureMode): then no word is looked up
+      const pack = state.currentPack;
+      const index = state.currentIndex;
+      runUnlessDoubleTap(() => {
+        // The lookup is about the sentence on the stage: not if it changed while the tap waited
+        if (state.currentPack !== pack || state.currentIndex !== index) return;
+        handleTapEnglishWordLookup(cleanAlpha, span);
+      });
     });
     container.appendChild(span);
   });
@@ -261,7 +268,7 @@ function renderRepeatAndGapButtons() {
     const level = hasSentence ? sentenceLevelOf(state.currentPack.items[state.currentIndex]) : 0;
     adaptiveNote.textContent = !adaptive
       ? '每句各自記住語速、次數和唸中文'
-      : `${level ? `這句第 ${level} 級（${describeSentenceLevel(level)}）｜` : ''}右滑＝輕鬆、左滑＝吃力：在句子卡片上滑，或任何地方長按 ${LEVEL_HOLD_MS / 1000} 秒後滑`;
+      : `${level ? `這句第 ${level} 級（${describeSentenceLevel(level)}）｜` : ''}右滑＝輕鬆、左滑＝吃力：在句子卡片上滑，或任何地方快點兩下（第二下可以不放直接滑）、長按 ${LEVEL_HOLD_MS / 1000} 秒後滑`;
   }
 
   document.querySelectorAll('.repeat-btn').forEach((btn) => {
@@ -1395,6 +1402,46 @@ const LEVEL_NO_HOLD_SELECTOR = '#controlDock, input, textarea, select, [contente
 // When a touch ended as a hold-then-swipe, so the sentence card's own swipe does not count it again
 let levelGestureConsumedAtMs = 0;
 
+// ---- Double tap anywhere: the same layer, without the wait ----
+// Two quick taps open the layer the moment the second one lands. The second tap may stay down and
+// swipe at once (down, up, down, move), or be lifted and the swipe made afterwards: from the second
+// landing on, the touch is treated exactly like a hold that has already run its time.
+// Unlike a hold, the first tap is an ordinary tap before anyone can know a second one follows:
+// - on a button (or anything else that acts on a tap) it stays a press, and so does a second quick
+//   press: neither tap of a double tap may be on one;
+// - on a word of the sentence it would look the word up: that lookup waits until the second tap can
+//   no longer come (runUnlessDoubleTap), and is dropped when it does.
+// The feedback is about the sentence that was playing when the FIRST tap landed.
+// A tap: down and up within this time, without leaving LEVEL_HOLD_SLOP_PX
+const LEVEL_TAP_MAX_MS = 300;
+// The second tap lands within this time of the first one landing, and this close to it
+const LEVEL_DOUBLE_TAP_MS = 400;
+const LEVEL_DOUBLE_TAP_DIST_PX = 60;
+const LEVEL_NO_TAP_SELECTOR = `${LEVEL_NO_HOLD_SELECTOR}, button, a, label, summary, [role="button"], .cursor-pointer, #aiExplainDrawer, #wordPracticePanel`;
+// The tap that may become the first of a double tap: { downAtMs, x, y, target }
+let levelFirstTap = null;
+let pendingSingleTapTimer = null;
+
+function cancelPendingSingleTap() {
+  clearTimeout(pendingSingleTapTimer);
+  pendingSingleTapTimer = null;
+}
+
+// Runs what a single tap does: at once, or, when that tap could still become a double tap, only
+// after the time for the second tap has passed without one
+function runUnlessDoubleTap(action) {
+  cancelPendingSingleTap();
+  const waitMs = levelFirstTap ? levelFirstTap.downAtMs + LEVEL_DOUBLE_TAP_MS - Date.now() : 0;
+  if (waitMs <= 0) {
+    action();
+    return;
+  }
+  pendingSingleTapTimer = setTimeout(() => {
+    pendingSingleTapTimer = null;
+    action();
+  }, waitMs + 20);
+}
+
 function bindLevelGestureMode() {
   const overlay = document.getElementById('levelGestureOverlay');
   if (!overlay || !window.PointerEvent) return;
@@ -1464,6 +1511,9 @@ function bindLevelGestureMode() {
   };
 
   window.addEventListener('pointerdown', (e) => {
+    // Whatever this touch turns out to be, the tap before it is used up
+    const firstTap = levelFirstTap;
+    levelFirstTap = null;
     if (mode && !hold) return; // the open layer takes the touch itself
     if (!e.isPrimary) {
       // A second finger: a pinch, not a hold
@@ -1480,9 +1530,24 @@ function bindLevelGestureMode() {
     const el = e.target instanceof Element ? e.target : null;
     if (!el || el.closest(LEVEL_NO_HOLD_SELECTOR)) return;
     if (levelFeedbackBlockedBy() !== '') return;
-    const h = { id: e.pointerId, x: e.clientX, y: e.clientY, armed: false, timer: null, target: resolveLevelFeedbackTarget() };
-    h.timer = setTimeout(() => arm(h), LEVEL_HOLD_MS);
+    const now = Date.now();
+    const tapOk = !el.closest(LEVEL_NO_TAP_SELECTOR);
+    const isSecondTap = Boolean(tapOk && firstTap
+      && now - firstTap.downAtMs <= LEVEL_DOUBLE_TAP_MS
+      && Math.hypot(e.clientX - firstTap.x, e.clientY - firstTap.y) <= LEVEL_DOUBLE_TAP_DIST_PX);
+    const h = {
+      id: e.pointerId, x: e.clientX, y: e.clientY, armed: false, timer: null, downAtMs: now, tapOk,
+      // A double tap is about the sentence its first tap landed on
+      target: isSecondTap ? firstTap.target : resolveLevelFeedbackTarget()
+    };
     hold = h;
+    if (isSecondTap) {
+      // What the first tap would have done on its own (a word lookup) is off
+      cancelPendingSingleTap();
+      arm(h);
+      return;
+    }
+    h.timer = setTimeout(() => arm(h), LEVEL_HOLD_MS);
   }, true);
 
   window.addEventListener('pointermove', (e) => {
@@ -1494,7 +1559,14 @@ function bindLevelGestureMode() {
     if (!hold || e.pointerId !== hold.id) return;
     const h = hold;
     dropHold();
-    if (!h.armed) return;
+    if (!h.armed) {
+      // A short tap that stayed in place: a second one like it, soon and nearby, opens the layer
+      if (!cancelled && h.tapOk && Date.now() - h.downAtMs <= LEVEL_TAP_MAX_MS
+        && Math.hypot(e.clientX - h.x, e.clientY - h.y) <= LEVEL_HOLD_SLOP_PX) {
+        levelFirstTap = { downAtMs: h.downAtMs, x: h.x, y: h.y, target: h.target };
+      }
+      return;
+    }
     swallowClickUntil = Date.now() + 500;
     levelGestureConsumedAtMs = Date.now();
     if (!cancelled) applySwipe(e.clientX - h.x, e.clientY - h.y);
@@ -1506,6 +1578,11 @@ function bindLevelGestureMode() {
   // After the hold the same finger may swipe: the browser must not take that movement for scrolling.
   // (Which touches may scroll is otherwise decided when the finger goes down, before the hold is known.)
   document.addEventListener('touchmove', (e) => {
+    if (hold && hold.armed && e.cancelable) e.preventDefault();
+  }, { passive: false });
+  // The second tap of a double tap is a command from the moment it lands (the pointer event that
+  // opened the layer comes before this one): it neither scrolls nor clicks what is under it
+  document.addEventListener('touchstart', (e) => {
     if (hold && hold.armed && e.cancelable) e.preventDefault();
   }, { passive: false });
 

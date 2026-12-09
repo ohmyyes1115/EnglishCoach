@@ -1409,7 +1409,7 @@ export function actionToggleAdaptiveLevels() {
     showGiantHud(
       '🎚️',
       '逐句自動調整：開',
-      item ? `這句第 ${sentenceLevelOf(item)} 級｜右滑＝輕鬆、左滑＝吃力（句子卡片上，或任何地方長按後）` : '右滑＝輕鬆、左滑＝吃力（句子卡片上，或任何地方長按後）',
+      item ? `這句第 ${sentenceLevelOf(item)} 級｜右滑＝輕鬆、左滑＝吃力（句子卡片上，或任何地方快點兩下、長按後）` : '右滑＝輕鬆、左滑＝吃力（句子卡片上，或任何地方快點兩下、長按後）',
       'border-emerald-400/90'
     );
   } else {
