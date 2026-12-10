@@ -213,28 +213,67 @@ function saveConfirmedReport() {
 }
 
 // ==========================================
-// HANG UP BY VOICE ("掰掰")
+// HANG UP BY VOICE (SEMANTIC + CLIENT FALLBACK)
 // ==========================================
-// Checked on the user's words with spaces and punctuation removed: the turn has to END with the
-// farewell, so "bye bye 是什麼意思" does not hang up. Speech recognition may write 掰掰 as 拜拜 or "Bye-bye."
+// 1) Semantic path (primary): GPT-Live hears the full audio and context (so it understands
+//    "先這樣", "我們就結束通話", "沒問題了謝謝", or clipped ASR like "掰。") and ends its farewell
+//    with the fixed phrase "通話結束。". Watching the assistant transcript lets the model finish
+//    speaking (and finish any "回報已記錄：..." confirmation) before hanging up.
+const END_CALL_RULE = [
+  'Call hangup rule: if the user clearly wants to end this call (for example saying goodbye, "掰掰", "先這樣", "不聊了", "掛電話", "結束通話", "沒問題了謝謝", "I\'m good, bye" — NOT when merely asking how to say or use a farewell phrase in English),',
+  'first finish any pending "回報已記錄：..." sentence (ending with "。") if needed, then say a brief farewell and end your turn with the exact phrase "通話結束。"',
+  'The app hangs up automatically when it hears "通話結束", so say that exact phrase ONLY when ending the call and never quote or use it in any other situation.'
+].join(' ');
+// Matched at the end of the assistant's turn (tolerates simplified chars and a short trailing bye)
+const ASSISTANT_FAREWELL_RE = /通[話话][結结]束(?:[了囉啦喔嘍哦吧]|(?:[掰拜]{1,3}|再[見见]|byebye|bye)[了囉啦喔嘍哦吧]?)?$/;
+// Wait long enough for the spoken "通話結束" WebRTC audio to finish playing cleanly
+const ASSISTANT_FAREWELL_GRACE_MS = 2200;
+
+// 2) Client fallback: catches direct farewells even if the model forgets to say "通話結束".
+//    Checked on the user's words with spaces and punctuation removed:
+//    - Multi-syllable farewells ("掰掰", "拜拜", "bye bye") may end a short turn.
+//    - Single-word farewells ("掰", "bye", "goodbye") must be the entire turn (optional short
+//      lead-in) so sentences like "She waved goodbye." or "把這個掰開" do not hang up.
 const FAREWELL_RE = /(?:[掰拜]{2,3}[了囉啦喔嘍哦]?|byebye)$/;
+const FAREWELL_STANDALONE_RE = /^(?:好[的了啦囉喔]?|那|先|嗯|哦|喔|謝[謝啦]?|ok(?:ay)?|thanks?|thankyou|alright){0,2}(?:掰[了囉啦喔嘍哦]?|(?:good)?bye)$/;
 const FAREWELL_MAX_TURN_CHARS = 30;
-// Wait this long for more words before hanging up
+// Merge consecutive user fragments split by a brief full-duplex assistant interjection (e.g. "!")
+const FAREWELL_MERGE_WINDOW_MS = 3000;
+const FAREWELL_BRIDGE_MAX_CHARS = 4;
+// Wait this long for more words before hanging up on the client fallback
 const FAREWELL_GRACE_MS = 1200;
 let farewellTimerId = null;
+let farewellSource = null; // 'user' | 'assistant' | null
+
+function normalizeFarewellText(text) {
+  return String(text || '').toLowerCase().replace(/[\s。，、！？!?,.~～…\-—'"’‘“”「」]/g, '');
+}
 
 function clearFarewellTimer() {
   if (farewellTimerId) {
     clearTimeout(farewellTimerId);
     farewellTimerId = null;
   }
+  farewellSource = null;
 }
 
-async function endCallByVoice() {
+function scheduleFarewell(source, delayMs) {
+  clearFarewellTimer();
+  farewellSource = source;
+  farewellTimerId = setTimeout(() => endCallByVoice(source), delayMs);
+}
+
+async function endCallByVoice(source = 'user') {
   farewellTimerId = null;
+  farewellSource = null;
   if (liveState.status !== 'active' && liveState.status !== 'standby') return;
-  appendSystemTranscriptNote('👋 聽到「掰掰」，結束通話', 'emerald');
-  if (typeof window.logDiag === 'function') window.logDiag('INFO', 'GPT-Live：聽到「掰掰」，結束通話');
+  // Save any pending confirmed voice report before closing so logs/transcript stay in order
+  if (reportState.confirmIdx >= 0) saveConfirmedReport();
+  const isSemantic = source === 'assistant';
+  appendSystemTranscriptNote(isSemantic ? '👋 聽到「通話結束」，結束通話' : '👋 聽到「掰掰」，結束通話', 'emerald');
+  if (typeof window.logDiag === 'function') {
+    window.logDiag('INFO', isSemantic ? 'GPT-Live：語意判斷結束通話（聽到「通話結束」）' : 'GPT-Live：聽到「掰掰」，結束通話');
+  }
   // Ends the call, settles the cost and goes back to the main screen
   await closeGptLiveModal();
   const cost = loadBillingLedger().lastCallCostUsd;
@@ -247,30 +286,83 @@ async function endCallByVoice() {
   );
 }
 
-function checkFarewell(userTurnText) {
+function matchesUserFarewell(text) {
+  const norm = normalizeFarewellText(text);
+  if (!norm || norm.length > FAREWELL_MAX_TURN_CHARS) return false;
+  return FAREWELL_RE.test(norm) || FAREWELL_STANDALONE_RE.test(norm);
+}
+
+function getRecentUserFarewellText(turns, nowMs) {
+  const last = turns[turns.length - 1];
+  if (!last || last.speaker !== 'user') return '';
+  if (last.text.startsWith('[文字]')) return last.text;
+  let combined = last.text;
+  let anchorMs = last.updatedAtMs || nowMs;
+  let mergedUsers = 0;
+  for (let i = turns.length - 2; i >= 0 && mergedUsers < 2; i--) {
+    const t = turns[i];
+    if (t.speaker === 'assistant') {
+      if (normalizeFarewellText(t.text).length > FAREWELL_BRIDGE_MAX_CHARS) break;
+      continue;
+    }
+    if (t.text.startsWith('[文字]')) break;
+    if (anchorMs - (t.updatedAtMs || 0) > FAREWELL_MERGE_WINDOW_MS) break;
+    combined = `${t.text} ${combined}`;
+    anchorMs = t.updatedAtMs || anchorMs;
+    mergedUsers += 1;
+  }
+  return combined;
+}
+
+function checkFarewell(userTurnText, recentUserText = '') {
+  // User talking again always cancels any pending hangup (including an assistant closing timer)
   clearFarewellTimer();
   if (liveState.status !== 'active' && liveState.status !== 'standby') return;
-  const norm = String(userTurnText || '').toLowerCase().replace(/[\s。，、！？!?,.~～…\-—'"「」]/g, '');
-  if (norm.length > FAREWELL_MAX_TURN_CHARS || !FAREWELL_RE.test(norm)) return;
-  farewellTimerId = setTimeout(endCallByVoice, FAREWELL_GRACE_MS);
+  if (!matchesUserFarewell(userTurnText) && (!recentUserText || !matchesUserFarewell(recentUserText))) return;
+  scheduleFarewell('user', FAREWELL_GRACE_MS);
+}
+
+function extractAssistantFarewellTail(text) {
+  const s = String(text || '');
+  // Ignore the "回報已記錄：...。" summary sentence so reporting a bug about "通話結束" does not hang up
+  const re = new RegExp(REPORT_CONFIRM_RE.source, 'g');
+  let lastMatch = null;
+  let m;
+  while ((m = re.exec(s)) !== null) lastMatch = m;
+  if (!lastMatch) return s;
+  const afterConfirm = s.slice(lastMatch.index + lastMatch[0].length);
+  const breakIdx = afterConfirm.search(/[。\n！？!?]/);
+  return breakIdx >= 0 ? afterConfirm.slice(breakIdx + 1) : '';
+}
+
+function checkAssistantFarewell(assistantTurnText) {
+  // Never cancel an already-armed user farewell fallback when the assistant speaks back
+  if (farewellSource === 'user') return;
+  if (farewellSource === 'assistant') clearFarewellTimer();
+  if (liveState.status !== 'active' && liveState.status !== 'standby') return;
+  const norm = normalizeFarewellText(extractAssistantFarewellTail(assistantTurnText));
+  if (!norm || !ASSISTANT_FAREWELL_RE.test(norm)) return;
+  scheduleFarewell('assistant', ASSISTANT_FAREWELL_GRACE_MS);
 }
 
 // Called for every piece of transcript. sameBubble: it continues the bubble shown last.
 function trackReportTurn(speaker, chunk, sameBubble) {
   const turns = reportState.turns;
+  const nowMs = Date.now();
   let idx = turns.length - 1;
   if (!sameBubble || idx < 0 || turns[idx].speaker !== speaker) {
-    turns.push({ speaker, text: '', savedLen: 0 });
+    turns.push({ speaker, text: '', savedLen: 0, updatedAtMs: nowMs });
     idx = turns.length - 1;
   }
   const turn = turns[idx];
   turn.text += chunk;
+  turn.updatedAtMs = nowMs;
 
   if (speaker === 'user') {
     // The user talking again means the confirming sentence is over
     if (reportState.confirmIdx >= 0) saveConfirmedReport();
     if (reportState.intentIdx < 0 && REPORT_INTENT_RE.test(turn.text)) reportState.intentIdx = idx;
-    checkFarewell(turn.text);
+    checkFarewell(turn.text, getRecentUserFarewellText(turns, nowMs));
     return;
   }
   if (reportState.confirmIdx < 0 && REPORT_CONFIRM_RE.test(turn.text.slice(turn.savedLen || 0))) {
@@ -280,6 +372,7 @@ function trackReportTurn(speaker, chunk, sameBubble) {
     clearReportSettleTimer();
     reportState.settleTimerId = setTimeout(saveConfirmedReport, REPORT_SETTLE_MS);
   }
+  checkAssistantFarewell(turn.text);
 }
 
 // The call is ending: store what is still waiting. A report the user started but the model never
@@ -588,7 +681,7 @@ function buildEffectiveInstructions(cfg, opts = {}) {
   const snap = includeSentence ? getCurrentSentenceSnapshot() : null;
 
   if (opts.reportMode) {
-    text += '\nThis call was opened with the app\'s "report a problem" button: the user wants to report something about the app, not to practice. After confirming a report, ask in Traditional Chinese whether there is anything else to report.';
+    text += '\nThis call was opened with the app\'s "report a problem" button: the user wants to report something about the app, not to practice. After confirming a report, ask in Traditional Chinese whether there is anything else to report (unless the user already asked to end the call).';
   } else if (snap && snap.en) {
     if (opts.autoPrompt) {
       text += `\nThe learner just tapped a quick-explain button asking "${opts.autoPrompt}" for sentence (${snap.idxLabel}): "${snap.en}"${snap.zh ? ` (Reference translation: ${snap.zh})` : ''}. Speak immediately in natural, concise Traditional Chinese (Taiwan) to explain its meaning, 1-2 key phrases, and usage tone, then invite follow-up questions.`;
@@ -597,7 +690,7 @@ function buildEffectiveInstructions(cfg, opts = {}) {
     }
   }
   // Always added, also behind instructions the user has rewritten
-  return `${text}\n${REPORT_RULE}`;
+  return `${text}\n${REPORT_RULE}\n${END_CALL_RULE}`;
 }
 
 function renderCurrentSentencePreview() {
@@ -1195,6 +1288,7 @@ export async function startGptLiveSession(options = {}) {
   reportState.intentIdx = -1;
   reportState.confirmIdx = -1;
   clearReportSettleTimer();
+  clearFarewellTimer();
 
   liveState.status = 'connecting';
   liveState.isMuted = false;
@@ -1363,6 +1457,7 @@ export async function stopGptLiveSession() {
   if (liveState.status === 'idle') return;
   if (liveState.status === 'closing') return;
 
+  clearFarewellTimer();
   liveState.status = 'closing';
   updateLiveStatusUI();
 
