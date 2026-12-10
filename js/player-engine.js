@@ -151,13 +151,13 @@ function registerMediaSessionHandlers() {
     });
     safeSet('pause', () => {
       if (interceptedByOtherMode('mediaPause')) return;
-      if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('pause')) {
+      if (state.isPlaying && !absorbSystemPause('pause')) {
         logExternalPause('媒體鍵 pause（控制中心、耳機按鍵，或系統自己送的）');
         pausePlaybackInPlace('控制中心暫停');
       }
     });
     safeSet('stop', () => {
-      if (state.isPlaying && !absorbSystemPauseDuringGapSpeech('stop')) {
+      if (state.isPlaying && !absorbSystemPause('stop')) {
         logExternalPause('媒體鍵 stop');
         pausePlaybackInPlace('系統停止');
       }
@@ -337,6 +337,14 @@ function getSpeechSynth() {
 
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
 // gesture, so a silent utterance is spoken on the first tap or key press after the feature is on.
+// That first tap is usually Play: the silent voice then starts about 1-2 s into the first clip (the
+// voice takes that long to load), takes over the audio output, and iOS pauses the clip and sends the
+// page a media "pause" command, so the first play after opening the app stopped by itself. The
+// priming is remembered here so that pause can be recognised (absorbSystemPauseFromSpeechPrime).
+const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
+let gapSpeechPrime = null; // { atMs, absorbedCount, utter } for the silent priming utterance
+let speechPrimePauseLogged = false;
+
 export function primeGapSpeech() {
   // With "逐句自動調整" on, any sentence may be at a level that reads the Chinese
   if (gapSpeechPrimed || (state.zhSpeakMode === 'off' && !state.adaptiveLevels)) return;
@@ -347,6 +355,8 @@ export function primeGapSpeech() {
     const utter = new SpeechSynthesisUtterance(' ');
     utter.volume = 0;
     utter.lang = 'zh-TW';
+    // Kept referenced so Safari does not drop the utterance's events
+    gapSpeechPrime = { atMs: Date.now(), absorbedCount: 0, utter };
     synth.speak(utter);
     gapSpeechPrimed = true;
   } catch (e) {}
@@ -464,6 +474,59 @@ function absorbSystemPauseDuringGapSpeech(action) {
     window.logDiag('INFO', `留白後唸中文：內建語音開口時系統送來媒體鍵 ${action}，已忽略（唸中文期間要暫停請再按一次）`);
   }
   return true;
+}
+
+// The pause caused by the silent priming utterance (see primeGapSpeech): within a few seconds of the
+// priming, during a clip, with the clip ALREADY stopped by the system when the command arrives. A pause
+// pressed by the user in the Control Center or on a headset arrives while the clip is still playing
+// (the page itself stops it), so it never matches. The clip is started again in place once the silent
+// voice is done. Returns true when the pause was taken as the system's own and ignored.
+function absorbSystemPauseFromSpeechPrime(action) {
+  const prime = gapSpeechPrime;
+  if (!prime || Date.now() - prime.atMs > SPEECH_PRIME_PAUSE_WINDOW_MS) return false;
+  if (prime.absorbedCount >= 3) return false;
+  if (!state.isPlaying || state.isInGap || activeWebAudioSource) return false;
+  const audio = document.getElementById('masterAudio');
+  if (!audio || !audio.paused || audio.ended) return false;
+  prime.absorbedCount++;
+  // The element's own 'pause' event may still be queued behind this command
+  ignoreMasterPauseUntil = Date.now() + 1200;
+  lastProgressAdvanceMs = Date.now();
+  setMediaSessionPlaybackState('playing');
+  if (!speechPrimePauseLogged && typeof window.logDiag === 'function') {
+    speechPrimePauseLogged = true;
+    window.logDiag('INFO', `第一次播放：啟用內建中文語音時系統送來 ${action}（音軌已被系統停下），已忽略並原地續播｜${describePlaybackSnapshot()}`);
+  }
+  resumeClipAfterSpeechPrime(playbackAttemptId);
+  return true;
+}
+
+function resumeClipAfterSpeechPrime(attemptId) {
+  const audio = document.getElementById('masterAudio');
+  const synth = getSpeechSynth();
+  const startedMs = Date.now();
+  const tick = () => {
+    if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap || activeWebAudioSource) return;
+    if (!audio || !audio.paused || audio.ended) return;
+    // Keep the watchdog from starting its own recovery while waiting
+    lastProgressAdvanceMs = Date.now();
+    let busy = false;
+    try { busy = Boolean(synth && (synth.speaking || synth.pending)); } catch (e) {}
+    // Starting the clip while the silent voice still holds the output would only be stopped again
+    if (busy && Date.now() - startedMs < 1500) {
+      setTimeout(tick, 100);
+      return;
+    }
+    ignoreMasterPauseUntil = Date.now() + 500;
+    const resumeAt = Number(audio.currentTime) || lastObservedAudioTime || 0;
+    playMasterAudioAtOffset(audio, resumeAt, attemptId, false);
+    startProgressLoop();
+  };
+  setTimeout(tick, 120);
+}
+
+function absorbSystemPause(action) {
+  return absorbSystemPauseDuringGapSpeech(action) || absorbSystemPauseFromSpeechPrime(action);
 }
 
 // The page went to the background while the translation was being read. The silent keep-alive track is
@@ -919,6 +982,8 @@ export function setupWatchdogTimer() {
         if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.currentTime >= audio.duration - 0.1) {
           return;
         }
+        // Stopped by the silent priming voice on the first play, not by the user: resumed in place
+        if (absorbSystemPauseFromSpeechPrime('音軌暫停')) return;
         logExternalPause('主音軌被系統暫停（沒有收到媒體鍵：可能是藍牙切換、來電、Siri 或其他 App 搶走音訊）');
         pausePlaybackInPlace('系統面板暫停');
       });
