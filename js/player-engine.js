@@ -321,6 +321,9 @@ function stopGapKeepAlive() {
 // the watchdog treat it exactly like the silent gap.
 const ZH_SPEAK_POLL_MS = 200;
 const ZH_SPEAK_START_TIMEOUT_MS = 2500;
+// The first reading after opening the app also loads the voice (the priming no longer warms it up)
+const ZH_SPEAK_FIRST_START_TIMEOUT_MS = 6000;
+let gapSpeechEverStarted = false;
 const ZH_SPEAK_PAUSE_AFTER_MS = 250;
 let gapSpeech = null; // { pollId, utter } while the built-in voice is reading a translation
 let gapSpeechPrimed = false;
@@ -336,13 +339,16 @@ function getSpeechSynth() {
 }
 
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
-// gesture, so a silent utterance is spoken on the first tap or key press after the feature is on.
-// That first tap is usually Play: the silent voice then starts about 1-2 s into the first clip (the
-// voice takes that long to load), takes over the audio output, and iOS pauses the clip and sends the
-// page a media "pause" command, so the first play after opening the app stopped by itself. The
-// priming is remembered here so that pause can be recognised (absorbSystemPauseFromSpeechPrime).
+// gesture, so a silent utterance is handed to speak() on the first tap or key press after the feature
+// is on. That first tap is usually Play. Letting the silent voice actually start took it about 1-2 s
+// (loading the voice), then it took over the audio output: iOS paused the first clip and sent the page
+// a media "pause" command, an audible stop (and, once resumed, a fade-out / fade-in gap).
+// WebKit lifts the restriction inside speak() itself (SpeechSynthesis::speak removes
+// RequireUserGestureForSpeechStartRestriction when it runs during a gesture), so the utterance is
+// cancelled straight away: the permission stays, the voice never starts, the clip is not touched.
+// Should the system still interrupt the clip, absorbSystemPauseFromSpeechPrime resumes it.
 const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
-let gapSpeechPrime = null; // { atMs, absorbedCount, utter } for the silent priming utterance
+let gapSpeechPrime = null; // { atMs, absorbedCount } for the priming call
 let speechPrimePauseLogged = false;
 
 export function primeGapSpeech() {
@@ -355,9 +361,9 @@ export function primeGapSpeech() {
     const utter = new SpeechSynthesisUtterance(' ');
     utter.volume = 0;
     utter.lang = 'zh-TW';
-    // Kept referenced so Safari does not drop the utterance's events
-    gapSpeechPrime = { atMs: Date.now(), absorbedCount: 0, utter };
+    gapSpeechPrime = { atMs: Date.now(), absorbedCount: 0 };
     synth.speak(utter);
+    synth.cancel();
     gapSpeechPrimed = true;
   } catch (e) {}
 }
@@ -451,8 +457,10 @@ function speakChineseThen(text, onDone) {
     let busy = false;
     try { busy = Boolean(synth.speaking || synth.pending); } catch (e) {}
     if (busy) started = true;
+    if (started) gapSpeechEverStarted = true;
+    const startTimeoutMs = gapSpeechEverStarted ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
     if (started && !busy) finish();
-    else if (!started && elapsedMs > ZH_SPEAK_START_TIMEOUT_MS) finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
+    else if (!started && elapsedMs > startTimeoutMs) finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
     else if (elapsedMs > maxMs) finish('內建語音唸太久沒有結束，已中止這一句的中文');
   }, ZH_SPEAK_POLL_MS);
 }
