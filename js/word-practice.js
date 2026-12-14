@@ -660,12 +660,35 @@ function resumeLoop() {
     syncAudio({ toWord: practice.session.cursor });
     return;
   }
-  practice.playing = true;
+  const pRef = practice;
+  const speed = WORD_SPEED_STEPS[pRef.speedIndex];
+  try {
+    el.defaultPlaybackRate = speed;
+    el.playbackRate = speed;
+  } catch (e) {}
+  pRef.playing = true;
   const p = el.play();
-  if (p && p.catch) p.catch(() => { if (practice) { practice.playing = false; callbacks.onRender(); } });
+  if (p && p.then) {
+    p.then(
+      () => { if (practice === pRef) { try { el.playbackRate = speed; } catch (e) {} } },
+      () => { if (practice === pRef) { practice.playing = false; setMediaSession(false); callbacks.onRender(); } }
+    );
+  }
   startTracking();
   setMediaSession(true);
   callbacks.onRender();
+}
+
+export function pauseWordPractice() {
+  if (!practice || practice.loading || !practice.playing) return false;
+  pauseLoop();
+  return true;
+}
+
+export function resumeWordPractice() {
+  if (!practice || practice.loading || practice.playing) return false;
+  resumeLoop();
+  return true;
 }
 
 // The user goes to a word: the playback jumps to its beginning and goes on from there

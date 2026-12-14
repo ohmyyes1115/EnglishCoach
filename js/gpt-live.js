@@ -11,7 +11,17 @@ import {
   showGiantHud,
   keyEventLogs
 } from './state-storage.js';
-import { pausePlaybackInPlace, setScreenWakeLockHold, describePlaybackSnapshot } from './player-engine.js';
+import {
+  pausePlaybackInPlace,
+  resumePlaybackInPlace,
+  setScreenWakeLockHold,
+  describePlaybackSnapshot
+} from './player-engine.js';
+import {
+  isWordPracticeActive,
+  pauseWordPractice,
+  resumeWordPractice
+} from './word-practice.js';
 import { recordSpend, usdToTwd } from './cost.js';
 
 const GPT_LIVE_CONFIG_LS_KEY = 'car_shadow_gpt_live_config_v1';
@@ -39,10 +49,15 @@ const liveState = {
   timerId: null,
   // Auto-prompt & wake policy state
   usesSpeechWakePolicy: false,
-  reportMode: false, // this call was opened with the report button
   pendingAutoPromptText: '',
   pendingAutoCommentary: '',
   pendingAutoPromptSent: false,
+  // Playback paused when entering GPT-Live ('main' | 'word' | null), restored after the call ends
+  resumePlaybackMode: null,
+  // Guards against overlapping connect/stop/close flows
+  sessionSeq: 0,
+  stopPromise: null,
+  closeModalPromise: null,
   // Real-time billing trackers
   hasEstablishedWebRtc: false,
   sessionSettled: false,
@@ -72,26 +87,27 @@ let liveCallbacks = {
 // ==========================================
 // VOICE ISSUE REPORTS
 // ==========================================
-// The user says during a call that they want to report a bug or an idea about the app. The Live
-// model cannot call a function in the browser, so the instructions make it end such a report with a
-// fixed spoken phrase, and the app picks that phrase out of the model's transcript and stores the
-// report on this device together with what the app was doing at that moment.
+// The user says during a call (including one opened via "Live 問這句") that they want to report a
+// bug or an idea about the app. The Live model cannot call a function in the browser, so the
+// instructions make it end such a report with a fixed spoken phrase, and the app picks that phrase
+// out of the model's transcript and stores the report on this device together with what the app was
+// doing at that moment.
 const ISSUE_REPORTS_LS_KEY = 'car_shadow_issue_reports_v1';
 const ISSUE_REPORTS_MAX = 40;
 // Spoken by the model once it has understood the report (also matched in simplified characters)
 const REPORT_CONFIRM_RE = /回[報报]已[記紀记][錄录]/;
 // The user's own words (speech recognition, so loose): marks where a report starts
-const REPORT_INTENT_RE = /[回匯汇][報报]|report\s+(?:an?\s+|this\s+|the\s+)?(?:bug|problem|issue)/i;
+const REPORT_INTENT_RE = /[回匯汇][報报]|反[應映].{0,4}(?:問題|bug|建議)|report\s+(?:an?\s+|this\s+|the\s+)?(?:bug|problem|issue)/i;
 // No transcript event marks the end of a turn: the confirming sentence counts as finished after this pause
 const REPORT_SETTLE_MS = 2500;
-const REPORT_BUTTON_PROMPT = '我要回報問題';
-const REPORT_BUTTON_TURN_TEXT = `[文字] ${REPORT_BUTTON_PROMPT}`;
-const REPORT_BUTTON_COMMENTARY = 'The user tapped the app\'s "report a problem" button while driving. Say only this, in Traditional Chinese (Taiwan): 「請說，你想回報什麼問題或建議？」 Then listen and follow the app feedback rule.';
+const AUTO_EXPLAIN_PROMPT = '什麼意思';
+const AUTO_EXPLAIN_TURN_TEXT = `[文字] ${AUTO_EXPLAIN_PROMPT}`;
 const REPORT_RULE = [
-  'App feedback rule: if the user says they want to report a bug, a problem or an improvement idea about this app',
-  '(for example "回報 bug", "我要回報問題", "幫我回報一個建議", "report a bug"), stop coaching and act as a note taker.',
-  'Do not troubleshoot, explain or defend the app. Let them describe it; if it is unclear what happened, ask one short question in Traditional Chinese.',
-  'Then say exactly one sentence that starts with "回報已記錄：" followed by a one-sentence Traditional Chinese summary of what they reported.',
+  'App feedback rule: at any time — even right after you begin explaining a sentence — if the user says they want to report a bug, a problem or an improvement idea about this app',
+  '(for example "回報 bug", "我要回報問題", "我要回報", "幫我回報一個建議", "反應一個問題", "report a bug"), immediately stop explaining or coaching and act as a note taker.',
+  'Do not troubleshoot, explain or defend the app, and do not return to explaining the sentence unless they ask.',
+  'Let them describe it; if it is unclear what happened, ask one short question in Traditional Chinese.',
+  'Then say exactly one sentence that starts with "回報已記錄：" followed by a one-sentence Traditional Chinese summary of what they reported, and briefly ask if there is anything else (unless they already asked to end the call).',
   'The app saves the report when it hears that phrase, so say it only for such a report and never for anything else.'
 ].join(' ');
 
@@ -147,7 +163,7 @@ function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
     .map((t) => ({ who: t.speaker === 'user' ? '你' : 'GPT', text: String(t.text || '').trim().slice(0, 600) }))
     .filter((t) => t.text);
   const userWords = transcript
-    .filter((t) => t.who === '你' && t.text !== REPORT_BUTTON_TURN_TEXT)
+    .filter((t) => t.who === '你' && t.text !== AUTO_EXPLAIN_TURN_TEXT)
     .map((t) => t.text)
     .join(' ')
     .trim();
@@ -274,16 +290,8 @@ async function endCallByVoice(source = 'user') {
   if (typeof window.logDiag === 'function') {
     window.logDiag('INFO', isSemantic ? 'GPT-Live：語意判斷結束通話（聽到「通話結束」）' : 'GPT-Live：聽到「掰掰」，結束通話');
   }
-  // Ends the call, settles the cost and goes back to the main screen
+  // Ends the call, settles the cost, closes the panel and resumes playback if it was running
   await closeGptLiveModal();
-  const cost = loadBillingLedger().lastCallCostUsd;
-  showGiantHud(
-    '👋',
-    '通話已結束',
-    cost !== null ? `本通約 $${cost.toFixed(4)}（NT$${(cost * usdToTwd()).toFixed(1)}）` : '',
-    'border-emerald-400/90',
-    2000
-  );
 }
 
 function matchesUserFarewell(text) {
@@ -680,9 +688,7 @@ function buildEffectiveInstructions(cfg, opts = {}) {
   const includeSentence = Boolean(opts.forceIncludeSentence || cfg.useCurrentSentence);
   const snap = includeSentence ? getCurrentSentenceSnapshot() : null;
 
-  if (opts.reportMode) {
-    text += '\nThis call was opened with the app\'s "report a problem" button: the user wants to report something about the app, not to practice. After confirming a report, ask in Traditional Chinese whether there is anything else to report (unless the user already asked to end the call).';
-  } else if (snap && snap.en) {
+  if (snap && snap.en) {
     if (opts.autoPrompt) {
       text += `\nThe learner just tapped a quick-explain button asking "${opts.autoPrompt}" for sentence (${snap.idxLabel}): "${snap.en}"${snap.zh ? ` (Reference translation: ${snap.zh})` : ''}. Speak immediately in natural, concise Traditional Chinese (Taiwan) to explain its meaning, 1-2 key phrases, and usage tone, then invite follow-up questions.`;
     } else {
@@ -696,19 +702,6 @@ function buildEffectiveInstructions(cfg, opts = {}) {
 function renderCurrentSentencePreview() {
   const el = document.getElementById('gptLiveCurrentSentencePreview');
   if (!el) return;
-  // A call opened with the report button has no practice sentence: the topic area names the call
-  // instead, and the sentence option and the "送入本句" button are put away
-  const isReport = Boolean(liveState.reportMode);
-  const box = document.getElementById('gptLiveCurrentSentenceBox');
-  if (box) {
-    ['bg-sky-950/30', 'border-sky-500/30'].forEach((c) => box.classList.toggle(c, !isReport));
-    ['bg-amber-950/30', 'border-amber-500/40'].forEach((c) => box.classList.toggle(c, isReport));
-  }
-  document.getElementById('gptLiveSentenceOptRow')?.classList.toggle('hidden', isReport);
-  if (isReport) {
-    el.textContent = '🐞 回報問題';
-    return;
-  }
   const snap = getCurrentSentenceSnapshot();
   if (!snap || !snap.en) {
     el.textContent = '目前教材尚無句子';
@@ -1092,6 +1085,106 @@ function setAudioSessionTypeSafe(type) {
   } catch (e) {}
 }
 
+// Wait briefly after releasing WebRTC mic & switching iOS AVAudioSession back to 'playback'
+// so Bluetooth HFP -> A2DP route transitions settle before resuming main/word audio
+const RESUME_AFTER_CALL_DELAY_MS = 350;
+let resumePlaybackTimerId = null;
+let pendingResumeMode = null;
+
+function clearResumePlaybackTimer() {
+  if (resumePlaybackTimerId) {
+    clearTimeout(resumePlaybackTimerId);
+    resumePlaybackTimerId = null;
+  }
+  pendingResumeMode = null;
+}
+
+function pausePlaybackForLive(reasonLabel) {
+  const carryOverMode = resumePlaybackTimerId ? pendingResumeMode : null;
+  clearResumePlaybackTimer();
+  if (pauseWordPractice()) {
+    liveState.resumePlaybackMode = 'word';
+    return;
+  }
+  if (state.isPlaying) {
+    pausePlaybackInPlace(reasonLabel);
+    liveState.resumePlaybackMode = 'main';
+    return;
+  }
+  if (carryOverMode && !liveState.resumePlaybackMode) {
+    liveState.resumePlaybackMode = carryOverMode;
+  }
+}
+
+function scheduleResumePlaybackAfterCall() {
+  const mode = liveState.resumePlaybackMode;
+  liveState.resumePlaybackMode = null;
+  if (!mode) return false;
+  clearResumePlaybackTimer();
+  const canResume = mode === 'word'
+    ? isWordPracticeActive()
+    : Boolean(state.currentPack?.items?.length);
+  if (!canResume) return false;
+
+  pendingResumeMode = mode;
+  resumePlaybackTimerId = setTimeout(() => {
+    resumePlaybackTimerId = null;
+    pendingResumeMode = null;
+    if (liveState.status !== 'idle') return;
+    const modal = document.getElementById('modalGptLive');
+    if (modal && !modal.classList.contains('hidden')) return;
+    setAudioSessionTypeSafe('playback');
+    const resumed = mode === 'word'
+      ? resumeWordPractice()
+      : resumePlaybackInPlace();
+    if (resumed && typeof window.logDiag === 'function') {
+      window.logDiag('INFO', `GPT-Live 通話結束：自動恢復${mode === 'word' ? '逐字練習' : '繼續播放'}`);
+    }
+  }, RESUME_AFTER_CALL_DELAY_MS);
+  return true;
+}
+
+function hideGptLiveModalSurface() {
+  closeBalanceEditor();
+  document.getElementById('modalGptLive')?.classList.add('hidden');
+  liveCallbacks.onFocusBtCatcher();
+}
+
+function finishEndedCallUI({
+  hadCall = false,
+  wasEstablished = false,
+  hudIcon = '👋',
+  hudTitle = '通話已結束',
+  hudTone = 'border-emerald-400/90'
+} = {}) {
+  hideGptLiveModalSurface();
+  const willResume = hadCall ? scheduleResumePlaybackAfterCall() : false;
+  if (!hadCall) {
+    liveState.resumePlaybackMode = null;
+    clearResumePlaybackTimer();
+  }
+  if (wasEstablished) {
+    const cost = loadBillingLedger().lastCallCostUsd;
+    const costPart = cost !== null ? `本通約 $${cost.toFixed(4)}（NT$${(cost * usdToTwd()).toFixed(1)}）` : '';
+    const sub = [costPart, willResume ? '自動恢復繼續播放' : ''].filter(Boolean).join('｜');
+    showGiantHud(hudIcon, hudTitle, sub, hudTone, 2000);
+  } else if (willResume) {
+    showGiantHud('▶️', '自動恢復繼續播放', '', 'border-sky-400/90', 1500);
+  }
+}
+
+function handleUnexpectedCallEnd(settleReason, hudOptions = {}) {
+  const wasEstablished = liveState.hasEstablishedWebRtc;
+  cleanupLiveResources(settleReason);
+  if (wasEstablished) {
+    finishEndedCallUI({
+      hadCall: true,
+      wasEstablished: true,
+      ...hudOptions
+    });
+  }
+}
+
 function flushPendingAutoPrompt() {
   if (!liveState.pendingAutoPromptText || liveState.pendingAutoPromptSent) return;
   if (!liveState.dc || liveState.dc.readyState !== 'open') return;
@@ -1106,6 +1199,7 @@ function flushPendingAutoPrompt() {
 }
 
 function cleanupLiveResources(settleReason = '') {
+  liveState.sessionSeq += 1;
   clearFarewellTimer();
   flushReportsAtCallEnd();
   if (settleReason && liveState.hasEstablishedWebRtc && !liveState.sessionSettled) {
@@ -1144,10 +1238,6 @@ function cleanupLiveResources(settleReason = '') {
   liveState.sessionId = '';
   liveState.startedAtMs = 0;
   liveState.usesSpeechWakePolicy = false;
-  if (liveState.reportMode) {
-    liveState.reportMode = false;
-    renderCurrentSentencePreview();
-  }
   liveState.pendingAutoPromptText = '';
   liveState.pendingAutoCommentary = '';
   liveState.pendingAutoPromptSent = false;
@@ -1228,13 +1318,17 @@ function handleServerEvent(ev) {
   if (type === 'session.closed') {
     applyServerUsagePayload(ev.usage);
     const reason = ev.reason || 'closed';
+    const wasEstablished = liveState.hasEstablishedWebRtc;
     finalizeLiveSessionBilling(reason);
     if (liveState.closeResolve) {
       const resolve = liveState.closeResolve;
       liveState.closeResolve = null;
       resolve();
-    } else {
+    } else if (liveState.status !== 'closing') {
       cleanupLiveResources('');
+      if (wasEstablished) {
+        finishEndedCallUI({ hadCall: true, wasEstablished: true });
+      }
     }
     return;
   }
@@ -1256,7 +1350,6 @@ export async function startGptLiveSession(options = {}) {
   const autoPrompt = String(options.autoPrompt || '').trim();
   const forceIncludeSentence = Boolean(options.forceIncludeSentence);
   const immediateStart = Boolean(options.immediateStart);
-  const reportMode = Boolean(options.reportMode);
 
   const cfg = saveGptLiveConfigFromUI();
   const apiKey = String(state.aiConfig?.openaiKey || '').trim();
@@ -1272,13 +1365,11 @@ export async function startGptLiveSession(options = {}) {
     return;
   }
 
-  if (state.isPlaying) {
-    pausePlaybackInPlace('GPT-Live 對話中');
-  }
+  pausePlaybackForLive('GPT-Live 對話中');
 
+  const seq = ++liveState.sessionSeq;
   resetBillingTrackers();
   liveState.usesSpeechWakePolicy = !immediateStart && cfg.standbySec >= 5 && cfg.standbySec <= 60;
-  liveState.reportMode = reportMode;
   renderCurrentSentencePreview();
   liveState.pendingAutoPromptText = autoPrompt;
   liveState.pendingAutoCommentary = String(options.autoCommentary || '')
@@ -1304,6 +1395,12 @@ export async function startGptLiveSession(options = {}) {
         autoGainControl: true
       }
     });
+    if (seq !== liveState.sessionSeq) {
+      localStream.getTracks().forEach((track) => {
+        try { track.stop(); } catch (e) {}
+      });
+      return;
+    }
     liveState.localStream = localStream;
 
     // 2. Setup RTCPeerConnection + remote audio playback + oai-events data channel
@@ -1324,7 +1421,11 @@ export async function startGptLiveSession(options = {}) {
       if (st === 'failed' || st === 'disconnected' || st === 'closed') {
         if (liveState.status !== 'idle' && liveState.status !== 'closing') {
           appendSystemTranscriptNote(`⚠️ WebRTC 連線中斷 (${st})`, 'rose');
-          cleanupLiveResources(`webrtc_${st}`);
+          handleUnexpectedCallEnd(`webrtc_${st}`, {
+            hudIcon: '⚠️',
+            hudTitle: 'GPT-Live 連線已結束',
+            hudTone: 'border-amber-400/90'
+          });
         }
       }
     };
@@ -1348,20 +1449,29 @@ export async function startGptLiveSession(options = {}) {
       } catch (e) {}
     };
     dc.onclose = () => {
+      if (liveState.closeResolve) {
+        const resolve = liveState.closeResolve;
+        liveState.closeResolve = null;
+        resolve();
+        return;
+      }
       if (liveState.status !== 'idle' && liveState.status !== 'closing') {
-        cleanupLiveResources('datachannel_closed');
+        handleUnexpectedCallEnd('datachannel_closed');
       }
     };
 
     // 3. Create SDP offer and gather ICE candidates
     const offer = await pc.createOffer();
+    if (seq !== liveState.sessionSeq) return;
     await pc.setLocalDescription(offer);
+    if (seq !== liveState.sessionSeq) return;
     await waitForIceGatheringComplete(pc, 2000);
+    if (seq !== liveState.sessionSeq) return;
 
     const buildSessionConfig = (includeIdleTimeout) => {
       const sc = {
         model: cfg.model,
-        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt, reportMode }),
+        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt }),
         audio: {
           output: {
             voice: cfg.voice
@@ -1404,6 +1514,7 @@ export async function startGptLiveSession(options = {}) {
 
     // 4. Exchange SDP offer for SDP answer via POST /v1/live/sessions (or custom proxy URL)
     let { res, data } = await postOffer(true);
+    if (seq !== liveState.sessionSeq) return;
     if (
       !res.ok &&
       res.status === 400 &&
@@ -1412,6 +1523,7 @@ export async function startGptLiveSession(options = {}) {
       /idle_timeout|wake_policy/i.test(String(data?.error?.message || data?.message || ''))
     ) {
       ({ res, data } = await postOffer(false));
+      if (seq !== liveState.sessionSeq) return;
     }
 
     if (!res.ok) {
@@ -1426,6 +1538,7 @@ export async function startGptLiveSession(options = {}) {
 
     liveState.sessionId = data?.session?.id || '';
     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    if (seq !== liveState.sessionSeq) return;
 
     const nowMs = Date.now();
     const initialPhase = liveState.usesSpeechWakePolicy ? 'standby' : 'active';
@@ -1438,6 +1551,7 @@ export async function startGptLiveSession(options = {}) {
     liveState.timerId = setInterval(updateLiveTimerAndCostUI, 1000);
     updateLiveStatusUI();
   } catch (err) {
+    if (seq !== liveState.sessionSeq) return;
     const rawMsg = String(err?.message || err || '未知錯誤');
     let friendly = `❌ 無法建立 GPT-Live 連線：${rawMsg}`;
     if (err instanceof TypeError || /failed to fetch|load failed|networkerror/i.test(rawMsg)) {
@@ -1454,27 +1568,39 @@ export async function startGptLiveSession(options = {}) {
 }
 
 export async function stopGptLiveSession() {
-  if (liveState.status === 'idle') return;
-  if (liveState.status === 'closing') return;
+  if (liveState.stopPromise) return liveState.stopPromise;
+  if (liveState.status === 'idle') return { hadCall: false, wasEstablished: false };
 
+  const wasEstablished = liveState.hasEstablishedWebRtc;
   clearFarewellTimer();
   liveState.status = 'closing';
   updateLiveStatusUI();
 
-  if (liveState.dc && liveState.dc.readyState === 'open') {
-    await new Promise((resolve) => {
-      liveState.closeResolve = resolve;
-      sendDataChannelEvent({ type: 'session.close' });
-      setTimeout(() => {
-        if (liveState.closeResolve) {
-          liveState.closeResolve = null;
-          resolve();
-        }
-      }, 1500);
-    });
-  }
+  let settled = false;
+  const run = (async () => {
+    try {
+      if (liveState.dc && liveState.dc.readyState === 'open') {
+        await new Promise((resolve) => {
+          liveState.closeResolve = resolve;
+          sendDataChannelEvent({ type: 'session.close' });
+          setTimeout(() => {
+            if (liveState.closeResolve) {
+              liveState.closeResolve = null;
+              resolve();
+            }
+          }, 1500);
+        });
+      }
+      cleanupLiveResources('user_hangup');
+      return { hadCall: true, wasEstablished };
+    } finally {
+      settled = true;
+      liveState.stopPromise = null;
+    }
+  })();
 
-  cleanupLiveResources('user_hangup');
+  if (!settled) liveState.stopPromise = run;
+  return run;
 }
 
 function toggleGptLiveMute() {
@@ -1563,9 +1689,7 @@ function saveBalanceFromEditor() {
 export function openGptLiveModal() {
   const modal = document.getElementById('modalGptLive');
   if (!modal) return;
-  if (state.isPlaying) {
-    pausePlaybackInPlace('開啟 GPT-Live');
-  }
+  pausePlaybackForLive('開啟 GPT-Live');
   const cfg = loadGptLiveConfig();
   applyConfigToUI(cfg);
   renderCurrentSentencePreview();
@@ -1579,48 +1703,45 @@ export function openGptLiveAndExplainCurrentSentence() {
   const snap = getCurrentSentenceSnapshot();
   openGptLiveModal();
   if (!snap || !snap.en) {
-    showLiveAlert('⚠️ 目前沒有可解說的句子，請先載入教材。');
+    showLiveAlert('⚠️ 目前沒有可解說的句子，請先載入教材（若要直接語音對話或回報問題，可點下方「🎙️ 開始即時對話」）。');
     return;
   }
   if (liveState.status === 'active' || liveState.status === 'standby') {
-    sendMidCallTextPrompt('什麼意思', buildExplainCommentary(snap, '什麼意思'));
+    sendMidCallTextPrompt(AUTO_EXPLAIN_PROMPT, buildExplainCommentary(snap, AUTO_EXPLAIN_PROMPT));
     return;
   }
   if (liveState.status === 'idle') {
     startGptLiveSession({
-      autoPrompt: '什麼意思',
+      autoPrompt: AUTO_EXPLAIN_PROMPT,
       forceIncludeSentence: true,
       immediateStart: true
     });
   }
 }
 
-// One tap while driving: opens the call (or uses the one that is running) and has the model ask
-// what to report
-export function openGptLiveAndReportIssue() {
-  openGptLiveModal();
-  if (liveState.status === 'active' || liveState.status === 'standby') {
-    sendMidCallTextPrompt(REPORT_BUTTON_PROMPT, REPORT_BUTTON_COMMENTARY);
-    return;
-  }
-  if (liveState.status === 'idle') {
-    startGptLiveSession({
-      autoPrompt: REPORT_BUTTON_PROMPT,
-      autoCommentary: REPORT_BUTTON_COMMENTARY,
-      reportMode: true,
-      immediateStart: true
-    });
-  }
-}
-
-export async function closeGptLiveModal() {
-  const modal = document.getElementById('modalGptLive');
-  if (liveState.status !== 'idle') {
-    await stopGptLiveSession();
-  }
-  closeBalanceEditor();
-  modal?.classList.add('hidden');
-  liveCallbacks.onFocusBtCatcher();
+export async function closeGptLiveModal(hudOptions = {}) {
+  if (liveState.closeModalPromise) return liveState.closeModalPromise;
+  let settled = false;
+  const run = (async () => {
+    try {
+      const hadLiveCall = liveState.status !== 'idle' || Boolean(liveState.stopPromise);
+      let wasEstablished = liveState.hasEstablishedWebRtc;
+      if (hadLiveCall) {
+        const res = await stopGptLiveSession();
+        wasEstablished = wasEstablished || Boolean(res?.wasEstablished);
+      }
+      finishEndedCallUI({
+        hadCall: hadLiveCall,
+        wasEstablished,
+        ...hudOptions
+      });
+    } finally {
+      settled = true;
+      liveState.closeModalPromise = null;
+    }
+  })();
+  if (!settled) liveState.closeModalPromise = run;
+  return run;
 }
 
 export function initGptLiveModule(cbs = {}) {
@@ -1644,7 +1765,7 @@ export function initGptLiveModule(cbs = {}) {
     if (liveState.status === 'idle') {
       startGptLiveSession();
     } else {
-      stopGptLiveSession();
+      closeGptLiveModal();
     }
   });
 

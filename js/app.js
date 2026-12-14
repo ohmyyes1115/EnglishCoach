@@ -172,7 +172,6 @@ import {
   initGptLiveModule,
   openGptLiveModal,
   openGptLiveAndExplainCurrentSentence,
-  openGptLiveAndReportIssue,
   loadIssueReports,
   deleteIssueReport,
   formatIssueReportsLines
@@ -707,8 +706,7 @@ function refreshKeyHints() {
 
   const titledButtons = {
     ai: ['btnAiExplain', '一鍵翻譯本句並由 AI 簡答核心單字與句型'],
-    liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問）'],
-    reportIssue: ['btnGptLiveReportIssue', '一鍵開啟 GPT-Live，用說的回報 App 的問題或建議（存在這台裝置，到「診斷紀錄」查看與複製）'],
+    liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問或說「我要回報 bug」記錄問題）'],
     copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
     hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
     hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部'],
@@ -871,7 +869,7 @@ function renderDiagLogList() {
   const reports = loadIssueReports();
   addHeading(
     `🐞 語音回報（${reports.length}）`,
-    'GPT-Live 通話中說「我要回報 bug」，或按主畫面的「🐞 回報」留下的紀錄。「複製全部」會一起複製；「清空」不會刪掉這裡。'
+    'GPT-Live 通話中（包含按「🗣️ Live 問這句」開啟時）說「我要回報 bug」或「我要回報問題」留下的紀錄。「複製全部」會一起複製；「清空」不會刪掉這裡。'
   );
   if (reports.length === 0) {
     addEmpty('還沒有回報。');
@@ -2816,8 +2814,7 @@ function bindAllEvents() {
     harder: actionSentenceHarder,
     // Keep btKeyCatcher focus intact when triggered from a remote hotkey so hands-free iOS PWA
     // remotes stay responsive after voice hangup ("掰掰" / "通話結束") closes the modal
-    liveExplain: openGptLiveAndExplainCurrentSentence,
-    reportIssue: openGptLiveAndReportIssue
+    liveExplain: openGptLiveAndExplainCurrentSentence
   };
 
   let heldPlayCode = null;
@@ -3108,10 +3105,6 @@ function bindAllEvents() {
   safeOn('btnGptLiveExplainSentence', 'click', () => {
     blurBtKeyCatcher();
     openGptLiveAndExplainCurrentSentence();
-  });
-  safeOn('btnGptLiveReportIssue', 'click', () => {
-    blurBtKeyCatcher();
-    openGptLiveAndReportIssue();
   });
 
   // Modal: Import & Smart VAD Splitter Workbench (Tab A + Tab B)

@@ -631,6 +631,13 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
   playerCallbacks.onUpdatePlayPauseUI(`${reasonLabel} (${formatTimeSec(state.pausedOffsetSec)})`);
 }
 
+export function resumePlaybackInPlace() {
+  if (state.isPlaying || !state.currentPack || !state.currentPack.items.length) return false;
+  const resumeFrom = state.pausedOffsetSec || 0;
+  playCurrentSentenceClip(resumeFrom > 0.08, resumeFrom);
+  return true;
+}
+
 function getLivePlaybackTimeSec() {
   const speed = effectiveSpeed();
   if (activeWebAudioSource && activeWebAudioCtx) {
