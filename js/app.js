@@ -5,6 +5,7 @@ import {
   SPEED_STEPS,
   speedIndexFromPrefs,
   state,
+  DEFAULT_KEYMAP,
   cloneDefaultKeymap,
   safeOn,
   escapeHtml,
@@ -706,6 +707,8 @@ function refreshKeyHints() {
 
   const titledButtons = {
     ai: ['btnAiExplain', '一鍵翻譯本句並由 AI 簡答核心單字與句型'],
+    liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問）'],
+    reportIssue: ['btnGptLiveReportIssue', '一鍵開啟 GPT-Live，用說的回報 App 的問題或建議（存在這台裝置，到「診斷紀錄」查看與複製）'],
     copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
     hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
     hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部'],
@@ -2793,7 +2796,7 @@ function bindAllEvents() {
   });
 
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
-  const KEY_ACTION_ORDER = ['prev', 'restart', 'play', 'next', 'speed', 'loop', 'copy', 'ai', 'hard', 'hardOnly', 'reviewOnly', 'wordMode', 'wordStart', 'wordEnd', 'wordDone', 'easier', 'harder'];
+  const KEY_ACTION_ORDER = Object.keys(DEFAULT_KEYMAP);
   const keyActionHandlers = {
     prev: actionPrevSentence,
     restart: actionRestartCurrentSentence,
@@ -2810,7 +2813,11 @@ function bindAllEvents() {
     wordEnd: wordPracticeSetEnd,
     wordDone: wordPracticeMarkDone,
     easier: actionSentenceEasier,
-    harder: actionSentenceHarder
+    harder: actionSentenceHarder,
+    // Keep btKeyCatcher focus intact when triggered from a remote hotkey so hands-free iOS PWA
+    // remotes stay responsive after voice hangup ("掰掰" / "通話結束") closes the modal
+    liveExplain: openGptLiveAndExplainCurrentSentence,
+    reportIssue: openGptLiveAndReportIssue
   };
 
   let heldPlayCode = null;
@@ -2878,7 +2885,7 @@ function bindAllEvents() {
   const runKeyAction = (action) => {
     if (action === 'play') {
       actionTogglePlayPause();
-    } else {
+    } else if (typeof keyActionHandlers[action] === 'function') {
       keyActionHandlers[action]();
     }
   };
