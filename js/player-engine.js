@@ -1238,7 +1238,7 @@ export function actionCycleSpeed() {
     setCurrentSentenceLevel(level > 1 ? level - 1 : SENTENCE_LEVELS.length, '調速鍵');
     return;
   }
-  applySpeedIndex((state.speedIndex + 1) % SPEED_STEPS.length, '長按播放鍵或按調速鍵可循環切換');
+  applySpeedIndex((state.speedIndex + 1) % SPEED_STEPS.length, '按調速鍵可循環切換');
 }
 
 // SPEED_STEPS is in the order the speed key cycles through; the swipe on the speed button walks the

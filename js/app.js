@@ -696,12 +696,7 @@ function refreshKeyHints() {
   Object.entries(hintIds).forEach(([action, id]) => {
     const el = document.getElementById(id);
     if (!el) return;
-    const codes = state.keymap[action]?.codes || [];
-    // Holding the play key for speed only works on a key without multi-click bindings
-    const playKeySupportsHold = action === 'play' && codes.length > 0 && maxClicksBoundToKey(parseKeyBinding(codes[0]).code) === 1;
-    el.textContent = playKeySupportsHold
-      ? `${formatKeyCodeLabel(codes[0])}(長按調速)`
-      : formatKeyHintText(action);
+    el.textContent = formatKeyHintText(action);
   });
 
   const titledButtons = {
@@ -1678,11 +1673,10 @@ function bindAllEvents() {
     masterAudio.addEventListener('ended', handleClipEnded);
   }
 
-  // Main 5 Controls + Long-Press Speed on Play Button
+  // Main Controls
   bindForgivingTap('btnControlPrev', actionPrevSentence);
   bindForgivingTap('btnControlNext', actionNextSentence);
-  // Long press on play: cycle the speed
-  bindForgivingTap('btnControlPlay', actionTogglePlayPause, { longPressMs: 500, onLongPress: actionCycleSpeed });
+  bindForgivingTap('btnControlPlay', actionTogglePlayPause);
   safeOn('btnControlSpeed', 'click', (e) => {
     // The click the browser still sends at the end of a swipe is not a tap
     if (speedSwipeUsedUntil > Date.now()) {
@@ -2817,22 +2811,10 @@ function bindAllEvents() {
     liveExplain: openGptLiveAndExplainCurrentSentence
   };
 
-  let heldPlayCode = null;
-  let heldPlayTimerId = null;
-  let heldPlayLongPressFired = false;
   let lastKeydownHandledCode = '';
   let lastKeydownHandledAt = 0;
   const keyupSwallowCodes = new Set();
   const MULTI_CLICK_WINDOW_MS = 350;
-
-  const clearHeldPlayKey = () => {
-    if (heldPlayTimerId) {
-      clearTimeout(heldPlayTimerId);
-      heldPlayTimerId = null;
-    }
-    heldPlayCode = null;
-    heldPlayLongPressFired = false;
-  };
 
   // `code` is a full binding here: a key code, or "code@2" / "code@3" for a double / triple click
   const learnBoundKey = (code) => {
@@ -2860,7 +2842,6 @@ function bindAllEvents() {
       keymapNotice += `。這顆鍵現在有連擊，它的單擊會晚約 ${MULTI_CLICK_WINDOW_MS / 1000} 秒才反應`;
     }
     state.listeningKeyAction = null;
-    clearHeldPlayKey();
     saveKeymapSync(state.keymap);
     refreshKeyHints();
     renderKeymapRows();
@@ -2939,8 +2920,7 @@ function bindAllEvents() {
   };
 
   // One physical press of a key that is bound, or of any key while learning.
-  // `canHold` is true only for real keydown events, where a matching keyup will follow.
-  const handleKeyPress = (code, trace, canHold) => {
+  const handleKeyPress = (code, trace) => {
     const isLearning = Boolean(state.listeningKeyAction);
     const nth = (pendingClickCode === code && pendingClickIsLearning === isLearning ? pendingClickCount : 0) + 1;
 
@@ -2961,19 +2941,6 @@ function bindAllEvents() {
     if (pendingClickCode !== null) resolvePendingClicks();
     const action = findActionForBinding(code);
     if (!action) return;
-    if (action === 'play' && canHold) {
-      trace('播放鍵按下（放開時才切換播放；按住 0.5 秒改為切換語速）');
-      // Same as the on-screen button: a short press toggles on release, holding 0.5s cycles speed instead
-      clearHeldPlayKey();
-      heldPlayCode = code;
-      heldPlayTimerId = setTimeout(() => {
-        heldPlayTimerId = null;
-        heldPlayLongPressFired = true;
-        logKeyEvent('播放鍵已按住 0.5 秒 → 切換語速（如果你只是短按，代表這個遙控器沒有送出放開事件）');
-        actionCycleSpeed();
-      }, 500);
-      return;
-    }
     trace(`執行動作：${state.keymap[action]?.label || action}`);
     runKeyAction(action);
   };
@@ -3021,23 +2988,14 @@ function bindAllEvents() {
 
     // A held key auto-repeats keydown; one physical press must count only once
     if (e.repeat) return;
-    handleKeyPress(code, trace, true);
+    handleKeyPress(code, trace);
   });
 
   window.addEventListener('keyup', (e) => {
     const code = normalizeKeyCode(e.code, e.key);
     // The release of a key we acted on must not additionally click whichever button has focus (Space does that on keyup)
     if (keyupSwallowCodes.delete(code)) e.preventDefault();
-    if (heldPlayCode === null || code !== heldPlayCode) {
-      if (!isTypingInRealField()) logKeyEvent(`${describeKeyEvent(e)} → 放開（無動作）`);
-      return;
-    }
-    // Also stops Space/Enter from additionally clicking whichever button currently has focus
-    e.preventDefault();
-    const wasLongPress = heldPlayLongPressFired;
-    clearHeldPlayKey();
-    logKeyEvent(`${describeKeyEvent(e)} → ${wasLongPress ? '播放鍵放開（長按已切換過語速）' : '播放鍵放開，切換播放 / 暫停'}`);
-    if (!wasLongPress) actionTogglePlayPause();
+    if (!isTypingInRealField()) logKeyEvent(`${describeKeyEvent(e)} → 放開（無動作）`);
   });
 
   // Many phone remotes are not keyboards at all: they fake a finger tap or swipe at a fixed screen position.
@@ -3048,9 +3006,6 @@ function bindAllEvents() {
     const owner = target?.closest('[id]');
     logKeyEvent(`pointerdown type=${e.pointerType || '?'} 位置=(${Math.round(e.clientX)}, ${Math.round(e.clientY)}) 目標=${owner ? `#${owner.id}` : (target?.tagName.toLowerCase() || '?')}`);
   }, true);
-
-  // If the window loses focus mid-press the keyup never arrives; drop the pending press
-  window.addEventListener('blur', clearHeldPlayKey);
 
   // Fallback for iOS PWA where Bluetooth HID letters (a, b, c) fire `input` without a usable `keydown`
   if (btCatcher) {
@@ -3073,8 +3028,7 @@ function bindAllEvents() {
         trace('沒有綁定任何動作');
         return;
       }
-      // No keyup follows an `input` event, so the play key toggles at once instead of waiting for a release
-      handleKeyPress(code, trace, false);
+      handleKeyPress(code, trace);
     });
   }
 
