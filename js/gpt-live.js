@@ -1579,16 +1579,25 @@ export async function stopGptLiveSession() {
   let settled = false;
   const run = (async () => {
     try {
-      if (liveState.dc && liveState.dc.readyState === 'open') {
+      if (wasEstablished && liveState.dc && liveState.dc.readyState === 'open') {
         await new Promise((resolve) => {
-          liveState.closeResolve = resolve;
-          sendDataChannelEvent({ type: 'session.close' });
-          setTimeout(() => {
-            if (liveState.closeResolve) {
-              liveState.closeResolve = null;
-              resolve();
+          let finished = false;
+          let timeoutId = null;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            if (timeoutId) {
+              clearTimeout(timeoutId);
+              timeoutId = null;
             }
-          }, 1500);
+            if (liveState.closeResolve === finish) {
+              liveState.closeResolve = null;
+            }
+            resolve();
+          };
+          liveState.closeResolve = finish;
+          sendDataChannelEvent({ type: 'session.close' });
+          timeoutId = setTimeout(finish, 1500);
         });
       }
       cleanupLiveResources('user_hangup');
@@ -1700,23 +1709,20 @@ export function openGptLiveModal() {
 }
 
 export function openGptLiveAndExplainCurrentSentence() {
+  if (liveState.status !== 'idle' || liveState.stopPromise || liveState.closeModalPromise) {
+    return closeGptLiveModal();
+  }
   const snap = getCurrentSentenceSnapshot();
   openGptLiveModal();
   if (!snap || !snap.en) {
     showLiveAlert('⚠️ 目前沒有可解說的句子，請先載入教材（若要直接語音對話或回報問題，可點下方「🎙️ 開始即時對話」）。');
     return;
   }
-  if (liveState.status === 'active' || liveState.status === 'standby') {
-    sendMidCallTextPrompt(AUTO_EXPLAIN_PROMPT, buildExplainCommentary(snap, AUTO_EXPLAIN_PROMPT));
-    return;
-  }
-  if (liveState.status === 'idle') {
-    startGptLiveSession({
-      autoPrompt: AUTO_EXPLAIN_PROMPT,
-      forceIncludeSentence: true,
-      immediateStart: true
-    });
-  }
+  startGptLiveSession({
+    autoPrompt: AUTO_EXPLAIN_PROMPT,
+    forceIncludeSentence: true,
+    immediateStart: true
+  });
 }
 
 export async function closeGptLiveModal(hudOptions = {}) {
@@ -1763,6 +1769,7 @@ export function initGptLiveModule(cbs = {}) {
 
   safeOn('btnGptLiveToggleCall', 'click', () => {
     if (liveState.status === 'idle') {
+      liveCallbacks.onFocusBtCatcher();
       startGptLiveSession();
     } else {
       closeGptLiveModal();

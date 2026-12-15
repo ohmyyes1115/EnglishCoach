@@ -701,7 +701,7 @@ function refreshKeyHints() {
 
   const titledButtons = {
     ai: ['btnAiExplain', '一鍵翻譯本句並由 AI 簡答核心單字與句型'],
-    liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問或說「我要回報 bug」記錄問題）'],
+    liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問或說「我要回報 bug」；通話中再按即可掛斷）'],
     copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
     hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
     hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部'],
@@ -3057,7 +3057,7 @@ function bindAllEvents() {
     openGptLiveModal();
   });
   safeOn('btnGptLiveExplainSentence', 'click', () => {
-    blurBtKeyCatcher();
+    focusBtKeyCatcher();
     openGptLiveAndExplainCurrentSentence();
   });
 
