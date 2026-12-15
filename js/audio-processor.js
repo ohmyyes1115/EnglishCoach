@@ -309,6 +309,8 @@ export function dataUriToBlobUrl(dataUri) {
   }
 }
 
+let audioCtxUnlocked = false;
+
 export function unlockiOSAudioAndSpeechSynchronously() {
   try {
     if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
@@ -317,38 +319,30 @@ export function unlockiOSAudioAndSpeechSynchronously() {
   } catch (e) {}
   try {
     const ctx = getAudioContext();
-    if (ctx) {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      g.gain.value = 0.0001;
-      osc.connect(g);
-      g.connect(ctx.destination);
-      osc.start(0);
-      osc.stop(ctx.currentTime + 0.02);
+    if (ctx && (!audioCtxUnlocked || ctx.state !== 'running')) {
+      audioCtxUnlocked = true;
+      const buf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
     }
   } catch (e) {}
   try {
     const ka = document.getElementById('keepAliveAudio');
-    if (ka && !ka.src) {
-      ka.src = createSilentWavDataUri(1.0);
-    }
-    // Unlock keepAliveAudio only once on first user gesture, then immediately pause
-    // so it never collides with masterAudio on iOS Safari's single-channel audio policy
     if (ka && !ka.dataset.unlocked) {
-      ka.dataset.unlocked = '1';
-      // This play() is the unlock itself, not Play pressed in Control Center: the keepAlive 'play'
-      // listener (player-engine.js) must not answer it by starting the current sentence. Without this
-      // mark, a first gesture that is not a play action (preview in the import workbench, tapping a
-      // word, changing the speed) started the current pack.
-      ka.dataset.unlockPlayUntil = String(Date.now() + 1500);
-      const p = ka.play();
-      if (p && p.then) {
-        p.then(() => {
-          if (!state.isInGap) ka.pause();
-        }).catch(() => {
-          delete ka.dataset.unlocked;
-        });
+      if (!ka.src) {
+        ka.src = createSilentWavDataUri(1.0);
       }
+      // Calling load() inside a user gesture triggers HTMLMediaElement::prepareForLoad() ->
+      // removeBehaviorRestrictionsAfterFirstUserGesture() in WebKit, lifting per-element
+      // autoplay & Control Center restrictions without calling play(). Calling ka.play()
+      // here collided with masterAudio on first playback and was immediately aborted by
+      // stopGapKeepAlive(), wiping ka.dataset.unlocked so it kept colliding on later taps.
+      if (ka.paused) {
+        try { ka.load(); } catch (e) {}
+      }
+      ka.dataset.unlocked = '1';
     }
   } catch (e) {}
 }

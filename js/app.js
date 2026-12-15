@@ -963,6 +963,14 @@ function buildDiagReportText() {
 // APPLICATION INITIALIZATION
 // ==========================================
 async function initApplication() {
+  // Set playback category override before the first Play tap so iOS Safari does not switch
+  // audio session categories mid-startup (setting the override does not activate the session).
+  try {
+    if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
+      navigator.audioSession.type = 'playback';
+    }
+  } catch (e) {}
+
   registerPlayerCallbacks({
     onRenderMainStage: renderMainStage,
     onUpdatePlayPauseUI: updatePlayPauseUI
@@ -1668,6 +1676,14 @@ function bindLandscapeDrivingView() {
 // EVENT BINDINGS & MODAL CONTROLLERS
 // ==========================================
 function bindAllEvents() {
+  // Prime built-in speech permission on any user gesture before Play (e.g., picking a pack or
+  // adjusting settings) so AVSpeechSynthesizer never needs to initialize alongside the first clip.
+  const primeSpeechBeforePlay = () => {
+    if (!state.isPlaying) primeGapSpeech();
+  };
+  document.addEventListener('click', primeSpeechBeforePlay, { capture: true, passive: true });
+  document.addEventListener('keydown', primeSpeechBeforePlay, { capture: true, passive: true });
+
   const masterAudio = document.getElementById('masterAudio');
   if (masterAudio) {
     masterAudio.addEventListener('ended', handleClipEnded);

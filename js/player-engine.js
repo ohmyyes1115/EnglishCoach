@@ -46,6 +46,7 @@ let progressRafId = null;
 let watchdogIntervalId = null;
 let lastProgressAdvanceMs = 0;
 let lastObservedAudioTime = 0;
+let hasEverAdvancedPlayback = false;
 let watchdogRetryCount = 0;
 let playbackAttemptId = 0;
 let recoveryInProgress = false;
@@ -339,14 +340,13 @@ function getSpeechSynth() {
 }
 
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
-// gesture, so a silent utterance is handed to speak() on the first tap or key press after the feature
-// is on. That first tap is usually Play. Letting the silent voice actually start took it about 1-2 s
-// (loading the voice), then it took over the audio output: iOS paused the first clip and sent the page
-// a media "pause" command, an audible stop (and, once resumed, a fade-out / fade-in gap).
-// WebKit lifts the restriction inside speak() itself (SpeechSynthesis::speak removes
-// RequireUserGestureForSpeechStartRestriction when it runs during a gesture), so the utterance is
-// cancelled straight away: the permission stays, the voice never starts, the clip is not touched.
-// Should the system still interrupt the clip, absorbSystemPauseFromSpeechPrime resumes it.
+// gesture, so an empty utterance is handed to speak() on the first tap or key press after the feature
+// is on. WebKit lifts RequireUserGestureForSpeechStart at the top of SpeechSynthesis::speak()
+// unconditionally (regardless of utterance text or lang), then cancel() clears the queue immediately.
+// Using an empty string without setting lang = 'zh-TW' avoids spinning up a zh-TW voice / TTS audio
+// buffer in AVSpeechSynthesizer (which on iOS otherwise grabs AVAudioSession and briefly pauses the
+// first clip ~0.5-1 s in). Should the system still interrupt the clip, absorbSystemPauseFromSpeechPrime
+// resumes it in place.
 const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
 let gapSpeechPrime = null; // { atMs, absorbedCount } for the priming call
 let speechPrimePauseLogged = false;
@@ -358,9 +358,8 @@ export function primeGapSpeech() {
   if (!synth) return;
   try {
     if (synth.speaking || synth.pending) return;
-    const utter = new SpeechSynthesisUtterance(' ');
+    const utter = new SpeechSynthesisUtterance('');
     utter.volume = 0;
-    utter.lang = 'zh-TW';
     gapSpeechPrime = { atMs: Date.now(), absorbedCount: 0 };
     synth.speak(utter);
     synth.cancel();
@@ -669,6 +668,7 @@ export function startProgressLoop() {
     if (Math.abs(cur - lastObservedAudioTime) > 0.02) {
       lastObservedAudioTime = cur;
       lastProgressAdvanceMs = Date.now();
+      hasEverAdvancedPlayback = true;
       watchdogRetryCount = 0;
     }
     renderProgressBarAt(cur, totalDur);
@@ -747,7 +747,7 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
 function applySpeedToMasterAudio(audio) {
   if (!audio) return;
   const speed = effectiveSpeed();
-  try { audio.defaultPlaybackRate = speed; } catch (e) {}
+  try { if (audio.defaultPlaybackRate !== speed) audio.defaultPlaybackRate = speed; } catch (e) {}
   try { if (audio.playbackRate !== speed) audio.playbackRate = speed; } catch (e) {}
 }
 
@@ -758,16 +758,19 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
       ignoreMasterPauseUntil = Date.now() + 500;
     }
     try {
-      if (targetOffset > 0.02 || audio.currentTime > 0.02) {
+      if (targetOffset > 0.02 || (audio.readyState >= 1 && audio.currentTime > 0.02)) {
         audio.currentTime = targetOffset;
       }
     } catch (e) {}
     applySpeedToMasterAudio(audio);
     ignoreMasterPlayUntil = Date.now() + 350;
+    lastProgressAdvanceMs = Date.now();
     const playPromise = audio.play();
     if (playPromise && playPromise.then) {
       playPromise.then(() => {
-        if (attemptId === playbackAttemptId) applySpeedToMasterAudio(audio);
+        if (attemptId !== playbackAttemptId) return;
+        applySpeedToMasterAudio(audio);
+        lastProgressAdvanceMs = Date.now();
       }, () => {});
     }
     if (playPromise && playPromise.catch) {
@@ -784,7 +787,11 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
     try { audio.load(); } catch (e) {}
   }
 
-  if (!forceReload && audio.readyState >= 1) {
+  // Starting from 0 needs no seek, so play() can run synchronously inside the user gesture
+  // without waiting for loadedmetadata / a 120ms timer. Only defer when we actually need to
+  // seek into a clip whose metadata is not loaded yet.
+  const needsMetadataForSeek = targetOffset > 0.02 && (forceReload || audio.readyState < 1);
+  if (!needsMetadataForSeek) {
     applySeekAndPlay();
   } else {
     let fired = false;
@@ -835,9 +842,10 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       }
       activeBlobUrl = null;
       loadedAudioDataUri = null;
+      applySpeedToMasterAudio(audio);
       ensureMasterAudioSource(audio, targetUri);
       applySpeedToMasterAudio(audio);
-      playMasterAudioAtOffset(audio, resumeAt, attemptId, true);
+      playMasterAudioAtOffset(audio, resumeAt, attemptId, false);
       startProgressLoop();
     } else if (watchdogRetryCount === 1) {
       // Stage 2: Verified WebAudio fallback (only if AudioContext can actually run)
@@ -891,20 +899,23 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   if (!audio) return;
 
   const targetUri = item.audioDataUri || createToneWavDataUri(item.durationSec || 2.8);
+  applySpeedToMasterAudio(audio);
   const srcChanged = ensureMasterAudioSource(audio, targetUri);
   applySpeedToMasterAudio(audio);
 
   // Only skip load() when resuming mid-sentence or already poised at 0; replaying an ended clip
   // on iOS Safari via currentTime = 0 + play() without load() frequently stalls CoreMedia at 0.00s
   // or delivers a stale pause event after play() has already started.
-  const needsPipelineReset = srcChanged || audio.ended || (targetOffset <= 0.08 && audio.currentTime > 0.05);
-  if (isFastSameSentenceRepeat && !needsPipelineReset && audio.readyState >= 2) {
+  // When srcChanged is true, assigning audio.src already synchronously triggers prepareForLoad(),
+  // so calling audio.load() again would abort and restart the load unnecessarily.
+  const needsReloadSameSrc = !srcChanged && (audio.ended || (targetOffset <= 0.08 && audio.currentTime > 0.05));
+  if (isFastSameSentenceRepeat && !srcChanged && !needsReloadSameSrc && audio.readyState >= 2) {
     playMasterAudioAtOffset(audio, targetOffset, attemptId, false);
     startProgressLoop();
     return;
   }
 
-  playMasterAudioAtOffset(audio, targetOffset, attemptId, needsPipelineReset);
+  playMasterAudioAtOffset(audio, targetOffset, attemptId, needsReloadSameSrc);
   startProgressLoop();
 }
 
@@ -1093,6 +1104,7 @@ export function setupWatchdogTimer() {
     if (Math.abs(liveCur - lastObservedAudioTime) > 0.02) {
       lastObservedAudioTime = liveCur;
       lastProgressAdvanceMs = Date.now();
+      hasEverAdvancedPlayback = true;
       watchdogRetryCount = 0;
       renderProgressBarAt(liveCur, totalDur);
       return;
@@ -1106,8 +1118,12 @@ export function setupWatchdogTimer() {
       return;
     }
 
-    // 4. Trigger progressive recovery when genuinely stalled (including stalled WebAudio)
-    const stallThresholdMs = activeWebAudioSource ? 1500 : 1200;
+    // 4. Trigger progressive recovery when genuinely stalled (including stalled WebAudio).
+    // Give the very first cold start (AVAudioSession + Bluetooth A2DP wake-up) a wider grace
+    // window so the watchdog does not falsely pause and reload the first clip mid-startup.
+    const stallThresholdMs = activeWebAudioSource
+      ? 1500
+      : (!hasEverAdvancedPlayback && liveCur <= 0.02 ? 2500 : 1200);
     if (stalledMs > stallThresholdMs) {
       recoverStalledPlayback(playbackAttemptId, `stalled ${stalledMs}ms at ${liveCur.toFixed(1)}s`);
     }
