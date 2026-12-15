@@ -1131,8 +1131,8 @@ export function setupWatchdogTimer() {
 // before: playback has just moved on to it and the listener wants the one that just ended. Pressed
 // again within PREV_AGAIN_WINDOW_MS of a jump or a restart it goes back too, so "press twice" always
 // reaches the sentence before and repeated presses walk back sentence by sentence.
-const PREV_RESTART_AFTER_SEC = 2.0;
-const PREV_AGAIN_WINDOW_MS = 2000;
+const PREV_RESTART_AFTER_SEC = 4.0;
+const PREV_AGAIN_WINDOW_MS = 4000;
 let lastSentenceJumpMs = 0;
 let heardSentence = { pack: null, index: -1 };
 
@@ -1353,7 +1353,7 @@ if (typeof document !== 'undefined') {
 // key) is about the sentence that was just heard to its end, the listener's hand having arrived a
 // little after playback moved on. Gestures that take a while (hold, then swipe) ask at the moment the
 // finger goes down and pass the answer on, so the time the gesture takes does not count.
-const LEVEL_FEEDBACK_PREV_WITHIN_SEC = 2.0;
+const LEVEL_FEEDBACK_PREV_WITHIN_SEC = 4.0;
 // "Just heard": the gap and the Chinese reading after that sentence fit well inside this
 const LEVEL_FEEDBACK_PREV_HEARD_WITHIN_MS = 30000;
 
