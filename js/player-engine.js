@@ -29,6 +29,7 @@ import {
 
 import {
   getAudioContext,
+  getAudioContextState,
   createToneWavDataUri,
   createSilentWavDataUri,
   dataUriToBlobUrl,
@@ -326,10 +327,13 @@ const ZH_SPEAK_START_TIMEOUT_MS = 2500;
 // The first reading after opening the app also loads the voice (the priming no longer warms it up)
 const ZH_SPEAK_FIRST_START_TIMEOUT_MS = 6000;
 let gapSpeechEverStarted = false;
+let gapSpeechOnStartSupported = false;
+let avoidExplicitChineseVoice = false;
 const ZH_SPEAK_PAUSE_AFTER_MS = 250;
-let gapSpeech = null; // { pollId, utter } while the built-in voice is reading a translation
+let gapSpeech = null; // { pollId, utter, finish, logStopDiag } while the built-in voice is reading a translation
 let gapSpeechPrimed = false;
-let gapSpeechFailureLogged = false;
+let gapSpeechDiagCount = 0;
+let gapSpeechFailureLogCount = 0;
 
 function getSpeechSynth() {
   try {
@@ -341,12 +345,14 @@ function getSpeechSynth() {
 }
 
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
-// gesture, so a silent space utterance in zh-TW is handed to speak() and cancelled straight away
-// on the first tap or key press after the feature is on. Note: passing an empty string '' instead
-// of ' ' can wedge iOS AVSpeechSynthesizer so subsequent Chinese readings never start.
-// Should the system still interrupt the first clip, absorbSystemPauseFromSpeechPrime resumes it.
+// gesture. WebKit removes RequireUserGestureForSpeechStart unconditionally at the top of
+// SpeechSynthesis::speak() regardless of text or lang, so an empty utterance unlocks timer-driven
+// speech without spinning up a zh-TW voice or interrupting the first English clip. We avoid calling
+// cancel() on the very next line (which can race speak()+cancel() in UIProcess); speakChineseThen()
+// always cancels cleanly before starting the real Chinese reading.
 const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
-let gapSpeechPrime = null; // { atMs, absorbedCount } for the priming call
+let gapSpeechPrime = null; // { atMs, absorbedCount, utter, isEmptyPrime } for the priming call
+let gapSpeechPrimeInfo = null; // { atMs, events } for diagnostic log
 let speechPrimePauseLogged = false;
 
 export function primeGapSpeech() {
@@ -356,22 +362,64 @@ export function primeGapSpeech() {
   if (!synth) return;
   try {
     if (synth.speaking || synth.pending) return;
-    const utter = new SpeechSynthesisUtterance(' ');
+    const utter = new SpeechSynthesisUtterance('');
     utter.volume = 0;
-    utter.lang = 'zh-TW';
-    gapSpeechPrime = { atMs: Date.now(), absorbedCount: 0 };
+    const info = { atMs: Date.now(), events: [] };
+    utter.onstart = () => info.events.push(`start@${Date.now() - info.atMs}ms`);
+    utter.onend = () => info.events.push(`end@${Date.now() - info.atMs}ms`);
+    utter.onerror = (ev) => info.events.push(`err(${ev?.error || '?'})@${Date.now() - info.atMs}ms`);
+    gapSpeechPrimeInfo = info;
+    gapSpeechPrime = { atMs: info.atMs, absorbedCount: 0, utter, isEmptyPrime: true };
     synth.speak(utter);
-    synth.cancel();
     gapSpeechPrimed = true;
   } catch (e) {}
 }
 
-function pickChineseVoice(synth) {
+function sanitizeTextForSpeech(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  // iOS 26/27 AVSpeechSynthesizer can silently hang and wedge subsequent speech on CJK text
+  // containing XML-like angle brackets (<...>), ampersands, emoji, or control characters.
+  let cleaned = raw
+    .replace(/[\u0000-\u001F\u007F\u200B-\u200D\uFEFF]/g, ' ')
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞')
+    .replace(/&/g, ' 和 ');
+  try {
+    cleaned = cleaned.replace(/\p{Extended_Pictographic}/gu, ' ');
+  } catch (e) {}
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned || raw;
+}
+
+function listTaiwanVoices(synth) {
   let voices = [];
   try { voices = synth.getVoices() || []; } catch (e) {}
   const taiwan = voices.filter((v) => String(v?.lang || '').replace('_', '-').toLowerCase() === 'zh-tw');
+  return { allCount: voices.length, taiwan };
+}
+
+function pickChineseVoice(synth, { allowExplicit = true } = {}) {
+  const { allCount, taiwan } = listTaiwanVoices(synth);
+  if (!allowExplicit) {
+    return { voice: null, allCount, taiwanCount: taiwan.length };
+  }
   // Higher-quality voices downloaded in the phone's settings carry a quality word in their name
-  return taiwan.find((v) => /premium|enhanced|優化|高音質/i.test(v.name || '')) || taiwan[0] || null;
+  const voice = taiwan.find((v) => /premium|enhanced|優化|高音質/i.test(v.name || '')) || taiwan[0] || null;
+  return { voice, allCount, taiwanCount: taiwan.length };
+}
+
+function describeSpeechAudioEnv() {
+  const parts = [];
+  try {
+    if (navigator.audioSession) {
+      parts.push(`as=${navigator.audioSession.type || '?'}/${navigator.audioSession.state || '?'}`);
+    }
+  } catch (e) {}
+  try {
+    parts.push(`ctx=${getAudioContextState()}`);
+  } catch (e) {}
+  return parts.join(' ');
 }
 
 function chineseToSpeakAfterGap(item) {
@@ -389,6 +437,7 @@ function stopGapSpeech() {
   if (!session) return;
   gapSpeech = null;
   clearInterval(session.pollId);
+  try { session.logStopDiag?.(); } catch (e) {}
   try { getSpeechSynth()?.cancel(); } catch (e) {}
   flushPendingCueTone({ retryOnBlocked: true });
 }
@@ -401,71 +450,210 @@ function speakChineseThen(text, onDone) {
     onDone();
     return;
   }
+  const spokenText = sanitizeTextForSpeech(text);
+  if (!spokenText) {
+    onDone();
+    return;
+  }
   stopGapSpeech();
 
-  const session = { pollId: null, utter: null, finish: null };
-  const startedAtMs = Date.now();
+  const session = { pollId: null, utter: null, finish: null, logStopDiag: null };
   // Generous ceiling for a voice that reports neither an end nor an error
-  const maxMs = Math.min(30000, 4000 + text.length * 450);
-  let started = false;
+  const maxMs = Math.min(30000, 4000 + spokenText.length * 450);
+  const sanitized = spokenText !== String(text || '').trim();
+  const logThisSession = gapSpeechDiagCount < 3;
+  gapSpeechDiagCount++;
 
-  const finish = (failureNote = '') => {
+  let attemptIndex = 0;
+  let startedAtMs = Date.now();
+  let onStartAtMs = -1;
+  let onEndFired = false;
+  let seenBusy = false;
+  let lastError = '';
+  let currentVoiceLabel = '系統預設(zh-TW)';
+  let usedExplicitVoice = false;
+
+  const formatAttemptDiag = () => {
+    const elapsedMs = Date.now() - startedAtMs;
+    let sFlags = '?';
+    try {
+      sFlags = `spk=${synth.speaking ? 1 : 0} pnd=${synth.pending ? 1 : 0} pau=${synth.paused ? 1 : 0}`;
+    } catch (e) {}
+    const primeDesc = gapSpeechPrimeInfo
+      ? (gapSpeechPrimeInfo.events.length ? gapSpeechPrimeInfo.events.join(',') : '無事件')
+      : '未預熱';
+    return `${elapsedMs}ms｜#` + (state.currentIndex + 1)
+      + `｜字數=${spokenText.length}${sanitized ? '(已清符號)' : ''}`
+      + `｜語音=${currentVoiceLabel}`
+      + `｜onstart=${onStartAtMs >= 0 ? `${onStartAtMs}ms` : '無'}`
+      + `｜onend=${onEndFired ? '有' : '無'}`
+      + `${lastError ? `｜err=${lastError}` : ''}`
+      + `｜${sFlags}｜prime=${primeDesc}｜${describeSpeechAudioEnv()}`;
+  };
+
+  session.logStopDiag = () => {
+    if (!logThisSession || typeof window.logDiag !== 'function') return;
+    window.logDiag('INFO', `留白後唸中文：提前停止｜${formatAttemptDiag()}`);
+  };
+
+  const finish = (failureNote = '', outcomeLabel = '') => {
     if (gapSpeech !== session) return;
     gapSpeech = null;
     clearInterval(session.pollId);
     if (failureNote) {
-      if (!started) gapSpeechPrimed = false;
+      if (!seenBusy && onStartAtMs < 0) gapSpeechPrimed = false;
       try { synth.cancel(); } catch (e) {}
-      if (!gapSpeechFailureLogged && typeof window.logDiag === 'function') {
-        gapSpeechFailureLogged = true;
-        window.logDiag('WARN', `留白後唸中文：${failureNote}`);
+      if (gapSpeechFailureLogCount < 5 && typeof window.logDiag === 'function') {
+        gapSpeechFailureLogCount++;
+        window.logDiag('WARN', `留白後唸中文：${failureNote}｜${formatAttemptDiag()}`);
       }
+    } else if (logThisSession && typeof window.logDiag === 'function') {
+      window.logDiag('INFO', `留白後唸中文：${outcomeLabel || '完成'}｜${formatAttemptDiag()}`);
     }
     flushPendingCueTone({ retryOnBlocked: true });
     onDone();
   };
   session.finish = finish;
 
-  gapSpeech = session;
-  try {
-    // Only cancel if something is actually speaking/pending; an unnecessary cancel() right before
-    // speak() can race on Safari/WebKit and clear out the new utterance (WebKit bug 191745).
-    if (synth.speaking || synth.pending) synth.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    const voice = pickChineseVoice(synth);
-    if (voice) utter.voice = voice;
-    utter.lang = 'zh-TW';
-    utter.rate = 1.0;
-    utter.onstart = () => { started = true; };
-    utter.onend = () => finish();
-    utter.onerror = (ev) => {
-      // Cut short by another speech request (word pronunciation, read-aloud button): not a failure
-      const reason = String(ev?.error || '');
-      finish(reason === 'interrupted' || reason === 'canceled' ? '' : `內建語音回報錯誤（${reason || '未知'}），已略過這一句的中文`);
-    };
-    session.utter = utter; // Safari can drop the end event of an utterance nothing else refers to
-    synth.speak(utter);
-  } catch (e) {
-    finish(`內建語音無法啟動（${e?.name || 'error'}），已略過這一句的中文`);
-    return;
-  }
+  const retryWithoutVoice = (reason) => {
+    if (gapSpeech !== session || attemptIndex > 0) return;
+    clearInterval(session.pollId);
+    session.pollId = null;
+    if (gapSpeechFailureLogCount < 5 && typeof window.logDiag === 'function') {
+      gapSpeechFailureLogCount++;
+      window.logDiag('WARN', `留白後唸中文：指定語音無回應（${reason}），改用系統預設 zh-TW 重試｜${formatAttemptDiag()}`);
+    }
+    attemptIndex = 1;
+    startAttempt(false);
+  };
 
-  // The end event is not always delivered on iOS, so the voice's own state is watched as well
-  session.pollId = setInterval(() => {
-    if (gapSpeech !== session) {
-      clearInterval(session.pollId);
+  const startAttempt = (allowExplicitVoice) => {
+    if (gapSpeech !== session) return;
+    clearInterval(session.pollId);
+    session.pollId = null;
+    // Detach any previous attempt's utterance before synth.cancel(), because WebKit's
+    // SpeechSynthesis::cancel() synchronously dispatches onerror('canceled') on it.
+    session.utter = null;
+    startedAtMs = Date.now();
+    onStartAtMs = -1;
+    onEndFired = false;
+    seenBusy = false;
+    lastError = '';
+    session.systemPauseAbsorbed = false;
+
+    let voiceInfo;
+    try {
+      voiceInfo = pickChineseVoice(synth, { allowExplicit: allowExplicitVoice });
+    } catch (e) {
+      voiceInfo = { voice: null, allCount: 0, taiwanCount: 0 };
+    }
+    const { voice, allCount, taiwanCount } = voiceInfo;
+    usedExplicitVoice = Boolean(voice);
+    currentVoiceLabel = voice ? `${voice.name}(${voice.lang})` : '系統預設(zh-TW)';
+
+    let utter;
+    try {
+      // Unconditionally flush any paused or lingering UIProcess utterance (including the silent
+      // priming call) before speaking the translation.
+      if (synth.paused) {
+        try { synth.resume(); } catch (e) {}
+      }
+      synth.cancel();
+      utter = new SpeechSynthesisUtterance(spokenText);
+      if (voice) utter.voice = voice;
+      utter.lang = 'zh-TW';
+      utter.rate = 1.0;
+      utter.pitch = 1.0;
+      utter.volume = 1.0;
+      utter.onstart = () => {
+        if (gapSpeech !== session || session.utter !== utter) return;
+        onStartAtMs = Date.now() - startedAtMs;
+        gapSpeechEverStarted = true;
+        gapSpeechOnStartSupported = true;
+        if (attemptIndex > 0 && !usedExplicitVoice) {
+          avoidExplicitChineseVoice = true;
+        }
+      };
+      utter.onend = () => {
+        if (gapSpeech !== session || session.utter !== utter) return;
+        onEndFired = true;
+        if (attemptIndex > 0 && !usedExplicitVoice) {
+          avoidExplicitChineseVoice = true;
+        }
+        finish('', 'onend完成');
+      };
+      utter.onerror = (ev) => {
+        if (gapSpeech !== session || session.utter !== utter) return;
+        const reason = String(ev?.error || '');
+        lastError = reason || '未知';
+        // Cut short by another speech request (word pronunciation, read-aloud button): not a failure
+        if (reason === 'interrupted' || reason === 'canceled') {
+          finish('', `中斷(${reason})`);
+          return;
+        }
+        if (usedExplicitVoice && attemptIndex === 0) {
+          retryWithoutVoice(`語音錯誤(${lastError})`);
+          return;
+        }
+        finish(`內建語音回報錯誤（${lastError}），已略過這一句的中文`);
+      };
+      session.utter = utter; // Safari can drop the end event of an utterance nothing else refers to
+      if ((logThisSession || attemptIndex > 0) && typeof window.logDiag === 'function') {
+        window.logDiag('INFO', `留白後唸中文：送出${attemptIndex > 0 ? '(預設語音重試)' : ''}｜zh-TW=${taiwanCount}/${allCount}｜${formatAttemptDiag()}`);
+      }
+      synth.speak(utter);
+    } catch (e) {
+      finish(`內建語音無法啟動（${e?.name || 'error'}），已略過這一句的中文`);
       return;
     }
-    const elapsedMs = Date.now() - startedAtMs;
-    let busy = false;
-    try { busy = Boolean(synth.speaking || synth.pending); } catch (e) {}
-    if (busy) started = true;
-    if (started) gapSpeechEverStarted = true;
-    const startTimeoutMs = gapSpeechEverStarted ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
-    if (started && !busy) finish();
-    else if (!started && elapsedMs > startTimeoutMs) finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
-    else if (elapsedMs > maxMs) finish('內建語音唸太久沒有結束，已中止這一句的中文');
-  }, ZH_SPEAK_POLL_MS);
+
+    if (gapSpeech !== session || session.utter !== utter) return;
+
+    // The end event is not always delivered on iOS, so the voice's own state is watched as well.
+    // On WebKit, synth.speaking turns true synchronously inside speak() even if AVSpeechSynthesizer
+    // silently hangs without firing onstart, so we watch onstart separately from speaking/pending.
+    session.pollId = setInterval(() => {
+      if (gapSpeech !== session || session.utter !== utter) {
+        clearInterval(session.pollId);
+        return;
+      }
+      const elapsedMs = Date.now() - startedAtMs;
+      let busy = false;
+      try { busy = Boolean(synth.speaking || synth.pending); } catch (e) {}
+      if (busy) seenBusy = true;
+      const started = onStartAtMs >= 0 || seenBusy;
+      if (started) gapSpeechEverStarted = true;
+      const startTimeoutMs = gapSpeechEverStarted ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
+      const noOnStartLimitMs = gapSpeechOnStartSupported ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
+      if (started && !busy) {
+        if (attemptIndex > 0 && !usedExplicitVoice) {
+          avoidExplicitChineseVoice = true;
+        }
+        finish('', '狀態結束');
+      } else if (!started && elapsedMs > startTimeoutMs) {
+        if (usedExplicitVoice && attemptIndex === 0) {
+          retryWithoutVoice('未進入播放狀態');
+        } else {
+          finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
+        }
+      } else if (onStartAtMs < 0 && elapsedMs > noOnStartLimitMs) {
+        if (usedExplicitVoice && attemptIndex === 0) {
+          retryWithoutVoice('未觸發 onstart');
+        } else {
+          finish('內建語音沒有實際開口，已中止這一句的中文');
+        }
+      } else if (elapsedMs > maxMs) {
+        if (usedExplicitVoice && attemptIndex === 0) {
+          retryWithoutVoice('逾時未結束');
+        } else {
+          finish('內建語音唸太久沒有結束，已中止這一句的中文');
+        }
+      }
+    }, ZH_SPEAK_POLL_MS);
+  };
+
+  gapSpeech = session;
+  startAttempt(!avoidExplicitChineseVoice);
 }
 
 // iOS sends the page a media "pause" command the moment the built-in voice starts speaking (seen on an
@@ -515,6 +703,9 @@ function absorbSystemPauseFromSpeechPrime(action) {
 function resumeClipAfterSpeechPrime(attemptId) {
   const audio = document.getElementById('masterAudio');
   const synth = getSpeechSynth();
+  if (gapSpeechPrime?.isEmptyPrime) {
+    try { synth?.cancel(); } catch (e) {}
+  }
   const startedMs = Date.now();
   const tick = () => {
     if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap || activeWebAudioSource) return;

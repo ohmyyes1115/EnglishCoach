@@ -963,14 +963,6 @@ function buildDiagReportText() {
 // APPLICATION INITIALIZATION
 // ==========================================
 async function initApplication() {
-  // Set playback category override before the first Play tap so iOS Safari does not switch
-  // audio session categories mid-startup (setting the override does not activate the session).
-  try {
-    if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
-      navigator.audioSession.type = 'playback';
-    }
-  } catch (e) {}
-
   registerPlayerCallbacks({
     onRenderMainStage: renderMainStage,
     onUpdatePlayPauseUI: updatePlayPauseUI

@@ -41,6 +41,10 @@ export function getAudioContext() {
   return sharedAudioCtx;
 }
 
+export function getAudioContextState() {
+  return sharedAudioCtx ? String(sharedAudioCtx.state || '') : 'none';
+}
+
 export function createToneWavDataUri(durationSec = 2.8, freqHz = 440, gain = 0.06) {
   const sampleRate = 8000;
   const numSamples = Math.max(800, Math.floor(sampleRate * durationSec));
