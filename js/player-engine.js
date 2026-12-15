@@ -35,6 +35,7 @@ import {
   decodeWavDataUriToPCM,
   unlockiOSAudioAndSpeechSynchronously,
   playCueTone,
+  flushPendingCueTone,
   joinSentenceClips,
 } from './audio-processor.js';
 
@@ -391,6 +392,7 @@ function stopGapSpeech() {
   gapSpeech = null;
   clearInterval(session.pollId);
   try { getSpeechSynth()?.cancel(); } catch (e) {}
+  flushPendingCueTone({ retryOnBlocked: true });
 }
 
 // Calls onDone exactly once: when the voice finishes, fails, or never starts. Not called when the
@@ -420,6 +422,7 @@ function speakChineseThen(text, onDone) {
         window.logDiag('WARN', `留白後唸中文：${failureNote}`);
       }
     }
+    flushPendingCueTone({ retryOnBlocked: true });
     onDone();
   };
   session.finish = finish;
@@ -771,6 +774,7 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
         if (attemptId !== playbackAttemptId) return;
         applySpeedToMasterAudio(audio);
         lastProgressAdvanceMs = Date.now();
+        flushPendingCueTone();
       }, () => {});
     }
     if (playPromise && playPromise.catch) {

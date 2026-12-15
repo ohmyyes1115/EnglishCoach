@@ -14,17 +14,29 @@ import {
 } from './state-storage.js';
 
 let sharedAudioCtx = null;
+let audioCtxUnlocked = false;
 
 // ==========================================
 // AUDIO CONTEXT & WAV / PCM UTILITIES
 // ==========================================
 export function getAudioContext() {
+  if (sharedAudioCtx && sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = null;
+    audioCtxUnlocked = false;
+  }
   if (!sharedAudioCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (AudioCtx) sharedAudioCtx = new AudioCtx();
+    if (AudioCtx) {
+      sharedAudioCtx = new AudioCtx();
+      try {
+        sharedAudioCtx.addEventListener?.('statechange', handleAudioContextStateChange);
+      } catch (e) {}
+    }
   }
-  if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
-    sharedAudioCtx.resume().catch(() => {});
+  // On iOS Safari, speechSynthesis (AVSpeechSynthesizer) puts AudioContext into 'interrupted'
+  // rather than 'suspended', so resume any non-running state.
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'running') {
+    try { sharedAudioCtx.resume().catch(() => {}); } catch (e) {}
   }
   return sharedAudioCtx;
 }
@@ -309,8 +321,6 @@ export function dataUriToBlobUrl(dataUri) {
   }
 }
 
-let audioCtxUnlocked = false;
-
 export function unlockiOSAudioAndSpeechSynchronously() {
   try {
     if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
@@ -319,7 +329,7 @@ export function unlockiOSAudioAndSpeechSynchronously() {
   } catch (e) {}
   try {
     const ctx = getAudioContext();
-    if (ctx && (!audioCtxUnlocked || ctx.state !== 'running')) {
+    if (ctx && !audioCtxUnlocked) {
       audioCtxUnlocked = true;
       const buf = ctx.createBuffer(1, 1, 22050);
       const src = ctx.createBufferSource();
@@ -373,8 +383,136 @@ const CUE_TONES = {
 const CUE_NOTE_SEC = 0.11;
 const CUE_NOTE_STEP_SEC = 0.14;
 const CUE_TONE_GAIN = 0.25;
+const CUE_PENDING_MAX_AGE_MS = 8000;
+const CUE_CLOCK_CHECK_MS = 80;
+
+let pendingCueTone = null; // { kind, notes, queuedAtMs, retryCount }
+let cueFlushRetryTimerId = null;
+let activeCueRunId = 0;
+
+function clearPendingCueRetryTimer() {
+  if (cueFlushRetryTimerId) {
+    clearTimeout(cueFlushRetryTimerId);
+    cueFlushRetryTimerId = null;
+  }
+}
+
+function resumeContextForPendingCue(ctx) {
+  if (!ctx || ctx.state === 'closed') return;
+  try {
+    const p = ctx.resume();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (ctx === sharedAudioCtx && ctx.state === 'running') {
+          flushPendingCueTone();
+        }
+      }).catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function handleAudioContextStateChange() {
+  const ctx = sharedAudioCtx;
+  if (!ctx || !pendingCueTone) return;
+  if (Date.now() - pendingCueTone.queuedAtMs > CUE_PENDING_MAX_AGE_MS) {
+    pendingCueTone = null;
+    clearPendingCueRetryTimer();
+    return;
+  }
+  if (ctx.state === 'running') {
+    flushPendingCueTone();
+  } else if (ctx.state === 'suspended') {
+    // When iOS ends an AVAudioSession interruption with MayResume::No, WebKit moves
+    // AudioContext from 'interrupted' -> 'suspended' instead of 'running'.
+    resumeContextForPendingCue(ctx);
+  }
+}
+
+function scheduleCueToneNotes(ctx, entry) {
+  const runId = ++activeCueRunId;
+  const tBefore = Number(ctx.currentTime) || 0;
+  const startAt = tBefore + 0.02;
+  const gains = [];
+  entry.notes.forEach((freqHz, i) => {
+    const t = startAt + i * CUE_NOTE_STEP_SEC;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.value = freqHz;
+    // Short fade in and out, otherwise each note starts and ends with a click
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(CUE_TONE_GAIN, t + 0.01);
+    g.gain.setValueAtTime(CUE_TONE_GAIN, t + CUE_NOTE_SEC - 0.03);
+    g.gain.linearRampToValueAtTime(0.0001, t + CUE_NOTE_SEC);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + CUE_NOTE_SEC + 0.02);
+    gains.push(g);
+  });
+
+  // Guard against iOS Safari silently freezing AudioContext.currentTime while AVSpeechSynthesizer
+  // holds the hardware render unit despite ctx.state still reporting 'running'.
+  if ((entry.retryCount || 0) < 1) {
+    const timer = setTimeout(() => {
+      if (runId !== activeCueRunId || ctx !== sharedAudioCtx) return;
+      const curTime = Number(ctx.currentTime) || 0;
+      if (ctx.state === 'running' && curTime > tBefore + 0.005) return;
+      // Clock did not advance: disconnect the unrendered nodes so they cannot double-play later,
+      // then queue once to flush when speech / interruption ends.
+      gains.forEach((g) => { try { g.disconnect(); } catch (e) {} });
+      if (!pendingCueTone) {
+        pendingCueTone = {
+          kind: entry.kind,
+          notes: entry.notes,
+          queuedAtMs: entry.queuedAtMs,
+          retryCount: (entry.retryCount || 0) + 1
+        };
+      }
+      if (ctx.state !== 'running') {
+        resumeContextForPendingCue(ctx);
+      }
+    }, CUE_CLOCK_CHECK_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+}
+
+export function flushPendingCueTone({ retryOnBlocked = false } = {}) {
+  if (!pendingCueTone) {
+    clearPendingCueRetryTimer();
+    return false;
+  }
+  if (Date.now() - pendingCueTone.queuedAtMs > CUE_PENDING_MAX_AGE_MS) {
+    pendingCueTone = null;
+    clearPendingCueRetryTimer();
+    return false;
+  }
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return false;
+    if (ctx.state === 'running') {
+      const queued = pendingCueTone;
+      pendingCueTone = null;
+      clearPendingCueRetryTimer();
+      scheduleCueToneNotes(ctx, queued);
+      return true;
+    }
+    resumeContextForPendingCue(ctx);
+    if (retryOnBlocked && !cueFlushRetryTimerId) {
+      cueFlushRetryTimerId = setTimeout(() => {
+        cueFlushRetryTimerId = null;
+        flushPendingCueTone({ retryOnBlocked: false });
+      }, 150);
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
 
 // Plays through the shared AudioContext, so it mixes over the sentence audio without pausing it.
+// On iOS Safari, built-in speechSynthesis puts AudioContext into 'interrupted': instead of dropping
+// notes into a halted context, we resume and play as soon as the context returns to 'running'.
 // Returns false when the tone could not be scheduled (unknown cue, no WebAudio).
 export function playCueTone(kind) {
   const notes = CUE_TONES[kind];
@@ -382,23 +520,17 @@ export function playCueTone(kind) {
   try {
     const ctx = getAudioContext();
     if (!ctx) return false;
-    const startAt = ctx.currentTime + 0.02;
-    notes.forEach((freqHz, i) => {
-      const t = startAt + i * CUE_NOTE_STEP_SEC;
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.value = freqHz;
-      // Short fade in and out, otherwise each note starts and ends with a click
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(CUE_TONE_GAIN, t + 0.01);
-      g.gain.setValueAtTime(CUE_TONE_GAIN, t + CUE_NOTE_SEC - 0.03);
-      g.gain.linearRampToValueAtTime(0.0001, t + CUE_NOTE_SEC);
-      osc.connect(g);
-      g.connect(ctx.destination);
-      osc.start(t);
-      osc.stop(t + CUE_NOTE_SEC + 0.02);
-    });
+    const entry = { kind, notes, queuedAtMs: Date.now(), retryCount: 0 };
+    if (ctx.state === 'running') {
+      pendingCueTone = null;
+      clearPendingCueRetryTimer();
+      scheduleCueToneNotes(ctx, entry);
+      return true;
+    }
+    activeCueRunId++;
+    pendingCueTone = entry;
+    clearPendingCueRetryTimer();
+    resumeContextForPendingCue(ctx);
     return true;
   } catch (e) {
     return false;
