@@ -341,13 +341,10 @@ function getSpeechSynth() {
 }
 
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
-// gesture, so an empty utterance is handed to speak() on the first tap or key press after the feature
-// is on. WebKit lifts RequireUserGestureForSpeechStart at the top of SpeechSynthesis::speak()
-// unconditionally (regardless of utterance text or lang), then cancel() clears the queue immediately.
-// Using an empty string without setting lang = 'zh-TW' avoids spinning up a zh-TW voice / TTS audio
-// buffer in AVSpeechSynthesizer (which on iOS otherwise grabs AVAudioSession and briefly pauses the
-// first clip ~0.5-1 s in). Should the system still interrupt the clip, absorbSystemPauseFromSpeechPrime
-// resumes it in place.
+// gesture, so a silent space utterance in zh-TW is handed to speak() and cancelled straight away
+// on the first tap or key press after the feature is on. Note: passing an empty string '' instead
+// of ' ' can wedge iOS AVSpeechSynthesizer so subsequent Chinese readings never start.
+// Should the system still interrupt the first clip, absorbSystemPauseFromSpeechPrime resumes it.
 const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
 let gapSpeechPrime = null; // { atMs, absorbedCount } for the priming call
 let speechPrimePauseLogged = false;
@@ -359,8 +356,9 @@ export function primeGapSpeech() {
   if (!synth) return;
   try {
     if (synth.speaking || synth.pending) return;
-    const utter = new SpeechSynthesisUtterance('');
+    const utter = new SpeechSynthesisUtterance(' ');
     utter.volume = 0;
+    utter.lang = 'zh-TW';
     gapSpeechPrime = { atMs: Date.now(), absorbedCount: 0 };
     synth.speak(utter);
     synth.cancel();
@@ -416,6 +414,7 @@ function speakChineseThen(text, onDone) {
     gapSpeech = null;
     clearInterval(session.pollId);
     if (failureNote) {
+      if (!started) gapSpeechPrimed = false;
       try { synth.cancel(); } catch (e) {}
       if (!gapSpeechFailureLogged && typeof window.logDiag === 'function') {
         gapSpeechFailureLogged = true;
@@ -429,7 +428,9 @@ function speakChineseThen(text, onDone) {
 
   gapSpeech = session;
   try {
-    synth.cancel();
+    // Only cancel if something is actually speaking/pending; an unnecessary cancel() right before
+    // speak() can race on Safari/WebKit and clear out the new utterance (WebKit bug 191745).
+    if (synth.speaking || synth.pending) synth.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     const voice = pickChineseVoice(synth);
     if (voice) utter.voice = voice;

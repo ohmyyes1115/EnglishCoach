@@ -1676,14 +1676,6 @@ function bindLandscapeDrivingView() {
 // EVENT BINDINGS & MODAL CONTROLLERS
 // ==========================================
 function bindAllEvents() {
-  // Prime built-in speech permission on any user gesture before Play (e.g., picking a pack or
-  // adjusting settings) so AVSpeechSynthesizer never needs to initialize alongside the first clip.
-  const primeSpeechBeforePlay = () => {
-    if (!state.isPlaying) primeGapSpeech();
-  };
-  document.addEventListener('click', primeSpeechBeforePlay, { capture: true, passive: true });
-  document.addEventListener('keydown', primeSpeechBeforePlay, { capture: true, passive: true });
-
   const masterAudio = document.getElementById('masterAudio');
   if (masterAudio) {
     masterAudio.addEventListener('ended', handleClipEnded);
