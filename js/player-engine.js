@@ -37,6 +37,7 @@ import {
   unlockiOSAudioAndSpeechSynchronously,
   playCueTone,
   flushPendingCueTone,
+  setCueToneObserver,
   joinSentenceClips,
 } from './audio-processor.js';
 
@@ -330,7 +331,16 @@ let gapSpeechEverStarted = false;
 let gapSpeechOnStartSupported = false;
 let avoidExplicitChineseVoice = false;
 const ZH_SPEAK_PAUSE_AFTER_MS = 250;
-let gapSpeech = null; // { pollId, utter, finish, logStopDiag } while the built-in voice is reading a translation
+// A cue tone asked for during the reading (level feedback, a mark...): on the iPhone the built-in voice
+// holds the audio output and the AudioContext is not running, so the two cannot sound together. Playing
+// the tone took the output away, the voice faded out and stayed silent until the reading's time limit
+// (reported 2026-12-16). Now the reading is cancelled for the tone and read again from its start when
+// the tone is done. Where the context keeps running during the reading (desktop), both simply sound.
+const ZH_SPEAK_AFTER_CUE_MS = 150;
+// When the tone never reports its end (dropped, context would not resume)
+const ZH_SPEAK_CUE_HOLD_MAX_MS = 2500;
+let gapSpeechCueHoldLogged = false;
+let gapSpeech = null; // { pollId, utter, finish, logStopDiag, holdForCue, cueDone, cueTimerId } while the built-in voice is reading a translation
 let gapSpeechPrimed = false;
 let gapSpeechDiagCount = 0;
 let gapSpeechFailureLogCount = 0;
@@ -509,11 +519,19 @@ function chineseToSpeakAfterGap(item) {
   return String(item?.zh || '').trim();
 }
 
+setCueToneObserver({
+  onRequest: () => {
+    if (gapSpeech && getAudioContextState() !== 'running') gapSpeech.holdForCue?.();
+  },
+  onDone: () => gapSpeech?.cueDone?.()
+});
+
 function stopGapSpeech() {
   const session = gapSpeech;
   if (!session) return;
   gapSpeech = null;
   clearInterval(session.pollId);
+  clearTimeout(session.cueTimerId);
   try { session.logStopDiag?.(); } catch (e) {}
   try { getSpeechSynth()?.cancel(); } catch (e) {}
   flushPendingCueTone({ retryOnBlocked: true });
@@ -534,7 +552,7 @@ function speakChineseThen(text, onDone) {
   }
   stopGapSpeech();
 
-  const session = { pollId: null, utter: null, finish: null, logStopDiag: null };
+  const session = { pollId: null, utter: null, finish: null, logStopDiag: null, holdForCue: null, cueDone: null, cueTimerId: null, heldForCue: false };
   // Generous ceiling for a voice that reports neither an end nor an error
   const maxMs = Math.min(30000, 4000 + spokenText.length * 450);
   const sanitized = spokenText !== String(text || '').trim();
@@ -577,6 +595,7 @@ function speakChineseThen(text, onDone) {
     if (gapSpeech !== session) return;
     gapSpeech = null;
     clearInterval(session.pollId);
+    clearTimeout(session.cueTimerId);
     if (failureNote) {
       if (!seenBusy && onStartAtMs < 0) gapSpeechPrimed = false;
       try { synth.cancel(); } catch (e) {}
@@ -726,6 +745,36 @@ function speakChineseThen(text, onDone) {
         }
       }
     }, ZH_SPEAK_POLL_MS);
+  };
+
+  // See ZH_SPEAK_AFTER_CUE_MS: the reading makes way for a cue tone and starts again after it
+  const readAgainAfterCue = () => {
+    session.cueTimerId = null;
+    session.heldForCue = false;
+    if (gapSpeech !== session) return;
+    startAttempt(!avoidExplicitChineseVoice);
+  };
+  session.holdForCue = () => {
+    if (gapSpeech !== session) return;
+    clearInterval(session.pollId);
+    session.pollId = null;
+    // Detached first: cancel() reports an error on the utterance, which must not end the reading
+    session.utter = null;
+    session.heldForCue = true;
+    // The voice starting again makes iOS send its own media "pause" once more
+    session.systemPauseAbsorbed = false;
+    if (!gapSpeechCueHoldLogged && typeof window.logDiag === 'function') {
+      gapSpeechCueHoldLogged = true;
+      window.logDiag('INFO', `留白後唸中文：唸到一半要播提示音，先停下中文，提示音後從頭再唸｜${formatAttemptDiag()}`);
+    }
+    try { synth.cancel(); } catch (e) {}
+    clearTimeout(session.cueTimerId);
+    session.cueTimerId = setTimeout(readAgainAfterCue, ZH_SPEAK_CUE_HOLD_MAX_MS);
+  };
+  session.cueDone = () => {
+    if (gapSpeech !== session || !session.heldForCue) return;
+    clearTimeout(session.cueTimerId);
+    session.cueTimerId = setTimeout(readAgainAfterCue, ZH_SPEAK_AFTER_CUE_MS);
   };
 
   gapSpeech = session;

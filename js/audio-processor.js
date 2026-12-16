@@ -34,11 +34,25 @@ export function getAudioContext() {
     }
   }
   // On iOS Safari, speechSynthesis (AVSpeechSynthesizer) puts AudioContext into 'interrupted'
-  // rather than 'suspended', so resume any non-running state.
+  // rather than 'suspended', so resume any non-running state. Not while the built-in voice is
+  // speaking: resuming then takes the audio output away from it, the voice fades out and never comes
+  // back (seen on the iPhone, 2026-12-16: any button pressed during the Chinese reading). A cue tone
+  // that has to sound during a reading resumes the context itself, see playCueTone.
   if (sharedAudioCtx && sharedAudioCtx.state !== 'running') {
-    try { sharedAudioCtx.resume().catch(() => {}); } catch (e) {}
+    if (sharedAudioCtx.state === 'suspended' || !builtInVoiceBusy()) {
+      try { sharedAudioCtx.resume().catch(() => {}); } catch (e) {}
+    }
   }
   return sharedAudioCtx;
+}
+
+function builtInVoiceBusy() {
+  try {
+    const synth = window.speechSynthesis;
+    return Boolean(synth && (synth.speaking || synth.pending));
+  } catch (e) {
+    return false;
+  }
 }
 
 export function getAudioContextState() {
@@ -390,6 +404,16 @@ const CUE_TONE_GAIN = 0.25;
 const CUE_PENDING_MAX_AGE_MS = 8000;
 const CUE_CLOCK_CHECK_MS = 80;
 
+// Told about every cue tone: onRequest(kind) before the tone touches the AudioContext, onDone(kind)
+// when its last note has sounded. The player uses it to stop the Chinese reading for the tone and
+// read it again afterwards (the built-in voice and the tone cannot sound together on iOS).
+let cueToneObserver = null;
+let cueDoneTimerId = null;
+
+export function setCueToneObserver(observer) {
+  cueToneObserver = observer || null;
+}
+
 let pendingCueTone = null; // { kind, notes, queuedAtMs, retryCount }
 let cueFlushRetryTimerId = null;
 let activeCueRunId = 0;
@@ -455,6 +479,13 @@ function scheduleCueToneNotes(ctx, entry) {
     gains.push(g);
   });
 
+  clearTimeout(cueDoneTimerId);
+  const toneMs = Math.round((0.02 + (entry.notes.length - 1) * CUE_NOTE_STEP_SEC + CUE_NOTE_SEC + 0.03) * 1000);
+  cueDoneTimerId = setTimeout(() => {
+    cueDoneTimerId = null;
+    try { cueToneObserver?.onDone?.(entry.kind); } catch (e) {}
+  }, toneMs);
+
   // Guard against iOS Safari silently freezing AudioContext.currentTime while AVSpeechSynthesizer
   // holds the hardware render unit despite ctx.state still reporting 'running'.
   if ((entry.retryCount || 0) < 1) {
@@ -465,6 +496,8 @@ function scheduleCueToneNotes(ctx, entry) {
       // Clock did not advance: disconnect the unrendered nodes so they cannot double-play later,
       // then queue once to flush when speech / interruption ends.
       gains.forEach((g) => { try { g.disconnect(); } catch (e) {} });
+      clearTimeout(cueDoneTimerId);
+      cueDoneTimerId = null;
       if (!pendingCueTone) {
         pendingCueTone = {
           kind: entry.kind,
@@ -522,6 +555,8 @@ export function playCueTone(kind) {
   const notes = CUE_TONES[kind];
   if (!notes) return false;
   try {
+    // First, so a Chinese reading in progress can make way before the context is resumed
+    try { cueToneObserver?.onRequest?.(kind); } catch (e) {}
     const ctx = getAudioContext();
     if (!ctx) return false;
     const entry = { kind, notes, queuedAtMs: Date.now(), retryCount: 0 };
