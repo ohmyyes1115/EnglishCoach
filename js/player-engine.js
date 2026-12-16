@@ -345,13 +345,15 @@ function getSpeechSynth() {
 }
 
 // iOS Safari ignores speak() calls made from a timer until the page has spoken once inside a user
-// gesture. WebKit removes RequireUserGestureForSpeechStart unconditionally at the top of
-// SpeechSynthesis::speak() regardless of text or lang, so an empty utterance unlocks timer-driven
-// speech without spinning up a zh-TW voice or interrupting the first English clip. We avoid calling
-// cancel() on the very next line (which can race speak()+cancel() in UIProcess); speakChineseThen()
-// always cancels cleanly before starting the real Chinese reading.
+// gesture, so a silent utterance is handed to speak() on the first tap or key press after the feature
+// is on, and cancelled straight away: the permission stays, the voice never starts.
+// Keep this exact form: one space, lang zh-TW, speak() then cancel(). It is the form in use while the
+// Chinese was read aloud on the iPhone (2026-12-11 to 12-15). Both versions that primed with an empty
+// string '' instead (2026-12-15, with and without the cancel) were followed by a report that the
+// iPhone no longer read the Chinese; the cause inside iOS was not confirmed.
+// Should the system still interrupt the first clip, absorbSystemPauseFromSpeechPrime resumes it.
 const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
-let gapSpeechPrime = null; // { atMs, absorbedCount, utter, isEmptyPrime } for the priming call
+let gapSpeechPrime = null; // { atMs, absorbedCount } for the priming call
 let gapSpeechPrimeInfo = null; // { atMs, events } for diagnostic log
 let speechPrimePauseLogged = false;
 
@@ -362,15 +364,17 @@ export function primeGapSpeech() {
   if (!synth) return;
   try {
     if (synth.speaking || synth.pending) return;
-    const utter = new SpeechSynthesisUtterance('');
+    const utter = new SpeechSynthesisUtterance(' ');
     utter.volume = 0;
+    utter.lang = 'zh-TW';
     const info = { atMs: Date.now(), events: [] };
     utter.onstart = () => info.events.push(`start@${Date.now() - info.atMs}ms`);
     utter.onend = () => info.events.push(`end@${Date.now() - info.atMs}ms`);
     utter.onerror = (ev) => info.events.push(`err(${ev?.error || '?'})@${Date.now() - info.atMs}ms`);
     gapSpeechPrimeInfo = info;
-    gapSpeechPrime = { atMs: info.atMs, absorbedCount: 0, utter, isEmptyPrime: true };
+    gapSpeechPrime = { atMs: info.atMs, absorbedCount: 0 };
     synth.speak(utter);
+    synth.cancel();
     gapSpeechPrimed = true;
   } catch (e) {}
 }
@@ -553,8 +557,7 @@ function speakChineseThen(text, onDone) {
 
     let utter;
     try {
-      // Unconditionally flush any paused or lingering UIProcess utterance (including the silent
-      // priming call) before speaking the translation.
+      // Flush any paused or lingering utterance before speaking the translation
       if (synth.paused) {
         try { synth.resume(); } catch (e) {}
       }
@@ -703,9 +706,6 @@ function absorbSystemPauseFromSpeechPrime(action) {
 function resumeClipAfterSpeechPrime(attemptId) {
   const audio = document.getElementById('masterAudio');
   const synth = getSpeechSynth();
-  if (gapSpeechPrime?.isEmptyPrime) {
-    try { synth?.cancel(); } catch (e) {}
-  }
   const startedMs = Date.now();
   const tick = () => {
     if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap || activeWebAudioSource) return;
