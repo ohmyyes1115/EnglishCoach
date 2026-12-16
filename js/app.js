@@ -97,6 +97,7 @@ import {
   describeScreenWakeLock,
   setScreenWakeLockHold,
   primeGapSpeech,
+  primeGapSpeechOnGesture,
   toggleHardMarkAt,
   actionToggleHardMark,
   actionToggleHardOnly,
@@ -1668,6 +1669,14 @@ function bindLandscapeDrivingView() {
 // EVENT BINDINGS & MODAL CONTROLLERS
 // ==========================================
 function bindAllEvents() {
+  // The first tap on anything clickable, or key press, primes the built-in voice for the Chinese
+  // reading (see primeGapSpeechOnGesture): done ahead of Play, the first clip need not wait for it
+  const primeSpeechOnGesture = (e) => {
+    if (e.isTrusted) primeGapSpeechOnGesture();
+  };
+  document.addEventListener('click', primeSpeechOnGesture, { capture: true, passive: true });
+  document.addEventListener('keydown', primeSpeechOnGesture, { capture: true, passive: true });
+
   const masterAudio = document.getElementById('masterAudio');
   if (masterAudio) {
     masterAudio.addEventListener('ended', handleClipEnded);

@@ -389,6 +389,22 @@ export function primeGapSpeech() {
   } catch (e) {}
 }
 
+// Any tap on a button or key press before playback hands over the priming as well (bound for the whole
+// page in app.js), not only the playback actions: when that happens more than
+// SPEECH_PRIME_QUIET_START_MS before Play, the first clip starts audibly at once. It cannot run by
+// itself when the app opens: outside a user action iOS ignores speak() and nothing is unlocked.
+// Not during playback: the priming would stall the clip that is playing.
+export function primeGapSpeechOnGesture() {
+  if (state.isPlaying || gapSpeechPrimed || (state.zhSpeakMode === 'off' && !state.adaptiveLevels)) return;
+  // A speak() that iOS ignored would still be remembered as done, and the Chinese would stay silent
+  try {
+    if (navigator.userActivation && !navigator.userActivation.isActive) return;
+  } catch (e) {}
+  // Same order as the playback actions: audio unlock, then the priming
+  unlockiOSAudioAndSpeechSynchronously();
+  primeGapSpeech();
+}
+
 function isAppleTouchDevice() {
   try {
     return /iPad|iPhone|iPod/.test(navigator.userAgent || '')
