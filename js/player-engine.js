@@ -1656,8 +1656,10 @@ function applySpeedIndex(newIndex, hudHint) {
 // ==========================================
 // See SENTENCE_LEVELS in state-storage.js. The feedback ("這句輕鬆" / "這句吃力": a swipe right / left
 // on the sentence card, a key, or the speed button) moves the current sentence one level and takes
-// effect at once: the clip that is playing changes speed, and the repeats still to come follow the
-// new level. The level is kept with the sentence in the pack.
+// effect at once. "這句輕鬆" while it plays starts the sentence over: the count goes back to 1 and the
+// sentence is played from its start as many times as the new level asks. Otherwise the clip that is
+// playing changes speed, and the repeats still to come follow the new level. The level is kept with
+// the sentence in the pack.
 function adaptiveLevelsInUse() {
   return Boolean(state.adaptiveLevels && state.currentPack?.items?.[state.currentIndex]);
 }
@@ -1753,7 +1755,14 @@ function setSentenceLevelAt(index, newLevel, source = '') {
   }
   const prevSpeed = effectiveSpeed();
   item.level = level;
-  if (isCurrent) {
+  const up = level > oldLevel;
+  if (isCurrent && up && state.isPlaying) {
+    // "這句輕鬆" while it plays: the count starts over and the sentence is played from its start as
+    // many times as the new level asks (a level of 3 repeats: 1/3, 2/3, 3/3, then the next sentence)
+    state.repeatCountCurrent = 1;
+    state.pausedOffsetSec = 0;
+    playCurrentSentenceClip(true, 0);
+  } else if (isCurrent) {
     // 4/5 at a level of 5 repeats is the last time at a level of 3: shown as 3/3, then the next sentence
     if (state.repeatTarget < 999) {
       state.repeatCountCurrent = Math.min(state.repeatCountCurrent, SENTENCE_LEVELS[level - 1].repeat);
@@ -1761,7 +1770,6 @@ function setSentenceLevelAt(index, newLevel, source = '') {
     applySpeedChangeToLiveAudio(prevSpeed);
   }
   playerCallbacks.onRenderMainStage();
-  const up = level > oldLevel;
   playCueTone(up ? 'levelUp' : 'levelDown');
   showGiantHud(
     up ? '👍' : '🐢',
