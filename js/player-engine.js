@@ -25,7 +25,8 @@ import {
   stepSentenceIndex,
   firstSentenceIndex,
   sanitizeWordTimes,
-  stripLineNumber
+  stripLineNumber,
+  MANUAL_ZH_SOURCE
 } from './state-storage.js';
 
 import {
@@ -2139,13 +2140,18 @@ export async function mergeSentenceWithNext(index) {
   const hardBefore = countHardSentences(pack);
   const masteredBefore = countMasteredSentences(pack);
 
+  const mergedZh = joinText(first.zh, second.zh, '');
   const merged = {
     ...first,
     // The second half's own line number ("8. ") would end up in the middle of the sentence
     en: joinText(first.en, stripLineNumber(second.en), ' '),
-    zh: joinText(first.zh, second.zh, ''),
-    // A source mark only says something when both halves came from the same place
-    zhSource: first.zhSource === second.zhSource ? (first.zhSource || '') : '',
+    zh: mergedZh,
+    // Keep manual protection if either half was manually edited; otherwise only keep matching sources
+    zhSource: mergedZh
+      ? (first.zhSource === MANUAL_ZH_SOURCE || second.zhSource === MANUAL_ZH_SOURCE
+        ? MANUAL_ZH_SOURCE
+        : (first.zhSource === second.zhSource ? (first.zhSource || '') : ''))
+      : '',
     aiNotes: '',
     aiGrammarNote: '',
     wordNotes: { ...(second.wordNotes || {}), ...(first.wordNotes || {}) },

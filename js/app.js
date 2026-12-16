@@ -40,6 +40,8 @@ import {
   saveKeymapSync,
   safeStorage,
   PACK_TRANSLATE_ZH_SOURCE_PREFIX,
+  MANUAL_ZH_SOURCE,
+  isManualZh,
   countHardSentences,
   countAllTodoSentences,
   allPacksForMarks,
@@ -2322,6 +2324,8 @@ function bindAllEvents() {
   // Deleting or merging a sentence takes two taps on its button (like deleting a pack): the first arms it for 4s
   let sentenceDeleteArmed = null; // { item, kind: 'delete' | 'merge', timerId, btn }
   let sentenceMergeBusy = false;
+  let editingZhItem = null;
+  let zhEditSaving = false;
   const armSentenceAction = (it, kind, btn) => {
     if (sentenceDeleteArmed && sentenceDeleteArmed.item === it && sentenceDeleteArmed.kind === kind) return true;
     disarmSentenceDelete();
@@ -2339,24 +2343,120 @@ function bindAllEvents() {
     disarmSentenceDelete();
     const container = document.getElementById('sentenceListContainer');
     if (!container) return;
+    const prevScrollTop = container.scrollTop;
     container.innerHTML = '';
     const pack = state.currentPack;
+    let activeEditorInput = null;
+    let activeEditorRow = null;
     (pack?.items || []).forEach((it, idx) => {
       const active = idx === state.currentIndex;
+      const isEditing = editingZhItem === it;
+      const manual = isManualZh(it);
       const div = document.createElement('div');
-      div.className = `p-3 rounded-2xl border cursor-pointer transition flex items-center justify-between gap-2 ${active ? 'bg-sky-500/20 border-sky-400 text-white' : 'bg-slate-950 border-slate-800 hover:border-slate-700 text-slate-300'}`;
+      div.className = `p-3 rounded-2xl border cursor-pointer transition space-y-2 ${active ? 'bg-sky-500/20 border-sky-400 text-white' : 'bg-slate-950 border-slate-800 hover:border-slate-700 text-slate-300'}`;
       if (active) div.dataset.currentSentence = '1';
       div.innerHTML = `
-        <div class="space-y-0.5 min-w-0 flex-1">
-          <div class="text-xs font-extrabold truncate">${escapeHtml(it.en)}</div>
-          <div class="text-[11px] text-sky-400 truncate">${escapeHtml(it.zh || '')}</div>
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div class="space-y-0.5 min-w-0 flex-1">
+            <div class="flex items-start justify-between gap-2">
+              <div class="text-xs font-extrabold break-words sm:truncate flex-1 min-w-0">${escapeHtml(it.en)}</div>
+              <span class="sm:hidden font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
+            </div>
+            <div class="text-[11px] flex items-center gap-1.5 min-w-0">
+              <span data-zh-text="1" class="min-w-0 break-words sm:truncate ${it.zh ? 'text-sky-400' : 'text-slate-500 italic'}">${escapeHtml(it.zh || '（尚無中譯）')}</span>
+              ${manual ? '<span data-zh-manual-badge="1" class="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold shrink-0 leading-none">手動</span>' : ''}
+            </div>
+          </div>
+          <div class="flex items-center justify-end gap-1.5 shrink-0">
+            <button type="button" data-edit-zh="1" title="編輯這一句的中文字幕" class="w-8 h-8 rounded-xl border text-sm shrink-0 ${isEditing ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-sky-500/50'}">✏️</button>
+            <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
+            <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
+            <span class="hidden sm:inline-block font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
+            ${idx < pack.items.length - 1 ? '<button type="button" data-merge-next="1" title="和下一句合併成一句（聲音和字幕一起接起來，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:border-sky-500/50">🔗</button>' : '<span class="w-8 h-8 shrink-0"></span>'}
+            <button type="button" data-delete-sentence="1" title="刪除這一句（聲音和字幕一起刪，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:text-rose-300 hover:border-rose-500/50">🗑️</button>
+          </div>
         </div>
-        <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
-        <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
-        <span class="font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
-        ${idx < pack.items.length - 1 ? '<button type="button" data-merge-next="1" title="和下一句合併成一句（聲音和字幕一起接起來，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:border-sky-500/50">🔗</button>' : '<span class="w-8 h-8 shrink-0"></span>'}
-        <button type="button" data-delete-sentence="1" title="刪除這一句（聲音和字幕一起刪，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:text-rose-300 hover:border-rose-500/50">🗑️</button>
+        ${isEditing ? `
+        <div data-zh-editor="1" class="pt-2 border-t border-slate-800/90 space-y-2 cursor-default">
+          <textarea data-zh-input="1" rows="2" maxlength="1000" placeholder="輸入中文字幕（留空儲存可清除中譯，方便之後重新翻譯）" class="w-full bg-slate-900 border border-sky-500/60 rounded-xl px-2.5 py-1.5 text-base text-white focus:outline-none focus:border-sky-400"></textarea>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[11px] text-slate-400">存成手動中譯後，AI 簡答與整包重翻預設保留</span>
+            <div class="flex items-center gap-1.5 ml-auto shrink-0">
+              <button type="button" data-zh-cancel="1" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold">取消</button>
+              <button type="button" data-zh-save="1" class="px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-black">💾 儲存</button>
+            </div>
+          </div>
+        </div>` : ''}
       `;
+      const editBtn = div.querySelector('[data-edit-zh]');
+      editBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        disarmSentenceDelete();
+        if (editingZhItem === it) {
+          editingZhItem = null;
+          renderSentenceList();
+          focusBtKeyCatcher();
+        } else {
+          editingZhItem = it;
+          renderSentenceList();
+        }
+      });
+      if (isEditing) {
+        const editorBox = div.querySelector('[data-zh-editor]');
+        const inputEl = div.querySelector('[data-zh-input]');
+        const cancelBtn = div.querySelector('[data-zh-cancel]');
+        const saveBtn = div.querySelector('[data-zh-save]');
+        editorBox?.addEventListener('click', (e) => e.stopPropagation());
+        if (inputEl) {
+          inputEl.value = it.zh || '';
+          activeEditorInput = inputEl;
+          activeEditorRow = div;
+        }
+        const cancelZhEdit = () => {
+          editingZhItem = null;
+          renderSentenceList();
+          focusBtKeyCatcher();
+        };
+        const saveZhEdit = async () => {
+          if (zhEditSaving || !inputEl) return;
+          const nextZh = inputEl.value.replace(/\r?\n+/g, ' ').trim();
+          const prevZh = String(it.zh || '').trim();
+          editingZhItem = null;
+          if (nextZh === prevZh) {
+            renderSentenceList();
+            focusBtKeyCatcher();
+            return;
+          }
+          zhEditSaving = true;
+          it.zh = nextZh;
+          it.zhSource = nextZh ? MANUAL_ZH_SOURCE : '';
+          renderSentenceList();
+          if (state.currentPack === pack) renderMainStage();
+          focusBtKeyCatcher();
+          try {
+            if (state.packs.includes(pack)) {
+              const saved = await savePackToDB(pack);
+              if (!saved) {
+                playCueTone('denied');
+                showGiantHud('⚠️', '中文字幕沒有存進裝置', '重新整理後會恢復原本內容（詳見診斷紀錄）', 'border-rose-400/90');
+              }
+            }
+          } finally {
+            zhEditSaving = false;
+          }
+        };
+        cancelBtn?.addEventListener('click', (e) => { e.stopPropagation(); cancelZhEdit(); });
+        saveBtn?.addEventListener('click', (e) => { e.stopPropagation(); saveZhEdit(); });
+        inputEl?.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            cancelZhEdit();
+          } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            saveZhEdit();
+          }
+        });
+      }
       const mergeBtn = div.querySelector('[data-merge-next]');
       mergeBtn?.addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -2378,6 +2478,7 @@ function bindAllEvents() {
         } finally {
           sentenceMergeBusy = false;
         }
+        editingZhItem = null;
         renderSentenceList();
         renderCoursePackDropdown();
         if (!result.ok) {
@@ -2415,6 +2516,7 @@ function bindAllEvents() {
         if (at < 0) { renderSentenceList(); return; }
         noteSentenceDeleted(pack.id, at);
         const result = await deleteSentenceAt(at);
+        if (editingZhItem === it) editingZhItem = null;
         renderSentenceList();
         renderCoursePackDropdown();
         if (!result.ok) return;
@@ -2451,15 +2553,30 @@ function bindAllEvents() {
         paintMastered();
       });
       div.addEventListener('click', () => {
+        if (editingZhItem === it) return;
+        editingZhItem = null;
         state.currentIndex = idx;
         state.repeatCountCurrent = 1;
         state.pausedOffsetSec = 0;
         savePrefsSync();
         modalList?.classList.add('hidden');
+        focusBtKeyCatcher();
         playCurrentSentenceClip(false, 0);
       });
       container.appendChild(div);
     });
+    container.scrollTop = prevScrollTop;
+    if (activeEditorInput) {
+      blurBtKeyCatcher();
+      try {
+        activeEditorRow?.scrollIntoView({ block: 'nearest' });
+        activeEditorInput.focus({ preventScroll: true });
+        const len = activeEditorInput.value.length;
+        activeEditorInput.setSelectionRange(len, len);
+      } catch (e) {
+        try { activeEditorInput.focus(); } catch (err) {}
+      }
+    }
   };
   // Scrolls the list (only the list, not the page) so the sentence being played sits in the middle
   const scrollSentenceListToCurrent = () => {
@@ -2657,6 +2774,7 @@ function bindAllEvents() {
   });
 
   safeOn('btnOpenSentenceList', 'click', () => {
+    editingZhItem = null;
     renderSentenceList();
     modalList?.classList.remove('hidden');
     // The rows only have a size once the modal is shown
@@ -2664,10 +2782,14 @@ function bindAllEvents() {
   });
   safeOn('btnCloseSentenceList', 'click', () => {
     disarmSentenceDelete();
+    editingZhItem = null;
     modalList?.classList.add('hidden');
+    focusBtKeyCatcher();
   });
   safeOn('btnModalResetFirst', 'click', () => {
+    editingZhItem = null;
     modalList?.classList.add('hidden');
+    focusBtKeyCatcher();
     actionResetToFirstSentence();
   });
 
@@ -2762,17 +2884,43 @@ function bindAllEvents() {
   };
   const countSentencesWithoutZh = (pack) =>
     (pack?.items || []).filter((it) => cleanSentenceText(it.en) && !(it.zh && it.zh.trim())).length;
+  const countTranslatableSentences = (pack) =>
+    (pack?.items || []).filter((it) => cleanSentenceText(it.en)).length;
+  const countManualZhSentences = (pack) =>
+    (pack?.items || []).filter((it) => cleanSentenceText(it.en) && isManualZh(it)).length;
 
   const refreshPackTranslateControls = () => {
     const pack = state.currentPack;
     const total = pack?.items?.length || 0;
+    const translatable = countTranslatableSentences(pack);
     const missing = countSentencesWithoutZh(pack);
+    const manual = countManualZhSentences(pack);
+    const keepManualRow = packTranslateEl('packTranslateKeepManualRow');
+    const keepManualChk = packTranslateEl('chkPackTranslateKeepManual');
+    const keepManualLabel = packTranslateEl('packTranslateKeepManualLabel');
+    const keepManual = keepManualChk ? keepManualChk.checked : true;
+    const retranslateCount = keepManual ? Math.max(0, translatable - manual) : translatable;
     const summary = packTranslateEl('packTranslateSummary');
-    if (summary) summary.textContent = pack ? `${pack.name}｜共 ${total} 句，其中 ${missing} 句還沒有中譯` : '';
+    if (summary) {
+      summary.textContent = pack
+        ? `${pack.name}｜共 ${total} 句，${missing} 句還沒有中譯${manual > 0 ? `，${manual} 句手動中譯` : ''}`
+        : '';
+    }
     const missingLabel = packTranslateEl('packTranslateScopeMissingLabel');
     const allLabel = packTranslateEl('packTranslateScopeAllLabel');
     if (missingLabel) missingLabel.textContent = `只翻譯還沒有中譯的 ${missing} 句`;
-    if (allLabel) allLabel.textContent = `全部 ${total} 句重新翻譯（覆蓋現有中譯）`;
+    if (allLabel) {
+      if (manual > 0 && keepManual) {
+        allLabel.textContent = `全部重新翻譯（共 ${retranslateCount} 句；保留 ${manual} 句手動中譯）`;
+      } else if (manual > 0) {
+        allLabel.textContent = `全部 ${translatable} 句重新翻譯（連同 ${manual} 句手動中譯一併覆蓋）`;
+      } else {
+        allLabel.textContent = `全部 ${translatable} 句重新翻譯（覆蓋現有中譯）`;
+      }
+    }
+    if (keepManualRow) keepManualRow.classList.toggle('hidden', manual === 0);
+    if (keepManualLabel) keepManualLabel.textContent = `保留手動編輯／匯入的中譯（${manual} 句）`;
+    if (keepManualChk) keepManualChk.disabled = packTranslateRunning;
     const missingRadio = document.querySelector('input[name="packTranslateScope"][value="missing"]');
     const allRadio = document.querySelector('input[name="packTranslateScope"][value="all"]');
     if (missingRadio && allRadio) {
@@ -2781,13 +2929,20 @@ function bindAllEvents() {
       if (missing === 0 && missingRadio.checked) allRadio.checked = true;
     }
     document.querySelectorAll('input[name="packTranslateEngine"]').forEach((el) => { el.disabled = packTranslateRunning; });
+    const scope = allRadio?.checked ? 'all' : 'missing';
+    const targetCount = scope === 'all' ? retranslateCount : missing;
     const startBtn = packTranslateEl('btnPackTranslateStart');
     if (startBtn) {
-      startBtn.disabled = packTranslateRunning || !selectedPackTranslateEngine() || total === 0;
+      startBtn.disabled = packTranslateRunning || !selectedPackTranslateEngine() || targetCount === 0;
       startBtn.textContent = packTranslateRunning ? '翻譯中…' : '開始翻譯';
     }
     packTranslateEl('btnPackTranslateCancel')?.classList.toggle('hidden', !packTranslateRunning);
   };
+
+  document.querySelectorAll('input[name="packTranslateScope"]').forEach((el) => {
+    el.addEventListener('change', refreshPackTranslateControls);
+  });
+  safeOn('chkPackTranslateKeepManual', 'change', refreshPackTranslateControls);
 
   const renderPackTranslateEngines = (engines, problems) => {
     packTranslateEngines = engines;
@@ -2840,9 +2995,14 @@ function bindAllEvents() {
   };
 
   safeOn('btnOpenPackTranslate', 'click', async () => {
+    editingZhItem = null;
     modalList?.classList.add('hidden');
     modalPackTranslate?.classList.remove('hidden');
     if (packTranslateRunning) return; // Re-opened while a run is in progress: keep showing that run
+    const keepManualChk = packTranslateEl('chkPackTranslateKeepManual');
+    if (keepManualChk) keepManualChk.checked = true;
+    const missingRadio = document.querySelector('input[name="packTranslateScope"][value="missing"]');
+    if (missingRadio && countSentencesWithoutZh(state.currentPack) > 0) missingRadio.checked = true;
     packTranslateEl('packTranslateProgressBox')?.classList.add('hidden');
     packTranslateEl('packTranslateResult')?.classList.add('hidden');
     packTranslateEngines = [];
@@ -2877,6 +3037,7 @@ function bindAllEvents() {
     const engine = selectedPackTranslateEngine();
     if (packTranslateRunning || !pack || !engine) return;
     const scope = document.querySelector('input[name="packTranslateScope"]:checked')?.value === 'all' ? 'all' : 'missing';
+    const keepManual = packTranslateEl('chkPackTranslateKeepManual')?.checked !== false;
 
     packTranslateRunning = true;
     packTranslateCancelRequested = false;
@@ -2895,6 +3056,7 @@ function bindAllEvents() {
     let result;
     try {
       result = await translatePack(pack, engine, scope, {
+        keepManual,
         shouldCancel: () => packTranslateCancelRequested,
         onProgress: ({ done, total, note }) => {
           if (progressFill) progressFill.style.width = `${total > 0 ? Math.round((done / total) * 100) : 0}%`;
@@ -2905,7 +3067,7 @@ function bindAllEvents() {
         }
       });
     } catch (err) {
-      result = { total: 0, translated: 0, failedIds: [], cancelled: false, saveFailed: false, error: err };
+      result = { total: 0, translated: 0, skippedManual: 0, failedIds: [], cancelled: false, saveFailed: false, error: err };
     }
     setScreenWakeLockHold('pack-translate', false);
     packTranslateRunning = false;
@@ -2920,6 +3082,9 @@ function bindAllEvents() {
       lines.push('<div class="text-slate-300">沒有需要翻譯的句子。</div>');
     } else {
       lines.push(`<div class="${result.translated > 0 ? 'text-emerald-300' : 'text-slate-300'} font-bold">${result.translated > 0 ? '✅' : 'ℹ️'} 已用 ${escapeHtml(engine.model)} 翻譯 ${result.translated} / ${result.total} 句${result.translated > 0 ? '，已存入教材' : ''}</div>`);
+    }
+    if (result.skippedManual > 0) {
+      lines.push(`<div class="text-emerald-300">🛡️ 已保留 ${result.skippedManual} 句手動中譯。</div>`);
     }
     if (result.failedIds.length > 0) {
       lines.push(`<div class="text-amber-200">⚠️ 第 ${result.failedIds.join('、')} 句沒有取得合格的翻譯，維持原狀。再按一次「開始翻譯」可以只補這些句子。</div>`);

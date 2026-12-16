@@ -9,7 +9,8 @@ import {
   safeStorage,
   stripLineNumber,
   savePackToDB,
-  PACK_TRANSLATE_ZH_SOURCE_PREFIX
+  PACK_TRANSLATE_ZH_SOURCE_PREFIX,
+  isManualZh
 } from './state-storage.js';
 
 import {
@@ -540,20 +541,29 @@ export function describeTranslateError(err, engine) {
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // hooks.onProgress({ done, total, note })   hooks.shouldCancel() -> boolean   hooks.onBatchApplied()
+// hooks.keepManual (default true): when scope === 'all', leave manually edited/supplied Chinese untouched.
 // hooks.callEngine is for tests only.
-// Resolves { total, translated, failedIds, cancelled, saveFailed, error, usage } and never rejects:
+// Resolves { total, translated, skippedManual, failedIds, cancelled, saveFailed, error, usage } and never rejects:
 // whatever was translated before a failure is already applied and saved.
 export async function translatePack(pack, engine, scope, hooks = {}) {
   const onProgress = hooks.onProgress || (() => {});
   const shouldCancel = hooks.shouldCancel || (() => false);
   const onBatchApplied = hooks.onBatchApplied || (() => {});
+  const keepManual = hooks.keepManual !== false;
   const send = hooks.callEngine || callEngine;
   const waitFn = hooks.wait || wait;
 
   const all = (pack?.items || []).map((item, idx) => ({ item, id: idx + 1, en: cleanSentenceText(item.en) }));
-  const targets = all.filter((row) => row.en && (scope === 'all' || !(row.item.zh && row.item.zh.trim())));
+  const skippedManual = scope === 'all' && keepManual
+    ? all.filter((row) => row.en && isManualZh(row.item)).length
+    : 0;
+  const targets = all.filter((row) => {
+    if (!row.en) return false;
+    if (scope === 'all') return !(keepManual && isManualZh(row.item));
+    return !(row.item.zh && row.item.zh.trim());
+  });
   const result = {
-    total: targets.length, translated: 0, failedIds: [], cancelled: false, saveFailed: false, error: null,
+    total: targets.length, translated: 0, skippedManual, failedIds: [], cancelled: false, saveFailed: false, error: null,
     // Tokens the provider reported for this run; unreportedRequests counts replies that came without figures
     usage: { inputTokens: 0, outputTokens: 0, requests: 0, unreportedRequests: 0 }
   };

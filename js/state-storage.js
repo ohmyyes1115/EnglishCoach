@@ -320,10 +320,13 @@ export function isPackTranslatedZh(item) {
     && typeof item.zhSource === 'string' && item.zhSource.startsWith(PACK_TRANSLATE_ZH_SOURCE_PREFIX));
 }
 
+export function isManualZh(item) {
+  return Boolean(item && typeof item.zh === 'string' && item.zh.trim() && item.zhSource === MANUAL_ZH_SOURCE);
+}
+
 // Chinese that the single-sentence lookups ("AI 簡答", key-less translation) must leave as it is
 export function isProtectedZh(item) {
-  return isPackTranslatedZh(item)
-    || Boolean(item && typeof item.zh === 'string' && item.zh.trim() && item.zhSource === MANUAL_ZH_SOURCE);
+  return isPackTranslatedZh(item) || isManualZh(item);
 }
 
 // item.wordTimes: where each word of the sentence begins and ends inside the sentence's own clip
