@@ -353,7 +353,17 @@ function getSpeechSynth() {
 // iPhone no longer read the Chinese; the cause inside iOS was not confirmed.
 // Should the system still interrupt the first clip, absorbSystemPauseFromSpeechPrime resumes it.
 const SPEECH_PRIME_PAUSE_WINDOW_MS = 4000;
-let gapSpeechPrime = null; // { atMs, absorbedCount } for the priming call
+// On the iPhone the priming call, although cancelled at once, still makes the built-in voice take the
+// audio output for a moment: a clip started by the same tap stalled briefly within its first second
+// (reported 2026-12-15 and 12-16; with the Chinese reading off, so no priming, there was no stall).
+// The priming cannot move (it must run inside the tap) and its form cannot change (see above), so a
+// clip that starts within this time after the priming plays muted, and starts again audibly from where
+// it was asked to start once the time is over: the first sentence is heard about a second late, once
+// per start of the app, instead of stalling.
+const SPEECH_PRIME_QUIET_START_MS = 1200;
+let primeQuietStart = null; // { offsetSec, timerId } while a clip plays muted after the priming
+let primeQuietStartLogged = false;
+let gapSpeechPrime = null; // { atMs, absorbedCount, quietStart } for the priming call
 let gapSpeechPrimeInfo = null; // { atMs, events } for diagnostic log
 let speechPrimePauseLogged = false;
 
@@ -372,11 +382,58 @@ export function primeGapSpeech() {
     utter.onend = () => info.events.push(`end@${Date.now() - info.atMs}ms`);
     utter.onerror = (ev) => info.events.push(`err(${ev?.error || '?'})@${Date.now() - info.atMs}ms`);
     gapSpeechPrimeInfo = info;
-    gapSpeechPrime = { atMs: info.atMs, absorbedCount: 0 };
+    gapSpeechPrime = { atMs: info.atMs, absorbedCount: 0, quietStart: isAppleTouchDevice() };
     synth.speak(utter);
     synth.cancel();
     gapSpeechPrimed = true;
   } catch (e) {}
+}
+
+function isAppleTouchDevice() {
+  try {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent || '')
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  } catch (e) {
+    return false;
+  }
+}
+
+function setMasterAudioMuted(muted) {
+  try {
+    const audio = document.getElementById('masterAudio');
+    if (audio && audio.muted !== muted) audio.muted = muted;
+  } catch (e) {}
+}
+
+// Called for every clip start: within SPEECH_PRIME_QUIET_START_MS of the priming the clip plays muted
+// (playMasterAudioAtOffset mutes while primeQuietStart is set) until the timer starts it again.
+function armSpeechPrimeQuietStart(offsetSec) {
+  if (primeQuietStart) clearTimeout(primeQuietStart.timerId);
+  primeQuietStart = null;
+  const prime = gapSpeechPrime;
+  const leftMs = prime && prime.quietStart ? prime.atMs + SPEECH_PRIME_QUIET_START_MS - Date.now() : 0;
+  if (leftMs < 80) return;
+  primeQuietStart = { offsetSec, timerId: setTimeout(finishSpeechPrimeQuietStart, leftMs) };
+}
+
+// Ends the muted start without starting the clip again (pause). Returns what was pending, or null.
+function cancelSpeechPrimeQuietStart() {
+  const pending = primeQuietStart;
+  primeQuietStart = null;
+  if (pending) clearTimeout(pending.timerId);
+  // Unmuted in every case: a clip left muted would make the whole app silent
+  setMasterAudioMuted(false);
+  return pending;
+}
+
+function finishSpeechPrimeQuietStart() {
+  const pending = cancelSpeechPrimeQuietStart();
+  if (!pending || !state.isPlaying || state.isInGap || activeWebAudioSource) return;
+  if (!primeQuietStartLogged && typeof window.logDiag === 'function') {
+    primeQuietStartLogged = true;
+    window.logDiag('INFO', `第一次播放：啟用內建中文語音的 ${SPEECH_PRIME_QUIET_START_MS}ms 內先靜音，現在從 ${formatTimeSec(pending.offsetSec)} 出聲｜${describePlaybackSnapshot()}`);
+  }
+  playCurrentSentenceClip(pending.offsetSec > 0.08, pending.offsetSec);
 }
 
 function sanitizeTextForSpeech(text) {
@@ -689,7 +746,10 @@ function absorbSystemPauseFromSpeechPrime(action) {
   if (prime.absorbedCount >= 3) return false;
   if (!state.isPlaying || state.isInGap || activeWebAudioSource) return false;
   const audio = document.getElementById('masterAudio');
-  if (!audio || !audio.paused || audio.ended) return false;
+  if (!audio || audio.ended) return false;
+  // During the muted start (primeQuietStart) the command is the system's own even when the clip was
+  // not stopped: nothing audible is playing yet for the user to pause
+  if (!audio.paused && !primeQuietStart) return false;
   prime.absorbedCount++;
   // The element's own 'pause' event may still be queued behind this command
   ignoreMasterPauseUntil = Date.now() + 1200;
@@ -697,9 +757,9 @@ function absorbSystemPauseFromSpeechPrime(action) {
   setMediaSessionPlaybackState('playing');
   if (!speechPrimePauseLogged && typeof window.logDiag === 'function') {
     speechPrimePauseLogged = true;
-    window.logDiag('INFO', `第一次播放：啟用內建中文語音時系統送來 ${action}（音軌已被系統停下），已忽略並原地續播｜${describePlaybackSnapshot()}`);
+    window.logDiag('INFO', `第一次播放：啟用內建中文語音時系統送來 ${action}（${audio.paused ? '音軌已被系統停下' : '音軌仍在播放'}），已忽略${audio.paused ? '並原地續播' : ''}｜${describePlaybackSnapshot()}`);
   }
-  resumeClipAfterSpeechPrime(playbackAttemptId);
+  if (audio.paused) resumeClipAfterSpeechPrime(playbackAttemptId);
   return true;
 }
 
@@ -772,6 +832,7 @@ export function describePlaybackSnapshot() {
   const parts = [
     `#${state.currentIndex + 1} 第${state.repeatCountCurrent}遍`,
     state.isInGap ? (gapSpeech ? '唸中文中' : '留白中') : '念句中',
+    primeQuietStart ? '靜音起播中' : '',
     audio ? `主音軌 ${audio.paused ? '暫停' : '播放'} ${t(audio.currentTime)}/${t(audio.duration)}s ready${audio.readyState}${audio.ended ? ' ended' : ''}${audio.error ? ` err${audio.error.code}` : ''}` : '無主音軌',
     ka ? `靜音軌 ${ka.paused ? '暫停' : '播放'}` : '',
     activeWebAudioSource ? `WebAudio備援中 (${activeWebAudioCtx?.state || '?'})` : '',
@@ -791,8 +852,12 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
   recoveryInProgress = false;
   const wasInGap = state.isInGap;
   const audio = document.getElementById('masterAudio');
+  const quietStart = cancelSpeechPrimeQuietStart();
 
-  if (wasInGap) {
+  if (quietStart) {
+    // Paused during the muted start: nothing of the clip was heard yet
+    state.pausedOffsetSec = quietStart.offsetSec;
+  } else if (wasInGap) {
     state.pausedOffsetSec = 0;
   } else if (activeWebAudioSource && activeWebAudioCtx && activeWebAudioCtx.state === 'running') {
     const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * effectiveSpeed();
@@ -845,6 +910,7 @@ function getLivePlaybackTimeSec() {
 }
 
 function renderProgressBarAt(curSec, totalDur) {
+  if (primeQuietStart) curSec = primeQuietStart.offsetSec;
   const pct = Math.min(100, Math.max(0, (curSec / Math.max(0.2, totalDur)) * 100));
   const timeCurEl = document.getElementById('timeCurrent');
   const fillEl = document.getElementById('progressBarFill');
@@ -958,6 +1024,8 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
       }
     } catch (e) {}
     applySpeedToMasterAudio(audio);
+    // Muted only during the start after the speech priming (see SPEECH_PRIME_QUIET_START_MS)
+    setMasterAudioMuted(Boolean(primeQuietStart));
     ignoreMasterPlayUntil = Date.now() + 350;
     lastProgressAdvanceMs = Date.now();
     const playPromise = audio.play();
@@ -1090,6 +1158,7 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   state.pausedOffsetSec = 0;
   lastProgressAdvanceMs = Date.now();
   lastObservedAudioTime = targetOffset;
+  armSpeechPrimeQuietStart(targetOffset);
   renderProgressBarAt(targetOffset, Number(item.durationSec) || 2.8);
 
   if (!audio) return;
@@ -1117,6 +1186,11 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
 
 export function handleClipEnded() {
   if (!state.isPlaying || state.isInGap) return;
+  // Ended while still muted after the speech priming: not heard yet, the timer starts it again
+  if (primeQuietStart) {
+    lastProgressAdvanceMs = Date.now();
+    return;
+  }
   const endedAttemptId = playbackAttemptId;
   // The "previous" key replays a sentence that has been heard to its end (see actionPrevSentence)
   heardSentence = { pack: state.currentPack, index: state.currentIndex, atMs: Date.now() };
