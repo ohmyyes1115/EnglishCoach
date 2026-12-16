@@ -2346,34 +2346,45 @@ function bindAllEvents() {
     const prevScrollTop = container.scrollTop;
     container.innerHTML = '';
     const pack = state.currentPack;
+    const items = pack?.items || [];
+    const countBadge = document.getElementById('sentenceListCountBadge');
+    if (countBadge) {
+      if (items.length > 0) {
+        countBadge.textContent = `${items.length} 句`;
+        countBadge.classList.remove('hidden');
+      } else {
+        countBadge.textContent = '';
+        countBadge.classList.add('hidden');
+      }
+    }
     let activeEditorInput = null;
     let activeEditorRow = null;
-    (pack?.items || []).forEach((it, idx) => {
+    items.forEach((it, idx) => {
       const active = idx === state.currentIndex;
       const isEditing = editingZhItem === it;
       const manual = isManualZh(it);
       const div = document.createElement('div');
-      div.className = `p-3 rounded-2xl border cursor-pointer transition space-y-2 ${active ? 'bg-sky-500/20 border-sky-400 text-white' : 'bg-slate-950 border-slate-800 hover:border-slate-700 text-slate-300'}`;
+      div.className = `px-3 py-2.5 sm:p-3 rounded-2xl border cursor-pointer transition space-y-2 ${active ? 'bg-sky-500/15 border-sky-400/90 text-white' : 'bg-slate-950/90 border-slate-800/90 hover:border-slate-700 text-slate-200'}`;
       if (active) div.dataset.currentSentence = '1';
       div.innerHTML = `
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div class="space-y-0.5 min-w-0 flex-1">
-            <div class="flex items-start justify-between gap-2">
-              <div class="text-xs font-extrabold break-words sm:truncate flex-1 min-w-0">${escapeHtml(it.en)}</div>
-              <span class="sm:hidden font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
-            </div>
-            <div class="text-[11px] flex items-center gap-1.5 min-w-0">
-              <span data-zh-text="1" class="min-w-0 break-words sm:truncate ${it.zh ? 'text-sky-400' : 'text-slate-500 italic'}">${escapeHtml(it.zh || '（尚無中譯）')}</span>
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="text-[13px] sm:text-xs font-extrabold leading-snug break-words sm:truncate">${escapeHtml(it.en)}</div>
+            <div class="text-xs sm:text-[11px] leading-snug flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0">
+              <span data-zh-text="1" class="min-w-0 break-words sm:truncate ${it.zh ? 'text-sky-400/95' : 'text-slate-500 italic'}">${escapeHtml(it.zh || '（尚無中譯）')}</span>
               ${manual ? '<span data-zh-manual-badge="1" class="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold shrink-0 leading-none">手動</span>' : ''}
             </div>
           </div>
-          <div class="flex items-center justify-end gap-1.5 shrink-0">
-            <button type="button" data-edit-zh="1" title="編輯這一句的中文字幕" class="w-8 h-8 rounded-xl border text-sm shrink-0 ${isEditing ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-sky-500/50'}">✏️</button>
-            <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
-            <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-xl border text-sm shrink-0"></button>
-            <span class="hidden sm:inline-block font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
-            ${idx < pack.items.length - 1 ? '<button type="button" data-merge-next="1" title="和下一句合併成一句（聲音和字幕一起接起來，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:border-sky-500/50">🔗</button>' : '<span class="w-8 h-8 shrink-0"></span>'}
-            <button type="button" data-delete-sentence="1" title="刪除這一句（聲音和字幕一起刪，按兩下確認）" class="w-8 h-8 rounded-xl border text-sm shrink-0 bg-slate-900 border-slate-700 text-slate-500 hover:text-rose-300 hover:border-rose-500/50">🗑️</button>
+          <div class="flex items-center justify-between sm:justify-end gap-2 pt-2 border-t ${active ? 'border-sky-400/25' : 'border-slate-800/70'} sm:border-t-0 sm:pt-0 shrink-0">
+            <span class="font-mono text-[11px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${active ? 'bg-sky-400/20 text-sky-200' : 'bg-slate-800/90 text-slate-400'}">#${formatIdx(idx + 1)}</span>
+            <div class="flex items-center gap-1.5">
+              <button type="button" data-edit-zh="1" title="編輯這一句的中文字幕" class="w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition ${isEditing ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-slate-900/90 border-slate-700/90 text-slate-400 hover:text-sky-300 hover:border-sky-500/50'}"><i class="fa-solid fa-pen"></i></button>
+              <button type="button" data-hard-star="1" title="標記 / 取消難句" class="w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition"></button>
+              <button type="button" data-mastered-mark="1" title="標記 / 取消「練好了」（總複習會播放的句子）" class="w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition"></button>
+              <span class="w-px h-4 bg-slate-800 mx-0.5" aria-hidden="true"></span>
+              ${idx < items.length - 1 ? '<button type="button" data-merge-next="1" title="和下一句合併成一句（聲音和字幕一起接起來，按兩下確認）" class="w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition bg-slate-900/90 border-slate-700/90 text-slate-400 hover:text-sky-300 hover:border-sky-500/50"><i class="fa-solid fa-link"></i></button>' : '<span class="hidden sm:inline-block w-8 h-8 shrink-0"></span>'}
+              <button type="button" data-delete-sentence="1" title="刪除這一句（聲音和字幕一起刪，按兩下確認）" class="w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition bg-slate-900/90 border-slate-700/90 text-slate-400 hover:text-rose-300 hover:border-rose-500/50"><i class="fa-regular fa-trash-can"></i></button>
+            </div>
           </div>
         </div>
         ${isEditing ? `
@@ -2469,7 +2480,7 @@ function bindAllEvents() {
         const at = state.currentPack === pack ? pack.items.indexOf(it) : -1;
         if (at < 0 || at >= pack.items.length - 1) { renderSentenceList(); return; }
         sentenceMergeBusy = true;
-        mergeBtn.textContent = '⏳';
+        mergeBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
         let result;
         try {
           // A word practice of either half would no longer match the joined clip
@@ -2530,8 +2541,8 @@ function bindAllEvents() {
       const starBtn = div.querySelector('[data-hard-star]');
       const paintStar = () => {
         if (!starBtn) return;
-        starBtn.textContent = it.hard ? '⭐' : '☆';
-        starBtn.className = `w-8 h-8 rounded-xl border text-sm shrink-0 ${it.hard ? 'bg-amber-400/20 border-amber-400/60 text-amber-300' : 'bg-slate-900 border-slate-700 text-slate-500'}`;
+        starBtn.innerHTML = it.hard ? '<i class="fa-solid fa-star"></i>' : '<i class="fa-regular fa-star"></i>';
+        starBtn.className = `w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition ${it.hard ? 'bg-amber-400/20 border-amber-400/60 text-amber-300' : 'bg-slate-900/90 border-slate-700/90 text-slate-400 hover:text-amber-300 hover:border-amber-500/40'}`;
       };
       paintStar();
       starBtn?.addEventListener('click', (e) => {
@@ -2543,8 +2554,8 @@ function bindAllEvents() {
       const masteredBtn = div.querySelector('[data-mastered-mark]');
       const paintMastered = () => {
         if (!masteredBtn) return;
-        masteredBtn.textContent = it.mastered ? '✅' : '◻️';
-        masteredBtn.className = `w-8 h-8 rounded-xl border text-sm shrink-0 ${it.mastered ? 'bg-emerald-400/20 border-emerald-400/60' : 'bg-slate-900 border-slate-700 opacity-50'}`;
+        masteredBtn.innerHTML = it.mastered ? '<i class="fa-solid fa-circle-check"></i>' : '<i class="fa-regular fa-circle-check"></i>';
+        masteredBtn.className = `w-8 h-8 rounded-lg sm:rounded-xl border text-xs shrink-0 flex items-center justify-center transition ${it.mastered ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300' : 'bg-slate-900/90 border-slate-700/90 text-slate-400 hover:text-emerald-300 hover:border-emerald-500/40'}`;
       };
       paintMastered();
       masteredBtn?.addEventListener('click', (e) => {
@@ -2773,8 +2784,27 @@ function bindAllEvents() {
     }
   });
 
+  const setSentenceListHelpOpen = (open) => {
+    const box = document.getElementById('sentenceListHelpBox');
+    const btn = document.getElementById('btnSentenceListHelp');
+    box?.classList.toggle('hidden', !open);
+    if (btn) {
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      btn.classList.toggle('bg-sky-500/20', open);
+      btn.classList.toggle('border-sky-400/60', open);
+      btn.classList.toggle('text-sky-200', open);
+      btn.classList.toggle('bg-slate-800/80', !open);
+      btn.classList.toggle('border-slate-700/80', !open);
+      btn.classList.toggle('text-slate-400', !open);
+    }
+  };
+  safeOn('btnSentenceListHelp', 'click', () => {
+    const box = document.getElementById('sentenceListHelpBox');
+    setSentenceListHelpOpen(Boolean(box?.classList.contains('hidden')));
+  });
   safeOn('btnOpenSentenceList', 'click', () => {
     editingZhItem = null;
+    setSentenceListHelpOpen(false);
     renderSentenceList();
     modalList?.classList.remove('hidden');
     // The rows only have a size once the modal is shown
@@ -2783,14 +2813,9 @@ function bindAllEvents() {
   safeOn('btnCloseSentenceList', 'click', () => {
     disarmSentenceDelete();
     editingZhItem = null;
+    setSentenceListHelpOpen(false);
     modalList?.classList.add('hidden');
     focusBtKeyCatcher();
-  });
-  safeOn('btnModalResetFirst', 'click', () => {
-    editingZhItem = null;
-    modalList?.classList.add('hidden');
-    focusBtKeyCatcher();
-    actionResetToFirstSentence();
   });
 
   // Modal: Whole-pack Chinese translation

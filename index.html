@@ -787,25 +787,37 @@
 
   <!-- MODAL 2: SENTENCE LIST -->
   <div id="modalSentenceList" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-    <div class="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
-      <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between">
-        <div>
-          <h2 class="text-sm sm:text-base font-black text-white">📋 本課句子清單與快速跳轉</h2>
-          <p class="text-[11px] text-slate-400">點擊任一句可直接跳轉播放；點 ✏️ 編輯中文字幕（存成手動中譯），點 ☆ 標成難句，點 ◻️ 標成練好（總複習會播放）；被切成兩半的句子點 🔗 和下一句合併，不要的句子點 🗑️ 刪除（都要按兩下確認）。系統會自動記住每個教材包的最後練習位置</p>
+    <div class="bg-slate-900 border border-slate-700/90 rounded-2xl sm:rounded-3xl w-full max-w-2xl max-h-[90vh] sm:max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+      <div class="px-3 py-2.5 sm:px-4 sm:py-3 border-b border-slate-800 space-y-2 shrink-0">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <h2 class="text-sm sm:text-base font-black text-white truncate">📋 句子清單</h2>
+            <span id="sentenceListCountBadge" class="hidden text-[11px] font-mono font-bold px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-400 shrink-0"></span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button id="btnSentenceListHelp" type="button" aria-expanded="false" title="查看按鈕與操作說明" class="w-8 h-8 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-slate-400 hover:text-slate-200 flex items-center justify-center text-xs transition">
+              <i class="fa-solid fa-circle-question"></i>
+            </button>
+            <button id="btnOpenPackTranslate" type="button" title="用你金鑰可用的最強模型，一次把整個教材包翻成中文" class="px-2.5 py-1.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/50 text-violet-200 text-xs font-bold whitespace-nowrap transition">
+              🌐 整包翻譯
+            </button>
+            <button id="btnCloseSentenceList" type="button" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center transition">
+              <i class="fa-solid fa-xmark"></i>
+            </button>
+          </div>
         </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <button id="btnOpenPackTranslate" type="button" title="用你金鑰可用的最強模型，一次把整個教材包翻成中文" class="px-2.5 py-1.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/50 text-violet-200 text-xs font-bold whitespace-nowrap">
-            🌐 整包翻譯
-          </button>
-          <button id="btnModalResetFirst" type="button" class="px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-300 text-xs font-bold whitespace-nowrap">
-            ⏮ 回第1句
-          </button>
-          <button id="btnCloseSentenceList" type="button" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center">
-            <i class="fa-solid fa-xmark"></i>
-          </button>
+        <div id="sentenceListHelpBox" class="hidden rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2 text-[11px] text-slate-300 space-y-1.5 leading-relaxed">
+          <div class="text-slate-400">點任一句直接跳轉播放（自動記住各教材進度）：</div>
+          <div class="flex flex-wrap gap-x-3 gap-y-1 text-slate-300">
+            <span><i class="fa-solid fa-pen text-sky-300 mr-1"></i>編輯中譯</span>
+            <span><i class="fa-regular fa-star text-amber-300 mr-1"></i>難句</span>
+            <span><i class="fa-regular fa-circle-check text-emerald-300 mr-1"></i>練好(總複習)</span>
+            <span><i class="fa-solid fa-link text-slate-300 mr-1"></i>合併下句(按2下)</span>
+            <span><i class="fa-regular fa-trash-can text-rose-300 mr-1"></i>刪除(按2下)</span>
+          </div>
         </div>
       </div>
-      <div id="sentenceListContainer" class="p-3.5 overflow-y-auto space-y-2 flex-1"></div>
+      <div id="sentenceListContainer" class="p-2.5 sm:p-3.5 overflow-y-auto space-y-2 flex-1"></div>
     </div>
   </div>
 
