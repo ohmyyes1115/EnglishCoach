@@ -228,6 +228,13 @@
           <button id="btnToggleHardMark" type="button" title="把這一句標成難句，或取消標記" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
             ☆ 難句
           </button>
+          <button id="btnToggleTodoMark" type="button" title="把這一句加入待辦（之後要查、要做的句子），或取消" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
+            📌 待辦
+          </button>
+          <!-- Shown while at least one sentence, in any pack, is set aside -->
+          <button id="btnOpenTodoList" type="button" title="查看所有教材的待辦句子" class="hidden px-2.5 py-1 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-400/60 text-fuchsia-200 font-sans font-bold transition">
+            🗂️ 待辦
+          </button>
           <button id="btnToggleHardOnly" type="button" title="只播放標成難句的句子，其他句子跳過；再按一次恢復全部" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
             🎯 只練難句
           </button>
@@ -681,6 +688,27 @@
         </div>
       </div>
       <div id="sentenceListContainer" class="p-3.5 overflow-y-auto space-y-2 flex-1"></div>
+    </div>
+  </div>
+
+  <!-- MODAL 2A: SENTENCES SET ASIDE ("待辦"), ACROSS ALL PACKS -->
+  <div id="modalTodoList" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+      <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <h2 id="todoListTitle" class="text-sm sm:text-base font-black text-white">🗂️ 待辦句子</h2>
+          <p class="text-[11px] text-slate-400">所有教材裡加入待辦的句子。可以寫下想查什麼；「AI 簡答」和「Live 問這句」會先跳到那一句再開始；處理完按「完成」移出清單</p>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button id="btnTodoReturn" type="button" title="回到查看待辦之前練到的那一句" class="hidden px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-300 text-xs font-bold whitespace-nowrap">
+            ↩️ 回原本位置
+          </button>
+          <button id="btnCloseTodoList" type="button" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+        </div>
+      </div>
+      <div id="todoListContainer" class="p-3.5 overflow-y-auto space-y-2 flex-1"></div>
     </div>
   </div>
 

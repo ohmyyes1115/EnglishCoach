@@ -10,6 +10,7 @@ import {
   stripLineNumber,
   sanitizeWordTimes,
   storedSentenceLevel,
+  todoFieldsOf,
   MANUAL_ZH_SOURCE
 } from './state-storage.js';
 
@@ -379,11 +380,14 @@ export function unlockiOSAudioAndSpeechSynchronously() {
 // CONFIRMATION TONES (actions done without looking at the screen)
 // ==========================================
 // Each cue is a short run of notes; the shape tells them apart by ear:
-// two notes = one sentence's mark (higher pair: "mastered"), three notes = a mode that plays only the
-// marked sentences, rising = on, falling = off, two low notes of the same pitch = nothing was done.
+// two notes = one sentence's mark (higher pair: "mastered"; a whole octave apart: "待辦"), three notes =
+// a mode that plays only the marked sentences, rising = on, falling = off, two low notes of the same
+// pitch = nothing was done.
 const CUE_TONES = {
   hardOn: [659, 988],
   hardOff: [988, 659],
+  todoOn: [523, 1047],
+  todoOff: [1047, 523],
   masteredOn: [880, 1319],
   masteredOff: [1319, 880],
   modeOn: [523, 659, 784],
@@ -1417,6 +1421,7 @@ function writePackBackupInto(zip, pack) {
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
       mastered: Boolean(it.mastered),
+      ...todoFieldsOf(it),
       level: storedSentenceLevel(it.level),
       wordTimes: sanitizeWordTimes(it.wordTimes),
       durationSec: Number(it.durationSec) || 2.8,
@@ -1884,6 +1889,7 @@ async function restorePackFromBackupZip(zip, onStatusUpdate) {
       wordNotes,
       hard: src.hard === true,
       mastered: src.mastered === true,
+      ...todoFieldsOf(src),
       level: storedSentenceLevel(src.level),
       wordTimes: sanitizeWordTimes(src.wordTimes),
       audioDataUri,

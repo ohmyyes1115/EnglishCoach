@@ -39,6 +39,8 @@ import {
   safeStorage,
   PACK_TRANSLATE_ZH_SOURCE_PREFIX,
   countHardSentences,
+  countAllTodoSentences,
+  allPacksForMarks,
   isHardOnlyActive,
   hardSentencePosition,
   countMasteredSentences,
@@ -100,6 +102,8 @@ import {
   primeGapSpeechOnGesture,
   toggleHardMarkAt,
   actionToggleHardMark,
+  actionToggleTodoMark,
+  setTodoMarkFor,
   actionToggleHardOnly,
   setMasteredMarkAt,
   actionToggleReviewOnly,
@@ -381,6 +385,9 @@ function renderEmptyStage() {
     hardBtn.textContent = '☆ 難句';
     hardBtn.className = plainButton;
   }
+  const todoBtn = document.getElementById('btnToggleTodoMark');
+  if (todoBtn) todoBtn.className = plainButton;
+  document.getElementById('btnOpenTodoList')?.classList.add('hidden');
   const hardOnlyBtn = document.getElementById('btnToggleHardOnly');
   if (hardOnlyBtn) {
     hardOnlyBtn.textContent = '🎯 只練難句';
@@ -576,6 +583,19 @@ function renderMainStage() {
       ? 'px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 border border-amber-200 text-slate-950 font-sans font-black transition shadow-sm'
       : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
   }
+  const todoBtn = document.getElementById('btnToggleTodoMark');
+  if (todoBtn) {
+    todoBtn.className = item.todo
+      ? 'px-2.5 py-1 rounded-lg bg-fuchsia-400 hover:bg-fuchsia-300 border border-fuchsia-200 text-slate-950 font-sans font-black transition shadow-sm'
+      : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition';
+  }
+  // The number runs across all packs: the list is looked through in one go, whatever pack is open
+  const todoTotal = countAllTodoSentences();
+  const todoListBtn = document.getElementById('btnOpenTodoList');
+  if (todoListBtn) {
+    todoListBtn.textContent = `🗂️ 待辦 ${todoTotal} 句`;
+    todoListBtn.classList.toggle('hidden', todoTotal === 0);
+  }
   const hardOnlyBtn = document.getElementById('btnToggleHardOnly');
   if (hardOnlyBtn) {
     hardOnlyBtn.textContent = hardOnlyActive
@@ -705,6 +725,7 @@ function refreshKeyHints() {
     liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問或說「我要回報 bug」；通話中再按即可掛斷）'],
     copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
     hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
+    todo: ['btnToggleTodoMark', '把這一句加入待辦（之後要查、要做的句子），或取消'],
     hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部'],
     reviewOnly: ['btnToggleReviewOnly', '只播放練好的句子，依序循環，其他句子跳過；再按一次恢復全部'],
     wordDone: ['btnWordDone', '這一句練好了：標成練好（之後可以總複習）並結束逐字練習']
@@ -1785,6 +1806,12 @@ function bindAllEvents() {
 
   safeOn('btnCopySentence', 'click', triggerCopyCurrentSentence);
   safeOn('btnToggleHardMark', 'click', actionToggleHardMark);
+  safeOn('btnToggleTodoMark', 'click', () => {
+    // The button shows the sentence on screen and marks that one (the key goes by what was just heard)
+    const pack = state.currentPack;
+    const item = pack?.items?.[state.currentIndex];
+    if (item) setTodoMarkFor(pack, item, !item.todo);
+  });
   safeOn('btnToggleHardOnly', 'click', actionToggleHardOnly);
   safeOn('btnToggleReviewOnly', 'click', actionToggleReviewOnly);
 
@@ -1837,6 +1864,8 @@ function bindAllEvents() {
     const id = e.target.value;
     const found = state.packs.find(p => p.id === id);
     if (found) {
+      // Packs only visited from the "待辦" list get their remembered progress back first
+      endTodoVisit(false);
       pausePlaybackInPlace('切換教材');
       setReadyBackup(null);
       state.currentPack = found;
@@ -2361,6 +2390,193 @@ function bindAllEvents() {
     const offset = row.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
     container.scrollTop = Math.max(0, offset - (container.clientHeight - row.offsetHeight) / 2);
   };
+  // ----- "待辦" list: the sentences set aside while listening, across all packs -----
+  const modalTodo = document.getElementById('modalTodoList');
+  // Looking into a sentence moves the player to it, which also overwrites the remembered progress of
+  // its pack. Where the listener was before the first move, and the progress of every pack touched
+  // since, are kept here so that "回原本位置" (or picking a pack by hand) puts all of it back.
+  let todoReturnPoint = null; // { pack, index, progress: Map(packId -> progress before the visit) }
+
+  const goToTodoSentence = (pack, item) => {
+    const index = pack.items.indexOf(item);
+    if (index < 0 || !allPacksForMarks().includes(pack)) return false;
+    if (getWordPracticeView()) exitWordPractice({ silent: true });
+    if (state.isPlaying) pausePlaybackInPlace('查看待辦句子');
+    const moving = state.currentPack !== pack || state.currentIndex !== index;
+    if (moving && !todoReturnPoint && state.currentPack) {
+      todoReturnPoint = {
+        pack: state.currentPack,
+        index: state.currentIndex,
+        progress: new Map([[state.currentPack.id, state.currentIndex]])
+      };
+    }
+    if (todoReturnPoint && !todoReturnPoint.progress.has(pack.id)) {
+      todoReturnPoint.progress.set(pack.id, Number(state.packProgressMap[pack.id]) || 0);
+    }
+    if (state.currentPack !== pack) {
+      setReadyBackup(null);
+      state.currentPack = pack;
+    }
+    state.currentIndex = index;
+    state.repeatCountCurrent = 1;
+    state.pausedOffsetSec = 0;
+    document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+    savePrefsSync();
+    renderCoursePackDropdown();
+    renderMainStage();
+    return true;
+  };
+
+  // Ends the visit: the remembered progress goes back to what it was; with goBack the player returns
+  // to the sentence it was on as well. Returns false when there was nothing to go back to.
+  const endTodoVisit = (goBack) => {
+    const point = todoReturnPoint;
+    todoReturnPoint = null;
+    if (!point) return false;
+    point.progress.forEach((progress, packId) => {
+      if (state.packs.some((p) => p.id === packId)) state.packProgressMap[packId] = progress;
+    });
+    if (!goBack) return true;
+    if (!allPacksForMarks().includes(point.pack) || !point.pack.items.length) {
+      savePrefsSync();
+      return false;
+    }
+    if (getWordPracticeView()) exitWordPractice({ silent: true });
+    if (state.isPlaying) pausePlaybackInPlace('回到原本位置');
+    if (state.currentPack !== point.pack) {
+      setReadyBackup(null);
+      state.currentPack = point.pack;
+    }
+    state.currentIndex = Math.min(point.index, point.pack.items.length - 1);
+    state.repeatCountCurrent = 1;
+    state.pausedOffsetSec = 0;
+    document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+    savePrefsSync();
+    renderCoursePackDropdown();
+    renderMainStage();
+    return true;
+  };
+
+  const TODO_ROW_BTN = 'px-2.5 py-1.5 rounded-xl border font-bold transition';
+  const buildTodoRow = (pack, it) => {
+    const idx = pack.items.indexOf(it);
+    const isHere = pack === state.currentPack && idx === state.currentIndex;
+    const row = document.createElement('div');
+    row.className = `p-3 rounded-2xl border space-y-2 ${isHere ? 'bg-sky-500/10 border-sky-400/60' : 'bg-slate-950 border-slate-800'}`;
+    row.innerHTML = `
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <div class="text-sm font-extrabold text-white break-words">${escapeHtml(it.en)}</div>
+          ${it.zh ? `<div class="text-xs text-sky-400 break-words">${escapeHtml(it.zh)}</div>` : ''}
+        </div>
+        <span class="font-mono text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">#${formatIdx(idx + 1)}</span>
+      </div>
+      <textarea data-todo-note="1" rows="2" maxlength="2000" placeholder="想查什麼、想做什麼？（可以留空）" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-base text-white focus:outline-none focus:border-fuchsia-400"></textarea>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button type="button" data-todo-jump="1" title="跳到這一句並播放" class="${TODO_ROW_BTN} bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200">▶️ 跳到這句</button>
+        <button type="button" data-todo-ai="1" title="跳到這一句，並開啟 AI 簡答" class="${TODO_ROW_BTN} bg-violet-500/20 hover:bg-violet-500/30 border-violet-400/60 text-violet-200">💡 AI 簡答</button>
+        <button type="button" data-todo-live="1" title="跳到這一句，並用 GPT-Live 語音問這一句" class="${TODO_ROW_BTN} bg-cyan-500/20 hover:bg-cyan-500/30 border-cyan-400/60 text-cyan-200">🗣️ Live 問這句</button>
+        <button type="button" data-todo-done="1" title="處理完了：移出待辦清單，寫下的內容一併清掉" class="${TODO_ROW_BTN} ml-auto bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/60 text-emerald-200">✅ 完成</button>
+      </div>
+    `;
+
+    const noteEl = row.querySelector('[data-todo-note]');
+    noteEl.value = it.todoNote || '';
+    let noteTimerId = null;
+    const saveNote = async () => {
+      clearTimeout(noteTimerId);
+      noteTimerId = null;
+      const text = noteEl.value.trim();
+      if (text === (it.todoNote || '')) return;
+      it.todoNote = text;
+      if (!state.packs.includes(pack)) return;
+      const saved = await savePackToDB(pack);
+      if (!saved) {
+        playCueTone('denied');
+        showGiantHud('⚠️', '待辦的內容沒有存進裝置', '重新整理後會遺失（詳見診斷紀錄）', 'border-rose-400/90');
+      }
+    };
+    // Stored a moment after the typing stops, and at once when the field is left
+    noteEl.addEventListener('input', () => {
+      clearTimeout(noteTimerId);
+      noteTimerId = setTimeout(saveNote, 900);
+    });
+    noteEl.addEventListener('change', saveNote);
+
+    const openOnStage = async (then) => {
+      await saveNote();
+      if (!goToTodoSentence(pack, it)) {
+        renderTodoList();
+        return;
+      }
+      modalTodo?.classList.add('hidden');
+      then();
+    };
+    row.querySelector('[data-todo-jump]').addEventListener('click', () => openOnStage(() => playCurrentSentenceClip(false, 0)));
+    row.querySelector('[data-todo-ai]').addEventListener('click', () => openOnStage(() => actionAiExplainCurrentSentence(false)));
+    row.querySelector('[data-todo-live]').addEventListener('click', () => openOnStage(() => openGptLiveAndExplainCurrentSentence()));
+
+    // "完成" drops what was written too, so with something written it takes a second tap
+    const doneBtn = row.querySelector('[data-todo-done]');
+    let doneArmedUntil = 0;
+    doneBtn.addEventListener('click', async () => {
+      if (noteEl.value.trim() && Date.now() > doneArmedUntil) {
+        doneArmedUntil = Date.now() + 4000;
+        doneBtn.textContent = '再按一次移出';
+        setTimeout(() => {
+          if (Date.now() >= doneArmedUntil) doneBtn.textContent = '✅ 完成';
+        }, 4100);
+        return;
+      }
+      clearTimeout(noteTimerId);
+      await setTodoMarkFor(pack, it, false, { showHud: false, clearNote: true });
+      renderTodoList();
+    });
+    return row;
+  };
+
+  const renderTodoList = () => {
+    const box = document.getElementById('todoListContainer');
+    if (!box) return;
+    box.innerHTML = '';
+    let total = 0;
+    allPacksForMarks().forEach((pack) => {
+      const marked = (pack.items || []).filter((it) => it && it.todo);
+      if (!marked.length) return;
+      total += marked.length;
+      const head = document.createElement('div');
+      head.className = 'pt-1 text-xs font-black text-fuchsia-300 break-words';
+      head.textContent = `${pack.name || '未命名教材'}（${marked.length} 句）`;
+      box.appendChild(head);
+      marked.forEach((it) => box.appendChild(buildTodoRow(pack, it)));
+    });
+    if (!total) {
+      const empty = document.createElement('div');
+      empty.className = 'p-4 rounded-2xl bg-slate-950 border border-slate-800 text-xs text-slate-400 leading-relaxed';
+      empty.textContent = '目前沒有待辦句子。播放時按「📌 待辦」或你綁定的按鍵，那一句就會收到這裡。';
+      box.appendChild(empty);
+    }
+    const title = document.getElementById('todoListTitle');
+    if (title) title.textContent = `🗂️ 待辦句子（${total}）`;
+    const point = todoReturnPoint;
+    const stillAway = point && (state.currentPack !== point.pack || state.currentIndex !== point.index);
+    document.getElementById('btnTodoReturn')?.classList.toggle('hidden', !stillAway);
+  };
+
+  safeOn('btnOpenTodoList', 'click', () => {
+    renderTodoList();
+    modalTodo?.classList.remove('hidden');
+  });
+  safeOn('btnCloseTodoList', 'click', () => modalTodo?.classList.add('hidden'));
+  safeOn('btnTodoReturn', 'click', () => {
+    const point = todoReturnPoint;
+    const back = endTodoVisit(true);
+    modalTodo?.classList.add('hidden');
+    if (back) {
+      showGiantHud('↩️', '回到原本位置', `${point.pack.name || ''} 第 #${formatIdx(state.currentIndex + 1)} 句`, 'border-sky-400/90');
+    }
+  });
+
   safeOn('btnOpenSentenceList', 'click', () => {
     renderSentenceList();
     modalList?.classList.remove('hidden');
@@ -2825,6 +3041,7 @@ function bindAllEvents() {
     copy: triggerCopyCurrentSentence,
     ai: () => actionAiExplainCurrentSentence(false),
     hard: actionToggleHardMark,
+    todo: actionToggleTodoMark,
     hardOnly: actionToggleHardOnly,
     reviewOnly: actionToggleReviewOnly,
     wordMode: () => { toggleWordPractice(); },

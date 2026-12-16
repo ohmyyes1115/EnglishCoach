@@ -18,6 +18,7 @@ import {
   savePrefsSync,
   savePackToDB,
   countHardSentences,
+  countAllTodoSentences,
   countMasteredSentences,
   isHardOnlyActive,
   isReviewActive,
@@ -2008,6 +2009,67 @@ export async function setMasteredMarkAt(index, mastered, showHud = true) {
 }
 
 // ==========================================
+// "待辦" SENTENCES: SET ASIDE WHILE LISTENING, LOOKED INTO LATER
+// ==========================================
+// See todoFieldsOf() in state-storage.js. A mark only: playback is not interrupted and nothing about
+// how the sentence is played changes. `pack` need not be the open pack (the list runs across packs).
+// Resolves to false when the sentence is gone or the change could not be stored.
+export async function setTodoMarkFor(pack, item, todo, { showHud = true, clearNote = false } = {}) {
+  const index = pack?.items ? pack.items.indexOf(item) : -1;
+  if (index < 0) return false;
+  item.todo = Boolean(todo);
+  if (item.todo) {
+    if (!item.todoAt) item.todoAt = Date.now();
+  } else {
+    item.todoAt = 0;
+    // The note stays with a mark taken off by a key press (easily pressed by mistake): marking the
+    // sentence again brings it back. "完成" in the list is the one that drops it.
+    if (clearNote) item.todoNote = '';
+  }
+  playerCallbacks.onRenderMainStage();
+  if (showHud) {
+    const isCurrent = pack === state.currentPack && index === state.currentIndex;
+    const who = isCurrent ? '' : (pack === state.currentPack ? '上一句' : '');
+    // Heard without looking: an octave up = marked, an octave down = unmarked
+    playCueTone(item.todo ? 'todoOn' : 'todoOff');
+    showGiantHud(
+      '📌',
+      item.todo ? `${who}已加入待辦 (#${formatIdx(index + 1)})` : `${who}已取消待辦 (#${formatIdx(index + 1)})`,
+      `全部教材共 ${countAllTodoSentences()} 句待辦`,
+      item.todo ? 'border-fuchsia-400/90' : 'border-slate-500/90'
+    );
+  }
+  if (state.packs.includes(pack)) {
+    const saved = await savePackToDB(pack);
+    if (!saved) {
+      playCueTone('denied');
+      showGiantHud('⚠️', '待辦標記沒有存進裝置', '重新整理後會遺失（詳見診斷紀錄）', 'border-rose-400/90');
+      return false;
+    }
+  }
+  return true;
+}
+
+// The key for the mark (remote, keyboard). Which sentence it is about follows the level feedback
+// (resolveLevelFeedbackTarget): in the first seconds of a new sentence it is the one just heard to its
+// end, the hand having arrived a little late. Pressed again shortly after, it is about the same
+// sentence again wherever playback has moved on to, so a mark set by mistake is taken off by one more
+// press.
+const TODO_SAME_SENTENCE_WITHIN_MS = 8000;
+let lastTodoToggle = null; // { pack, item, atMs }
+
+export function actionToggleTodoMark() {
+  const last = lastTodoToggle;
+  const again = last && Date.now() - last.atMs <= TODO_SAME_SENTENCE_WITHIN_MS
+    && last.pack === state.currentPack && last.pack.items.includes(last.item);
+  const target = again ? last : resolveLevelFeedbackTarget();
+  if (!target) return false;
+  unlockiOSAudioAndSpeechSynchronously();
+  lastTodoToggle = { pack: target.pack, item: target.item, atMs: Date.now() };
+  return setTodoMarkFor(target.pack, target.item, !target.item.todo);
+}
+
+// ==========================================
 // DELETE ONE SENTENCE OF AN IMPORTED PACK
 // ==========================================
 // Removes the sentence (its audio lives inside the item, so it goes too) and keeps the position on the
@@ -2089,6 +2151,10 @@ export async function mergeSentenceWithNext(index) {
     wordNotes: { ...(second.wordNotes || {}), ...(first.wordNotes || {}) },
     hard: Boolean(first.hard || second.hard),
     mastered: Boolean(first.mastered && second.mastered),
+    // Set aside when either half was; both notes are kept
+    todo: Boolean(first.todo || second.todo),
+    todoNote: joinText(first.todoNote || '', second.todoNote || '', '\n'),
+    todoAt: Number(first.todoAt) || Number(second.todoAt) || 0,
     // The harder of the two levels; unrated when neither half was rated
     level: (first.level || second.level) ? Math.min(sentenceLevelOf(first), sentenceLevelOf(second)) : 0,
     wordTimes: timesA && timesB

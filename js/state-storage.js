@@ -52,6 +52,8 @@ export const DEFAULT_KEYMAP = {
   copy:    { label: '複製本句英文並暫停', codes: ['KeyC'] },
   ai:      { label: 'AI 簡答翻譯與解析', codes: ['KeyE', 'KeyA'] },
   hard:    { label: '標記 / 取消難句', codes: ['KeyH'] },
+  // "待辦": a sentence set aside to look into later (see item.todo)
+  todo:    { label: '標記 / 取消待辦（之後要查、要做的句子）', codes: ['KeyT'] },
   hardOnly: { label: '只練難句 開 / 關', codes: ['KeyF'] },
   reviewOnly: { label: '總複習 開 / 關（只播練好的句子）', codes: ['KeyV'] },
   // Word-by-word practice. While it runs, 上一句 / 下一句 move one word, 切換語速 speeds up and
@@ -325,6 +327,29 @@ export function sanitizeWordTimes(raw) {
   return out;
 }
 
+// item.todo "待辦": the sentence was set aside while listening, to look into later (a follow-up
+// question, something to read up on). It says nothing about how well the sentence is practised and
+// changes nothing in playback. item.todoNote is what the listener wants to do with it, written
+// afterwards in the list; item.todoAt is when it was marked (ms). The list runs across all packs.
+export function todoFieldsOf(item) {
+  return {
+    todo: item?.todo === true,
+    todoNote: typeof item?.todoNote === 'string' ? item.todoNote.slice(0, 2000) : '',
+    todoAt: Number(item?.todoAt) > 0 ? Number(item.todoAt) : 0
+  };
+}
+
+// Every pack a mark can sit in: the stored packs, and the open one when it is not stored
+export function allPacksForMarks() {
+  const packs = [...state.packs];
+  if (state.currentPack && !packs.includes(state.currentPack)) packs.push(state.currentPack);
+  return packs;
+}
+
+export function countAllTodoSentences() {
+  return allPacksForMarks().reduce((sum, pack) => sum + (pack?.items || []).filter((it) => it && it.todo).length, 0);
+}
+
 export function sanitizePackForIndexedDB(pack) {
   return {
     id: pack.id,
@@ -341,6 +366,7 @@ export function sanitizePackForIndexedDB(pack) {
       wordNotes: (it.wordNotes && typeof it.wordNotes === 'object') ? it.wordNotes : {},
       hard: Boolean(it.hard),
       mastered: Boolean(it.mastered),
+      ...todoFieldsOf(it),
       level: storedSentenceLevel(it.level),
       wordTimes: sanitizeWordTimes(it.wordTimes),
       audioDataUri: it.audioDataUri || null,
