@@ -49,6 +49,7 @@ const liveState = {
   timerId: null,
   // Auto-prompt & wake policy state
   usesSpeechWakePolicy: false,
+  reportMode: false, // opened while paused: go straight into issue reporting without a sentence topic
   pendingAutoPromptText: '',
   pendingAutoCommentary: '',
   pendingAutoPromptSent: false,
@@ -87,11 +88,11 @@ let liveCallbacks = {
 // ==========================================
 // VOICE ISSUE REPORTS
 // ==========================================
-// The user says during a call (including one opened via "Live 問這句") that they want to report a
-// bug or an idea about the app. The Live model cannot call a function in the browser, so the
-// instructions make it end such a report with a fixed spoken phrase, and the app picks that phrase
-// out of the model's transcript and stores the report on this device together with what the app was
-// doing at that moment.
+// The user can enter report mode directly by opening GPT-Live while paused (no sentence topic), or
+// say during any call that they want to report a bug or an idea about the app. The Live model cannot
+// call a function in the browser, so the instructions make it end such a report with a fixed spoken
+// phrase, and the app picks that phrase out of the model's transcript and stores the report on this
+// device together with what the app was doing at that moment.
 const ISSUE_REPORTS_LS_KEY = 'car_shadow_issue_reports_v1';
 const ISSUE_REPORTS_MAX = 40;
 // Spoken by the model once it has understood the report (also matched in simplified characters)
@@ -102,6 +103,15 @@ const REPORT_INTENT_RE = /[回匯汇][報报]|反[應映].{0,4}(?:問題|bug|建
 const REPORT_SETTLE_MS = 2500;
 const AUTO_EXPLAIN_PROMPT = '什麼意思';
 const AUTO_EXPLAIN_TURN_TEXT = `[文字] ${AUTO_EXPLAIN_PROMPT}`;
+const REPORT_BUTTON_PROMPT = '我要回報問題';
+const REPORT_BUTTON_TURN_TEXT = `[文字] ${REPORT_BUTTON_PROMPT}`;
+const REPORT_BUTTON_COMMENTARY = 'The user opened GPT-Live while paused to report a problem or suggestion about this app (no sentence topic). Say only this, in Traditional Chinese (Taiwan): 「請說，你想回報什麼問題或建議？」 Then listen and follow the app feedback rule.';
+const REPORT_MODE_INSTRUCTIONS = [
+  'You are a concise, friendly Traditional Chinese (Taiwan) note taker for an English learning app.',
+  'This call was opened directly in issue-reporting mode with no practice sentence topic: the user wants to report a bug, a problem, or a feature suggestion about this app, not to practice English.',
+  'Speak only Traditional Chinese (Taiwan) unless the user asks otherwise. Do not bring up any lesson sentence, do not coach English, and do not troubleshoot, explain, or defend the app.',
+  'Listen carefully, ask at most one short clarifying question if needed, confirm each report using the required "回報已記錄：..." phrase, and briefly ask if there is anything else to report (unless the user already asked to end the call).'
+].join(' ');
 const REPORT_RULE = [
   'App feedback rule: at any time — even right after you begin explaining a sentence — if the user says they want to report a bug, a problem or an improvement idea about this app',
   '(for example "回報 bug", "我要回報問題", "我要回報", "幫我回報一個建議", "反應一個問題", "report a bug"), immediately stop explaining or coaching and act as a note taker.',
@@ -163,7 +173,7 @@ function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
     .map((t) => ({ who: t.speaker === 'user' ? '你' : 'GPT', text: String(t.text || '').trim().slice(0, 600) }))
     .filter((t) => t.text);
   const userWords = transcript
-    .filter((t) => t.who === '你' && t.text !== AUTO_EXPLAIN_TURN_TEXT)
+    .filter((t) => t.who === '你' && t.text !== AUTO_EXPLAIN_TURN_TEXT && t.text !== REPORT_BUTTON_TURN_TEXT)
     .map((t) => t.text)
     .join(' ')
     .trim();
@@ -464,9 +474,14 @@ function readConfigFromUI() {
   return { model, voice, standbySec, useCurrentSentence, instructions, endpoint };
 }
 
-function saveGptLiveConfigFromUI() {
+function saveGptLiveConfigFromUI({ preserveUseCurrentSentence = false } = {}) {
   const cfg = readConfigFromUI();
-  safeStorage.setItem(GPT_LIVE_CONFIG_LS_KEY, JSON.stringify(cfg));
+  if (preserveUseCurrentSentence) {
+    const saved = loadGptLiveConfig();
+    safeStorage.setItem(GPT_LIVE_CONFIG_LS_KEY, JSON.stringify({ ...cfg, useCurrentSentence: saved.useCurrentSentence }));
+  } else {
+    safeStorage.setItem(GPT_LIVE_CONFIG_LS_KEY, JSON.stringify(cfg));
+  }
   return cfg;
 }
 
@@ -684,6 +699,9 @@ function buildExplainCommentary(snap, userPrompt = '什麼意思') {
 }
 
 function buildEffectiveInstructions(cfg, opts = {}) {
+  if (opts.reportMode) {
+    return `${REPORT_MODE_INSTRUCTIONS}\n${REPORT_RULE}\n${END_CALL_RULE}`;
+  }
   let text = cfg.instructions || DEFAULT_LIVE_INSTRUCTIONS;
   const includeSentence = Boolean(opts.forceIncludeSentence || cfg.useCurrentSentence);
   const snap = includeSentence ? getCurrentSentenceSnapshot() : null;
@@ -702,6 +720,20 @@ function buildEffectiveInstructions(cfg, opts = {}) {
 function renderCurrentSentencePreview() {
   const el = document.getElementById('gptLiveCurrentSentencePreview');
   if (!el) return;
+  const isReport = Boolean(liveState.reportMode);
+  const inCall = liveState.status !== 'idle';
+  const box = document.getElementById('gptLiveCurrentSentenceBox');
+  if (box) {
+    ['bg-sky-950/30', 'border-sky-500/30'].forEach((c) => box.classList.toggle(c, !isReport));
+    ['bg-amber-950/30', 'border-amber-500/40'].forEach((c) => box.classList.toggle(c, isReport));
+  }
+  document.getElementById('gptLiveSentenceOptRow')?.classList.toggle('hidden', isReport && inCall);
+  if (isReport) {
+    el.textContent = inCall
+      ? '🐞 回報問題'
+      : '🐞 回報流程（不帶主題；勾選上方可改練本句）';
+    return;
+  }
   const snap = getCurrentSentenceSnapshot();
   if (!snap || !snap.en) {
     el.textContent = '目前教材尚無句子';
@@ -900,6 +932,10 @@ function updateLiveStatusUI() {
       btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-sky-500 text-slate-950 text-xs sm:text-sm font-black transition flex items-center justify-center gap-2 opacity-80';
       iconCall.className = 'fa-solid fa-spinner animate-spin';
       labelCall.textContent = '連線中...';
+    } else if (liveState.reportMode) {
+      btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-black shadow-lg shadow-amber-400/25 transition flex items-center justify-center gap-2 disabled:opacity-50';
+      iconCall.className = 'fa-solid fa-bug';
+      labelCall.textContent = '開始語音回報';
     } else {
       btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-black shadow-lg shadow-emerald-500/25 transition flex items-center justify-center gap-2 disabled:opacity-50';
       iconCall.className = 'fa-solid fa-phone';
@@ -922,7 +958,7 @@ function updateLiveStatusUI() {
 
   if (inputText) inputText.disabled = !isConnected;
   if (btnSendText) btnSendText.disabled = !isConnected;
-  if (btnInject) btnInject.classList.toggle('hidden', !isConnected);
+  if (btnInject) btnInject.classList.toggle('hidden', !isConnected || liveState.reportMode);
 
   updateLiveTimerAndCostUI();
 }
@@ -1104,16 +1140,17 @@ function pausePlaybackForLive(reasonLabel) {
   clearResumePlaybackTimer();
   if (pauseWordPractice()) {
     liveState.resumePlaybackMode = 'word';
-    return;
+    return true;
   }
   if (state.isPlaying) {
     pausePlaybackInPlace(reasonLabel);
     liveState.resumePlaybackMode = 'main';
-    return;
+    return true;
   }
   if (carryOverMode && !liveState.resumePlaybackMode) {
     liveState.resumePlaybackMode = carryOverMode;
   }
+  return Boolean(liveState.resumePlaybackMode);
 }
 
 function scheduleResumePlaybackAfterCall() {
@@ -1146,6 +1183,10 @@ function scheduleResumePlaybackAfterCall() {
 
 function hideGptLiveModalSurface() {
   closeBalanceEditor();
+  if (liveState.reportMode) {
+    liveState.reportMode = false;
+    renderCurrentSentencePreview();
+  }
   document.getElementById('modalGptLive')?.classList.add('hidden');
   liveCallbacks.onFocusBtCatcher();
 }
@@ -1244,6 +1285,7 @@ function cleanupLiveResources(settleReason = '') {
   resetBillingTrackers();
   liveState.status = 'idle';
   liveState.closeResolve = null;
+  renderCurrentSentencePreview();
   updateLiveStatusUI();
 }
 
@@ -1347,11 +1389,12 @@ export async function startGptLiveSession(options = {}) {
   if (liveState.status !== 'idle') return;
   showLiveAlert('');
 
+  const reportMode = Boolean(options.reportMode);
   const autoPrompt = String(options.autoPrompt || '').trim();
-  const forceIncludeSentence = Boolean(options.forceIncludeSentence);
+  const forceIncludeSentence = !reportMode && Boolean(options.forceIncludeSentence);
   const immediateStart = Boolean(options.immediateStart);
 
-  const cfg = saveGptLiveConfigFromUI();
+  const cfg = saveGptLiveConfigFromUI({ preserveUseCurrentSentence: reportMode });
   const apiKey = String(state.aiConfig?.openaiKey || '').trim();
   const isDefaultOpenAi = /^https:\/\/api\.openai\.com\//i.test(cfg.endpoint);
 
@@ -1369,11 +1412,11 @@ export async function startGptLiveSession(options = {}) {
 
   const seq = ++liveState.sessionSeq;
   resetBillingTrackers();
+  liveState.reportMode = reportMode;
   liveState.usesSpeechWakePolicy = !immediateStart && cfg.standbySec >= 5 && cfg.standbySec <= 60;
-  renderCurrentSentencePreview();
   liveState.pendingAutoPromptText = autoPrompt;
   liveState.pendingAutoCommentary = String(options.autoCommentary || '')
-    || (autoPrompt ? buildExplainCommentary(getCurrentSentenceSnapshot(), autoPrompt) : '');
+    || (autoPrompt ? buildExplainCommentary(reportMode ? null : getCurrentSentenceSnapshot(), autoPrompt) : '');
   liveState.pendingAutoPromptSent = false;
   reportState.turns = [];
   reportState.intentIdx = -1;
@@ -1383,6 +1426,7 @@ export async function startGptLiveSession(options = {}) {
 
   liveState.status = 'connecting';
   liveState.isMuted = false;
+  renderCurrentSentencePreview();
   updateLiveStatusUI();
 
   try {
@@ -1471,7 +1515,7 @@ export async function startGptLiveSession(options = {}) {
     const buildSessionConfig = (includeIdleTimeout) => {
       const sc = {
         model: cfg.model,
-        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt }),
+        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt, reportMode }),
         audio: {
           output: {
             voice: cfg.voice
@@ -1695,25 +1739,47 @@ function saveBalanceFromEditor() {
 // ==========================================
 // PUBLIC MODAL CONTROLS & INITIALIZATION
 // ==========================================
-export function openGptLiveModal() {
+export function openGptLiveModal(options = {}) {
   const modal = document.getElementById('modalGptLive');
-  if (!modal) return;
-  pausePlaybackForLive('開啟 GPT-Live');
+  if (!modal) return { wasPlaying: false, reportMode: false };
+  if (liveState.status !== 'idle') {
+    modal.classList.remove('hidden');
+    return { wasPlaying: Boolean(liveState.resumePlaybackMode), reportMode: Boolean(liveState.reportMode) };
+  }
+  const wasPlaying = pausePlaybackForLive('開啟 GPT-Live');
+  const forceExplain = Boolean(options.forceExplain);
+  const reportMode = typeof options.reportMode === 'boolean'
+    ? options.reportMode
+    : (!wasPlaying && !forceExplain);
+  liveState.reportMode = reportMode;
   const cfg = loadGptLiveConfig();
   applyConfigToUI(cfg);
+  const chkEl = document.getElementById('chkGptLiveUseCurrentSentence');
+  if (chkEl) chkEl.checked = !reportMode;
   renderCurrentSentencePreview();
   closeBalanceEditor();
   showLiveAlert('');
   updateLiveStatusUI();
   modal.classList.remove('hidden');
+  return { wasPlaying, reportMode };
 }
 
-export function openGptLiveAndExplainCurrentSentence() {
+export function openGptLiveAndExplainCurrentSentence(options = {}) {
   if (liveState.status !== 'idle' || liveState.stopPromise || liveState.closeModalPromise) {
     return closeGptLiveModal();
   }
+  const forceExplain = Boolean(options.forceExplain);
+  const { reportMode } = openGptLiveModal({ forceExplain });
+  if (reportMode) {
+    startGptLiveSession({
+      autoPrompt: REPORT_BUTTON_PROMPT,
+      autoCommentary: REPORT_BUTTON_COMMENTARY,
+      reportMode: true,
+      immediateStart: true
+    });
+    return;
+  }
   const snap = getCurrentSentenceSnapshot();
-  openGptLiveModal();
   if (!snap || !snap.en) {
     showLiveAlert('⚠️ 目前沒有可解說的句子，請先載入教材（若要直接語音對話或回報問題，可點下方「🎙️ 開始即時對話」）。');
     return;
@@ -1770,7 +1836,16 @@ export function initGptLiveModule(cbs = {}) {
   safeOn('btnGptLiveToggleCall', 'click', () => {
     if (liveState.status === 'idle') {
       liveCallbacks.onFocusBtCatcher();
-      startGptLiveSession();
+      if (liveState.reportMode) {
+        startGptLiveSession({
+          autoPrompt: REPORT_BUTTON_PROMPT,
+          autoCommentary: REPORT_BUTTON_COMMENTARY,
+          reportMode: true,
+          immediateStart: true
+        });
+      } else {
+        startGptLiveSession();
+      }
     } else {
       closeGptLiveModal();
     }
@@ -1837,15 +1912,24 @@ export function initGptLiveModule(cbs = {}) {
     }
   });
 
+  safeOn('chkGptLiveUseCurrentSentence', 'change', () => {
+    const chkEl = document.getElementById('chkGptLiveUseCurrentSentence');
+    if (chkEl?.checked && liveState.reportMode && liveState.status === 'idle') {
+      liveState.reportMode = false;
+      renderCurrentSentencePreview();
+      updateLiveStatusUI();
+    }
+    saveGptLiveConfigFromUI();
+  });
+
   [
     'selectGptLiveModel',
     'selectGptLiveVoice',
     'selectGptLiveStandby',
-    'chkGptLiveUseCurrentSentence',
     'textareaGptLiveInstructions',
     'inputGptLiveEndpoint'
   ].forEach((id) => {
-    safeOn(id, 'change', saveGptLiveConfigFromUI);
+    safeOn(id, 'change', () => saveGptLiveConfigFromUI({ preserveUseCurrentSentence: liveState.reportMode }));
   });
 
   window.addEventListener('beforeunload', () => {

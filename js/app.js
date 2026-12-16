@@ -724,7 +724,7 @@ function refreshKeyHints() {
 
   const titledButtons = {
     ai: ['btnAiExplain', '一鍵翻譯本句並由 AI 簡答核心單字與句型'],
-    liveExplain: ['btnGptLiveExplainSentence', '一鍵開啟 GPT-Live 並自動詢問目前句子「什麼意思」（立即語音講解，可直接開口追問或說「我要回報 bug」；通話中再按即可掛斷）'],
+    liveExplain: ['btnGptLiveExplainSentence', '播放中按：一鍵開啟 GPT-Live 並自動帶入目前句子語音講解；暫停時按：直接進入語音回報流程（不帶主題）；通話中再按即可掛斷'],
     copy: ['btnCopySentence', '點擊複製本句乾淨英文並自動原地暫停'],
     hard: ['btnToggleHardMark', '把這一句標成難句，或取消標記'],
     todo: ['btnToggleTodoMark', '把這一句加入待辦（之後要查、要做的句子），或取消'],
@@ -888,7 +888,7 @@ function renderDiagLogList() {
   const reports = loadIssueReports();
   addHeading(
     `🐞 語音回報（${reports.length}）`,
-    'GPT-Live 通話中（包含按「🗣️ Live 問這句」開啟時）說「我要回報 bug」或「我要回報問題」留下的紀錄。複製紀錄時會依所選範圍一起複製；「清空」不會刪掉這裡。'
+    '暫停時進 GPT-Live 直接回報，或在通話中說「我要回報 bug」留下的紀錄。複製紀錄時會依所選範圍一起複製；「清空」不會刪掉這裡。'
   );
   if (reports.length === 0) {
     addEmpty('還沒有回報。');
@@ -2593,7 +2593,7 @@ function bindAllEvents() {
     };
     row.querySelector('[data-todo-jump]').addEventListener('click', () => openOnStage(() => playCurrentSentenceClip(false, 0)));
     row.querySelector('[data-todo-ai]').addEventListener('click', () => openOnStage(() => actionAiExplainCurrentSentence(false)));
-    row.querySelector('[data-todo-live]').addEventListener('click', () => openOnStage(() => openGptLiveAndExplainCurrentSentence()));
+    row.querySelector('[data-todo-live]').addEventListener('click', () => openOnStage(() => openGptLiveAndExplainCurrentSentence({ forceExplain: true })));
 
     // "完成" drops what was written too, so with something written it takes a second tap
     const doneBtn = row.querySelector('[data-todo-done]');

@@ -65,8 +65,8 @@ export const DEFAULT_KEYMAP = {
   // Feedback for "逐句自動調整" (see SENTENCE_LEVELS): one level up / down for the current sentence
   easier: { label: '這句輕鬆（升一級：更快、少念幾遍）', codes: ['KeyU'] },
   harder: { label: '這句吃力（降一級：更慢、多念幾遍）', codes: ['KeyJ'] },
-  // One-press GPT-Live shortcut (start explaining/reporting, or hang up while a call is active)
-  liveExplain: { label: 'Live 問這句（語音講解本句 / 回報；通話中再按掛斷）', codes: ['KeyQ'] }
+  // One-press GPT-Live shortcut (explain current sentence while playing, report directly while paused, hang up while active)
+  liveExplain: { label: 'Live 問這句（播放中講解本句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] }
 };
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
