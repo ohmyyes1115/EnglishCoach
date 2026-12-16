@@ -1669,13 +1669,31 @@ function bindLandscapeDrivingView() {
 // EVENT BINDINGS & MODAL CONTROLLERS
 // ==========================================
 function bindAllEvents() {
-  // The first tap on anything clickable, or key press, primes the built-in voice for the Chinese
-  // reading (see primeGapSpeechOnGesture): done ahead of Play, the first clip need not wait for it
+  // The first tap anywhere, or key press, primes the built-in voice for the Chinese reading (see
+  // primeGapSpeechOnGesture): done ahead of Play, the first clip need not wait for it
   const primeSpeechOnGesture = (e) => {
     if (e.isTrusted) primeGapSpeechOnGesture();
   };
   document.addEventListener('click', primeSpeechOnGesture, { capture: true, passive: true });
   document.addEventListener('keydown', primeSpeechOnGesture, { capture: true, passive: true });
+  // The iPhone sends no click for a tap on an empty part of the page, so a finger lifted where it went
+  // down counts as well. Only a short, still touch: iOS does not take a swipe, a scroll or a long
+  // press as a user action, and a priming it ignored must not be remembered as done.
+  const PRIME_TAP_MAX_TRAVEL_PX = 10;
+  const PRIME_TAP_MAX_MS = 700;
+  let primeTapPress = null; // { id, x, y, atMs } of the touch that may turn out to be a tap
+  document.addEventListener('pointerdown', (e) => {
+    primeTapPress = e.isPrimary ? { id: e.pointerId, x: e.clientX, y: e.clientY, atMs: Date.now() } : null;
+  }, { capture: true, passive: true });
+  document.addEventListener('pointercancel', () => { primeTapPress = null; }, { capture: true, passive: true });
+  document.addEventListener('pointerup', (e) => {
+    const press = primeTapPress;
+    primeTapPress = null;
+    if (!press || e.pointerId !== press.id) return;
+    if (Date.now() - press.atMs > PRIME_TAP_MAX_MS) return;
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > PRIME_TAP_MAX_TRAVEL_PX) return;
+    primeSpeechOnGesture(e);
+  }, { capture: true, passive: true });
 
   const masterAudio = document.getElementById('masterAudio');
   if (masterAudio) {
