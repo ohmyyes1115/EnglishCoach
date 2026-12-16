@@ -26,11 +26,23 @@ import { recordSpend, usdToTwd } from './cost.js';
 
 const GPT_LIVE_CONFIG_LS_KEY = 'car_shadow_gpt_live_config_v1';
 const GPT_LIVE_LEDGER_LS_KEY = 'car_shadow_gpt_live_ledger_v1';
+const GPT_LIVE_MIC_GRANTED_LS_KEY = 'car_shadow_gpt_live_mic_granted_v1';
 const DEFAULT_LIVE_ENDPOINT = 'https://api.openai.com/v1/live/sessions';
+// WARP pre-negotiated oai-events data channel ID (skips the DCEP open/ack RTT; supported in Safari/Chrome/Firefox)
+const PRE_NEGOTIATED_DC_ID = 4;
+// OpenAI runs ice-lite on public IPs so an early offer connects via peer-reflexive checks instead of stalling 2s on mDNS/VPN interfaces
+const ICE_GATHER_HARD_CAP_MS = 150;
+const ICE_GATHER_POST_CANDIDATE_MS = 25;
 
 const ACTIVE_RATE_PER_MIN = 0.05;
 const STANDBY_RATE_PER_MIN = 0.02;
 const MIN_INITIAL_ACTIVE_SEC = 15;
+
+// Cached mic permission & protocol capability flags (kept synchronous at tap time to preserve iOS Safari user gesture)
+let cachedMicPermissionState = null; // 'granted' | 'prompt' | 'denied' | null
+let micGrantedThisPage = false;
+let preNegotiatedDcRejected = false;
+const preconnectedOrigins = new Set(['https://api.openai.com']);
 
 const DEFAULT_LIVE_INSTRUCTIONS = [
   'You are a friendly, concise English speaking coach for a B2-level learner.',
@@ -57,6 +69,9 @@ const liveState = {
   resumePlaybackMode: null,
   // Guards against overlapping connect/stop/close flows
   sessionSeq: 0,
+  connectAbortCtrl: null,
+  connectingStageText: '',
+  connectMetrics: null,
   stopPromise: null,
   closeModalPromise: null,
   // Real-time billing trackers
@@ -892,11 +907,15 @@ function updateLiveStatusUI() {
   const btnInject = document.getElementById('btnGptLiveInjectSentence');
 
   const isConnected = liveState.status === 'active' || liveState.status === 'standby';
-  const isBusy = liveState.status === 'connecting' || liveState.status === 'closing';
+  const isClosing = liveState.status === 'closing';
 
   const statusMap = {
     idle: { dot: 'bg-slate-500', label: '待命就緒', cls: 'text-slate-300' },
-    connecting: { dot: 'bg-sky-400 animate-ping', label: '建立 WebRTC 語音連線中...', cls: 'text-sky-300' },
+    connecting: {
+      dot: 'bg-sky-400 animate-ping',
+      label: liveState.connectingStageText || '建立 WebRTC 語音連線中...',
+      cls: 'text-sky-300'
+    },
     active: { dot: 'bg-emerald-400 animate-pulse', label: '通話中 (Active・全雙工可隨時插話)', cls: 'text-emerald-300' },
     standby: { dot: 'bg-amber-400 animate-pulse', label: '省費待命中 (Standby・開口即喚醒)', cls: 'text-amber-300' },
     closing: { dot: 'bg-rose-400', label: '正在結束並結算連線...', cls: 'text-rose-300' }
@@ -923,15 +942,19 @@ function updateLiveStatusUI() {
   });
 
   if (btnCall && iconCall && labelCall) {
-    btnCall.disabled = isBusy;
+    btnCall.disabled = isClosing;
     if (isConnected) {
       btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs sm:text-sm font-black shadow-lg shadow-rose-500/25 transition flex items-center justify-center gap-2 disabled:opacity-50';
       iconCall.className = 'fa-solid fa-phone-slash';
       labelCall.textContent = '結束通話';
     } else if (liveState.status === 'connecting') {
-      btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-sky-500 text-slate-950 text-xs sm:text-sm font-black transition flex items-center justify-center gap-2 opacity-80';
+      btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs sm:text-sm font-black shadow-lg shadow-sky-500/25 transition flex items-center justify-center gap-2';
       iconCall.className = 'fa-solid fa-spinner animate-spin';
-      labelCall.textContent = '連線中...';
+      labelCall.textContent = '取消連線';
+    } else if (isClosing) {
+      btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-rose-500/70 text-white text-xs sm:text-sm font-black transition flex items-center justify-center gap-2 opacity-75';
+      iconCall.className = 'fa-solid fa-spinner animate-spin';
+      labelCall.textContent = '結算中...';
     } else if (liveState.reportMode) {
       btnCall.className = 'flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-black shadow-lg shadow-amber-400/25 transition flex items-center justify-center gap-2 disabled:opacity-50';
       iconCall.className = 'fa-solid fa-bug';
@@ -1084,23 +1107,184 @@ function clearTranscriptUI() {
 // ==========================================
 // WEBRTC & OAI-EVENTS DATA CHANNEL CORE
 // ==========================================
-function waitForIceGatheringComplete(pc, timeoutMs = 2000) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+function stopMediaStream(stream) {
+  if (!stream || typeof stream.getTracks !== 'function') return;
+  stream.getTracks().forEach((track) => {
+    try { track.stop(); } catch (e) {}
+  });
+}
+
+function warmEndpointOrigin(endpoint) {
+  try {
+    const u = new URL(String(endpoint || DEFAULT_LIVE_ENDPOINT));
+    if (u.protocol !== 'https:') return;
+    const origin = u.origin;
+    if (preconnectedOrigins.has(origin)) return;
+    preconnectedOrigins.add(origin);
+    if (typeof document === 'undefined' || !document.head) return;
+    const link = document.createElement('link');
+    link.rel = 'preconnect';
+    link.href = origin;
+    link.crossOrigin = 'anonymous';
+    document.head.appendChild(link);
+  } catch (e) {}
+}
+
+function initMicPermissionWatcher() {
+  if (!navigator.permissions || typeof navigator.permissions.query !== 'function') return;
+  try {
+    navigator.permissions.query({ name: 'microphone' }).then((status) => {
+      if (!status) return;
+      cachedMicPermissionState = status.state || null;
+      if (status.state === 'granted') {
+        safeStorage.setItem(GPT_LIVE_MIC_GRANTED_LS_KEY, '1');
+      } else if (status.state === 'denied') {
+        safeStorage.removeItem(GPT_LIVE_MIC_GRANTED_LS_KEY);
+      }
+      try {
+        status.onchange = () => {
+          cachedMicPermissionState = status.state || null;
+          if (status.state === 'granted') {
+            safeStorage.setItem(GPT_LIVE_MIC_GRANTED_LS_KEY, '1');
+          } else if (status.state === 'denied') {
+            micGrantedThisPage = false;
+            safeStorage.removeItem(GPT_LIVE_MIC_GRANTED_LS_KEY);
+          }
+        };
+      } catch (e) {}
+    }).catch(() => {});
+  } catch (e) {}
+}
+
+// Synchronous check so getUserMedia stays inside the tap gesture without losing iOS Safari activation.
+// Avoids creating a billable OpenAI session on first-ever prompt or when mic is denied/prompting.
+function canStartSignalingInParallelWithMic() {
+  if (cachedMicPermissionState === 'denied') return false;
+  if (micGrantedThisPage) return true;
+  if (cachedMicPermissionState === 'granted') return true;
+  if (cachedMicPermissionState === 'prompt') return false;
+  return safeStorage.getItem(GPT_LIVE_MIC_GRANTED_LS_KEY) === '1';
+}
+
+function markMicPermissionGranted() {
+  micGrantedThisPage = true;
+  safeStorage.setItem(GPT_LIVE_MIC_GRANTED_LS_KEY, '1');
+}
+
+function clearMicPermissionGranted() {
+  micGrantedThisPage = false;
+  safeStorage.removeItem(GPT_LIVE_MIC_GRANTED_LS_KEY);
+}
+
+function isMicPermissionError(err) {
+  const name = String(err?.name || '');
+  const msg = String(err?.message || err || '');
+  return name === 'NotAllowedError' || name === 'PermissionDeniedError' || /NotAllowedError|Permission denied/i.test(msg);
+}
+
+function formatLiveStartError(err, rawMsg) {
+  if (err instanceof TypeError || /failed to fetch|load failed|networkerror/i.test(rawMsg)) {
+    return '❌ 連線遭瀏覽器阻擋（CORS 或網路失敗）。OpenAI /v1/live/sessions 若不允許網頁直連，請展開上方「⚙️ 進階設定」填入 Cloudflare Worker / Proxy 中繼網址後再試。';
+  }
+  if (isMicPermissionError(err)) {
+    return '❌ 麥克風權限被拒絕，請在瀏覽器網址列或 iOS 設定中允許麥克風權限。';
+  }
+  return `❌ 無法建立 GPT-Live 連線：${rawMsg}`;
+}
+
+function waitForInitialIceCandidates(
+  pc,
+  maxWaitMs = ICE_GATHER_HARD_CAP_MS,
+  postCandidateMs = ICE_GATHER_POST_CANDIDATE_MS
+) {
+  if (pc.iceGatheringState === 'complete') {
+    return Promise.resolve({ candidates: 0, completed: true });
+  }
   return new Promise((resolve) => {
     let done = false;
-    const finish = () => {
+    let candidateCount = 0;
+    let postTimer = null;
+    const finish = (completed) => {
       if (done) return;
       done = true;
-      pc.removeEventListener('icegatheringstatechange', onStateChange);
-      clearTimeout(timer);
-      resolve();
+      pc.removeEventListener?.('icegatheringstatechange', onStateChange);
+      pc.removeEventListener?.('icecandidate', onCandidate);
+      clearTimeout(hardTimer);
+      if (postTimer) clearTimeout(postTimer);
+      resolve({ candidates: candidateCount, completed });
     };
     const onStateChange = () => {
-      if (pc.iceGatheringState === 'complete') finish();
+      if (pc.iceGatheringState === 'complete') finish(true);
     };
-    const timer = setTimeout(finish, timeoutMs);
-    pc.addEventListener('icegatheringstatechange', onStateChange);
+    const onCandidate = (event) => {
+      if (!event?.candidate) {
+        finish(true);
+        return;
+      }
+      candidateCount += 1;
+      // Pause briefly after the first local host candidate to collect immediate siblings,
+      // then proceed instead of stalling up to 2s waiting for mDNS/IPv6/VPN interfaces.
+      if (!postTimer) {
+        postTimer = setTimeout(() => finish(false), postCandidateMs);
+      }
+    };
+    const hardTimer = setTimeout(() => finish(false), maxWaitMs);
+    pc.addEventListener?.('icegatheringstatechange', onStateChange);
+    pc.addEventListener?.('icecandidate', onCandidate);
   });
+}
+
+function markConnectTiming(key) {
+  const m = liveState.connectMetrics;
+  if (!m || m[key] !== null) return;
+  m[key] = Math.max(0, Math.round(performance.now() - m.startedAtPerf));
+}
+
+function formatMsAsSec(ms) {
+  if (!Number.isFinite(ms)) return '—';
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function logConnectReadyTiming() {
+  const m = liveState.connectMetrics;
+  if (!m || m.loggedReady || typeof window.logDiag !== 'function') return;
+  m.loggedReady = true;
+  const totalMs = m.sessionStartedMs ?? m.dcOpenMs ?? m.remoteDescMs;
+  const flags = [
+    m.parallelMic ? '並行麥克風' : '循序麥克風',
+    m.preNegotiatedDc ? '預協商DC' : '標準DC'
+  ].join('｜');
+  const micPart = m.micReadyMs !== null ? `麥克風 ${formatMsAsSec(m.micReadyMs)}` : '麥克風切換中';
+  const icePart = m.iceDurationMs !== null ? `ICE ${formatMsAsSec(m.iceDurationMs)}` : '';
+  const srvPart = m.signalingDurationMs !== null ? `伺服器 ${formatMsAsSec(m.signalingDurationMs)}` : '';
+  const dtlsPart = (m.sessionStartedMs !== null && m.remoteDescMs !== null)
+    ? `通道 ${formatMsAsSec(Math.max(0, m.sessionStartedMs - m.remoteDescMs))}`
+    : '';
+  const parts = [flags, micPart, icePart, srvPart, dtlsPart].filter(Boolean).join('｜');
+  window.logDiag('INFO', `GPT-Live 接通 ${formatMsAsSec(totalMs)}（${parts}）`);
+}
+
+function logFirstReplyTiming() {
+  const m = liveState.connectMetrics;
+  if (!m || m.loggedFirstReply || typeof window.logDiag !== 'function') return;
+  m.loggedFirstReply = true;
+  markConnectTiming('firstReplyMs');
+  const afterReadyMs = (m.firstReplyMs !== null && m.sessionStartedMs !== null)
+    ? Math.max(0, m.firstReplyMs - m.sessionStartedMs)
+    : null;
+  const extras = [];
+  if (afterReadyMs !== null) extras.push(`接通後 +${formatMsAsSec(afterReadyMs)}`);
+  if (m.micReadyMs !== null) extras.push(`麥克風 ${formatMsAsSec(m.micReadyMs)}`);
+  const detail = extras.length ? `（${extras.join('｜')}）` : '';
+  window.logDiag('INFO', `GPT-Live 首字回應 ${formatMsAsSec(m.firstReplyMs)}${detail}`);
+}
+
+function setConnectingStage(label) {
+  liveState.connectingStageText = label || '';
+  if (liveState.status === 'connecting') {
+    const textEl = document.getElementById('gptLiveStatusText');
+    if (textEl) textEl.textContent = liveState.connectingStageText || '建立 WebRTC 語音連線中...';
+  }
 }
 
 function sendDataChannelEvent(payload) {
@@ -1241,6 +1425,12 @@ function flushPendingAutoPrompt() {
 
 function cleanupLiveResources(settleReason = '') {
   liveState.sessionSeq += 1;
+  if (liveState.connectAbortCtrl) {
+    try { liveState.connectAbortCtrl.abort(); } catch (e) {}
+    liveState.connectAbortCtrl = null;
+  }
+  liveState.connectingStageText = '';
+  liveState.connectMetrics = null;
   clearFarewellTimer();
   flushReportsAtCallEnd();
   if (settleReason && liveState.hasEstablishedWebRtc && !liveState.sessionSettled) {
@@ -1264,9 +1454,7 @@ function cleanupLiveResources(settleReason = '') {
     liveState.pc = null;
   }
   if (liveState.localStream) {
-    liveState.localStream.getTracks().forEach((track) => {
-      try { track.stop(); } catch (e) {}
-    });
+    stopMediaStream(liveState.localStream);
     liveState.localStream = null;
   }
   const remoteAudio = document.getElementById('gptLiveRemoteAudio');
@@ -1294,6 +1482,7 @@ function handleServerEvent(ev) {
   const type = String(ev.type || '');
 
   if (type === 'session.started') {
+    markConnectTiming('sessionStartedMs');
     if (ev.session?.id) liveState.sessionId = ev.session.id;
     const cfg = readConfigFromUI();
     if (!liveState.startedAtMs) liveState.startedAtMs = Date.now();
@@ -1302,7 +1491,13 @@ function handleServerEvent(ev) {
       liveState.status = initialPhase;
       switchBillingPhase(initialPhase);
     }
+    liveState.connectingStageText = '';
     updateLiveStatusUI();
+    const remoteAudio = document.getElementById('gptLiveRemoteAudio');
+    if (remoteAudio && remoteAudio.srcObject) {
+      remoteAudio.play().catch(() => {});
+    }
+    logConnectReadyTiming();
     const modelLabel = ev.session?.model || cfg.model;
     const voiceLabel = ev.session?.audio?.output?.voice || cfg.voice;
     appendSystemTranscriptNote(
@@ -1333,6 +1528,7 @@ function handleServerEvent(ev) {
   }
 
   if (type === 'session.output_transcript.delta') {
+    if (ev.delta) logFirstReplyTiming();
     appendTranscriptDelta('assistant', ev.delta);
     return;
   }
@@ -1395,6 +1591,7 @@ export async function startGptLiveSession(options = {}) {
   const immediateStart = Boolean(options.immediateStart);
 
   const cfg = saveGptLiveConfigFromUI({ preserveUseCurrentSentence: reportMode });
+  warmEndpointOrigin(cfg.endpoint);
   const apiKey = String(state.aiConfig?.openaiKey || '').trim();
   const isDefaultOpenAi = /^https:\/\/api\.openai\.com\//i.test(cfg.endpoint);
 
@@ -1424,37 +1621,56 @@ export async function startGptLiveSession(options = {}) {
   clearReportSettleTimer();
   clearFarewellTimer();
 
+  const startedAtPerf = performance.now();
+  const connectMetrics = {
+    startedAtPerf,
+    parallelMic: false,
+    preNegotiatedDc: false,
+    micReadyMs: null,
+    iceDurationMs: null,
+    signalingDurationMs: null,
+    remoteDescMs: null,
+    dcOpenMs: null,
+    sessionStartedMs: null,
+    firstAudioTrackMs: null,
+    firstReplyMs: null,
+    loggedReady: false,
+    loggedFirstReply: false
+  };
+  liveState.connectMetrics = connectMetrics;
+
   liveState.status = 'connecting';
   liveState.isMuted = false;
+  liveState.connectingStageText = '正在開啟麥克風與建立連線...';
   renderCurrentSentencePreview();
   updateLiveStatusUI();
 
+  let parallelMicError = null;
+
   try {
-    // 1. Capture microphone directly inside user gesture for iOS Safari compatibility
+    // 1. Start microphone capture synchronously inside the user gesture for iOS Safari compatibility
     setAudioSessionTypeSafe('play-and-record');
-    const localStream = await navigator.mediaDevices.getUserMedia({
+    const micPromise = navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true
       }
     });
-    if (seq !== liveState.sessionSeq) {
-      localStream.getTracks().forEach((track) => {
-        try { track.stop(); } catch (e) {}
-      });
-      return;
-    }
-    liveState.localStream = localStream;
 
     // 2. Setup RTCPeerConnection + remote audio playback + oai-events data channel
     const pc = new RTCPeerConnection();
     liveState.pc = pc;
+    const abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+    liveState.connectAbortCtrl = abortCtrl;
 
     const remoteAudio = document.getElementById('gptLiveRemoteAudio');
     pc.ontrack = (event) => {
-      if (remoteAudio && event.streams && event.streams[0]) {
-        remoteAudio.srcObject = event.streams[0];
+      markConnectTiming('firstAudioTrackMs');
+      const remoteStream = (event.streams && event.streams[0])
+        || (event.track && typeof MediaStream === 'function' ? new MediaStream([event.track]) : null);
+      if (remoteAudio && remoteStream) {
+        remoteAudio.srcObject = remoteStream;
         remoteAudio.play().catch(() => {});
       }
     };
@@ -1474,45 +1690,135 @@ export async function startGptLiveSession(options = {}) {
       }
     };
 
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    // When mic permission is already granted, overlap iOS Car Bluetooth HFP switch (getUserMedia)
+    // with SDP offer + POST /v1/live/sessions via addTransceiver + replaceTrack.
+    const canParallelMic =
+      canStartSignalingInParallelWithMic() &&
+      typeof pc.addTransceiver === 'function';
+    connectMetrics.parallelMic = canParallelMic;
 
-    const dc = pc.createDataChannel('oai-events');
-    liveState.dc = dc;
-    dc.onopen = () => {
-      if (liveState.pendingAutoPromptText && !liveState.pendingAutoPromptSent) {
-        // Give session.started a brief window to arrive first; send right after if WebRTC skips it
-        setTimeout(() => {
-          flushPendingAutoPrompt();
-        }, 250);
-      }
-    };
-    dc.onmessage = (event) => {
+    if (canParallelMic) {
+      setConnectingStage('同步開啟麥克風與連線伺服器...');
+      const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      const micAttachPromise = micPromise.then(async (localStream) => {
+        markConnectTiming('micReadyMs');
+        markMicPermissionGranted();
+        if (seq !== liveState.sessionSeq) {
+          stopMediaStream(localStream);
+          return null;
+        }
+        liveState.localStream = localStream;
+        const audioTrack = localStream.getAudioTracks()[0] || localStream.getTracks()[0] || null;
+        if (audioTrack && audioTransceiver?.sender && typeof audioTransceiver.sender.replaceTrack === 'function') {
+          await audioTransceiver.sender.replaceTrack(audioTrack);
+        }
+        if (liveState.isMuted && audioTrack) {
+          audioTrack.enabled = false;
+        }
+        if (remoteAudio && remoteAudio.srcObject) {
+          remoteAudio.play().catch(() => {});
+        }
+        return localStream;
+      }).catch((err) => {
+        parallelMicError = err;
+        if (isMicPermissionError(err)) clearMicPermissionGranted();
+        if (seq === liveState.sessionSeq && !liveState.hasEstablishedWebRtc && abortCtrl) {
+          try { abortCtrl.abort(); } catch (e) {}
+        }
+        return null;
+      });
+      // Handle a rare late mic failure (after SDP answer already established) cleanly
+      micAttachPromise.then(() => {
+        if (seq !== liveState.sessionSeq || !parallelMicError || !liveState.hasEstablishedWebRtc) return;
+        const rawMsg = String(parallelMicError?.message || parallelMicError || '麥克風啟動失敗');
+        showLiveAlert(formatLiveStartError(parallelMicError, rawMsg));
+        if (typeof window.logDiag === 'function') {
+          window.logDiag('WARN', `GPT-Live 麥克風啟動失敗：${rawMsg}`);
+        }
+        if (liveState.dc && liveState.dc.readyState === 'open') {
+          sendDataChannelEvent({ type: 'session.close' });
+        }
+        cleanupLiveResources('mic_error');
+      });
+    } else {
+      setConnectingStage('正在開啟麥克風...');
+      let localStream;
       try {
-        const parsed = JSON.parse(event.data);
-        handleServerEvent(parsed);
-      } catch (e) {}
-    };
-    dc.onclose = () => {
-      if (liveState.closeResolve) {
-        const resolve = liveState.closeResolve;
-        liveState.closeResolve = null;
-        resolve();
+        localStream = await micPromise;
+      } catch (err) {
+        if (isMicPermissionError(err)) clearMicPermissionGranted();
+        throw err;
+      }
+      markConnectTiming('micReadyMs');
+      markMicPermissionGranted();
+      if (seq !== liveState.sessionSeq) {
+        stopMediaStream(localStream);
         return;
       }
-      if (liveState.status !== 'idle' && liveState.status !== 'closing') {
-        handleUnexpectedCallEnd('datachannel_closed');
-      }
+      liveState.localStream = localStream;
+      localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    }
+
+    const bindDataChannel = (channel) => {
+      liveState.dc = channel;
+      channel.onopen = () => {
+        if (seq !== liveState.sessionSeq || liveState.dc !== channel) return;
+        markConnectTiming('dcOpenMs');
+        if (liveState.pendingAutoPromptText && !liveState.pendingAutoPromptSent) {
+          // Give session.started a brief window to arrive first; send right after if WebRTC skips it
+          setTimeout(() => {
+            if (seq !== liveState.sessionSeq || liveState.dc !== channel) return;
+            flushPendingAutoPrompt();
+          }, 250);
+        }
+      };
+      channel.onmessage = (event) => {
+        if (seq !== liveState.sessionSeq || liveState.dc !== channel) return;
+        try {
+          const parsed = JSON.parse(event.data);
+          handleServerEvent(parsed);
+        } catch (e) {}
+      };
+      channel.onclose = () => {
+        if (seq !== liveState.sessionSeq || liveState.dc !== channel) return;
+        if (liveState.closeResolve) {
+          const resolve = liveState.closeResolve;
+          liveState.closeResolve = null;
+          resolve();
+          return;
+        }
+        if (liveState.status !== 'idle' && liveState.status !== 'closing') {
+          handleUnexpectedCallEnd('datachannel_closed');
+        }
+      };
     };
 
-    // 3. Create SDP offer and gather ICE candidates
+    const createEventChannel = (preNegotiated) => {
+      if (preNegotiated) {
+        try {
+          return pc.createDataChannel('oai-events', { negotiated: true, id: PRE_NEGOTIATED_DC_ID });
+        } catch (e) {}
+      }
+      return pc.createDataChannel('oai-events');
+    };
+
+    let dc = createEventChannel(!preNegotiatedDcRejected);
+    let usingPreNegotiatedDc = !preNegotiatedDcRejected && dc.negotiated !== false;
+    connectMetrics.preNegotiatedDc = usingPreNegotiatedDc;
+    bindDataChannel(dc);
+
+    // 3. Create SDP offer and wait briefly for initial host ICE candidates (max 150ms vs legacy 2000ms)
     const offer = await pc.createOffer();
     if (seq !== liveState.sessionSeq) return;
     await pc.setLocalDescription(offer);
     if (seq !== liveState.sessionSeq) return;
-    await waitForIceGatheringComplete(pc, 2000);
+    const iceStartPerf = performance.now();
+    await waitForInitialIceCandidates(pc);
+    connectMetrics.iceDurationMs = Math.max(0, Math.round(performance.now() - iceStartPerf));
     if (seq !== liveState.sessionSeq) return;
+    if (parallelMicError) throw parallelMicError;
 
-    const buildSessionConfig = (includeIdleTimeout) => {
+    const buildSessionConfig = () => {
       const sc = {
         model: cfg.model,
         instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt, reportMode }),
@@ -1522,15 +1828,11 @@ export async function startGptLiveSession(options = {}) {
           }
         }
       };
-      if (cfg.standbySec >= 5 && cfg.standbySec <= 60) {
-        if (!immediateStart) {
-          sc.wake_policy = { type: 'speech', vad_threshold: 0.5 };
-          sc.idle_timeout_s = cfg.standbySec;
-        } else if (includeIdleTimeout) {
-          // One-click explain starts active immediately without waiting for caller speech,
-          // while still letting idle_timeout_s drop into standby after the conversation pauses
-          sc.idle_timeout_s = cfg.standbySec;
-        }
+      // OpenAI Live API requires wake_policy when idle_timeout_s is set; omitting both on immediateStart
+      // avoids a wasted HTTP 400 retry round-trip on every one-click explain / report call.
+      if (liveState.usesSpeechWakePolicy) {
+        sc.wake_policy = { type: 'speech', vad_threshold: 0.5 };
+        sc.idle_timeout_s = cfg.standbySec;
       }
       return sc;
     };
@@ -1540,35 +1842,57 @@ export async function startGptLiveSession(options = {}) {
       headers.Authorization = `Bearer ${apiKey}`;
     }
 
-    const postOffer = async (includeIdleTimeout) => {
-      const res = await fetch(cfg.endpoint, {
+    const postOffer = async (includeDcid) => {
+      const transport = {
+        type: 'webrtc',
+        sdp: pc.localDescription.sdp
+      };
+      if (includeDcid) {
+        transport.dcid = PRE_NEGOTIATED_DC_ID;
+      }
+      const fetchOpts = {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          session: buildSessionConfig(includeIdleTimeout),
-          transport: {
-            type: 'webrtc',
-            sdp: pc.localDescription.sdp
-          }
+          session: buildSessionConfig(),
+          transport
         })
-      });
+      };
+      if (abortCtrl) fetchOpts.signal = abortCtrl.signal;
+      const res = await fetch(cfg.endpoint, fetchOpts);
       const data = await res.json().catch(() => ({}));
       return { res, data };
     };
 
     // 4. Exchange SDP offer for SDP answer via POST /v1/live/sessions (or custom proxy URL)
-    let { res, data } = await postOffer(true);
+    if (!canParallelMic) setConnectingStage('正在連接 OpenAI 語音伺服器...');
+    const signalingStartPerf = performance.now();
+    let { res, data } = await postOffer(usingPreNegotiatedDc);
     if (seq !== liveState.sessionSeq) return;
+
+    // Fallback gracefully if a custom proxy or endpoint rejects WARP pre-negotiated transport.dcid
     if (
       !res.ok &&
       res.status === 400 &&
-      immediateStart &&
-      cfg.standbySec >= 5 &&
-      /idle_timeout|wake_policy/i.test(String(data?.error?.message || data?.message || ''))
+      usingPreNegotiatedDc &&
+      /dcid/i.test(String(data?.error?.message || data?.message || ''))
     ) {
+      preNegotiatedDcRejected = true;
+      usingPreNegotiatedDc = false;
+      connectMetrics.preNegotiatedDc = false;
+      try { dc.onopen = null; dc.onmessage = null; dc.onclose = null; dc.close(); } catch (e) {}
+      dc = createEventChannel(false);
+      bindDataChannel(dc);
+      const retryOffer = await pc.createOffer();
+      if (seq !== liveState.sessionSeq) return;
+      await pc.setLocalDescription(retryOffer);
+      if (seq !== liveState.sessionSeq) return;
       ({ res, data } = await postOffer(false));
       if (seq !== liveState.sessionSeq) return;
     }
+    connectMetrics.signalingDurationMs = Math.max(0, Math.round(performance.now() - signalingStartPerf));
+
+    if (parallelMicError) throw parallelMicError;
 
     if (!res.ok) {
       const apiMsg = data?.error?.message || data?.message || `HTTP ${res.status}`;
@@ -1581,12 +1905,17 @@ export async function startGptLiveSession(options = {}) {
     }
 
     liveState.sessionId = data?.session?.id || '';
+    setConnectingStage('正在建立語音通道...');
     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    markConnectTiming('remoteDescMs');
     if (seq !== liveState.sessionSeq) return;
+    if (parallelMicError) throw parallelMicError;
 
     const nowMs = Date.now();
     const initialPhase = liveState.usesSpeechWakePolicy ? 'standby' : 'active';
     liveState.hasEstablishedWebRtc = true;
+    liveState.connectAbortCtrl = null;
+    liveState.connectingStageText = '';
     liveState.startedAtMs = nowMs;
     liveState.status = initialPhase;
     switchBillingPhase(initialPhase, nowMs);
@@ -1596,14 +1925,9 @@ export async function startGptLiveSession(options = {}) {
     updateLiveStatusUI();
   } catch (err) {
     if (seq !== liveState.sessionSeq) return;
-    const rawMsg = String(err?.message || err || '未知錯誤');
-    let friendly = `❌ 無法建立 GPT-Live 連線：${rawMsg}`;
-    if (err instanceof TypeError || /failed to fetch|load failed|networkerror/i.test(rawMsg)) {
-      friendly = '❌ 連線遭瀏覽器阻擋（CORS 或網路失敗）。OpenAI /v1/live/sessions 若不允許網頁直連，請展開上方「⚙️ 進階設定」填入 Cloudflare Worker / Proxy 中繼網址後再試。';
-    } else if (/NotAllowedError|Permission denied/i.test(rawMsg) || err?.name === 'NotAllowedError') {
-      friendly = '❌ 麥克風權限被拒絕，請在瀏覽器網址列或 iOS 設定中允許麥克風權限。';
-    }
-    showLiveAlert(friendly);
+    const effectiveErr = parallelMicError || err;
+    const rawMsg = String(effectiveErr?.message || effectiveErr || '未知錯誤');
+    showLiveAlert(formatLiveStartError(effectiveErr, rawMsg));
     if (typeof window.logDiag === 'function') {
       window.logDiag('WARN', `GPT-Live 啟動失敗：${rawMsg}`);
     }
@@ -1753,6 +2077,7 @@ export function openGptLiveModal(options = {}) {
     : (!wasPlaying && !forceExplain);
   liveState.reportMode = reportMode;
   const cfg = loadGptLiveConfig();
+  warmEndpointOrigin(cfg.endpoint);
   applyConfigToUI(cfg);
   const chkEl = document.getElementById('chkGptLiveUseCurrentSentence');
   if (chkEl) chkEl.checked = !reportMode;
@@ -1823,6 +2148,8 @@ export function initGptLiveModule(cbs = {}) {
 
   if (liveState.initialized) return;
   liveState.initialized = true;
+  initMicPermissionWatcher();
+  warmEndpointOrigin(loadGptLiveConfig().endpoint);
 
   safeOn('btnCloseGptLiveModal', 'click', () => {
     closeGptLiveModal();
