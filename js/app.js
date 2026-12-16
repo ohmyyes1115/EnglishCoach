@@ -21,6 +21,8 @@ import {
   copyTextSynchronously,
   keyEventLogs,
   logKeyEvent,
+  clearKeyEventLogs,
+  getKeyEventLogsSince,
   setKeyEventLogListener,
   MAX_KEY_CLICKS,
   makeKeyBinding,
@@ -886,7 +888,7 @@ function renderDiagLogList() {
   const reports = loadIssueReports();
   addHeading(
     `🐞 語音回報（${reports.length}）`,
-    'GPT-Live 通話中（包含按「🗣️ Live 問這句」開啟時）說「我要回報 bug」或「我要回報問題」留下的紀錄。「複製全部」會一起複製；「清空」不會刪掉這裡。'
+    'GPT-Live 通話中（包含按「🗣️ Live 問這句」開啟時）說「我要回報 bug」或「我要回報問題」留下的紀錄。複製紀錄時會依所選範圍一起複製；「清空」不會刪掉這裡。'
   );
   if (reports.length === 0) {
     addEmpty('還沒有回報。');
@@ -955,13 +957,86 @@ function renderDiagLogList() {
   }
 }
 
-function buildDiagReportText() {
-  const logs = Array.isArray(window.__diagLogs) ? window.__diagLogs : [];
+const DIAG_DAY_MS = 24 * 60 * 60 * 1000;
+
+function getDiagLogEntries() {
+  if (Array.isArray(window.__diagLogEntries)) return window.__diagLogEntries;
+  const raw = Array.isArray(window.__diagLogs) ? window.__diagLogs : [];
+  return raw.map((text) => ({ text, atMs: null, launchId: null, isLaunch: false }));
+}
+
+function filterDiagLogsByScope(entries, scope, nowMs) {
+  if (scope === 'launch') {
+    const launchId = window.__diagLaunchId || null;
+    const launchAtMs = Number(window.__diagLaunchAtMs) || 0;
+    return entries
+      .filter((e) => {
+        if (!e || e.isLaunch) return false;
+        if (launchId) return e.launchId === launchId;
+        return Number.isFinite(e.atMs) && e.atMs >= launchAtMs;
+      })
+      .map((e) => e.text);
+  }
+  if (scope === 'day') {
+    const cutoff = nowMs - DIAG_DAY_MS;
+    const inDay = entries.filter((e) => e && Number.isFinite(e.atMs) && e.atMs >= cutoff);
+    // Avoid reporting a lone App-launch divider when no actual events occurred in the last 24 hours
+    if (!inDay.some((e) => !e.isLaunch)) return [];
+    return inDay.map((e) => e.text);
+  }
+  return entries.map((e) => e.text);
+}
+
+function filterIssueReportsByScope(reports, scope, nowMs) {
+  if (scope === 'launch') {
+    const launchId = window.__diagLaunchId || null;
+    const launchAtMs = Number(window.__diagLaunchAtMs) || 0;
+    return reports.filter((r) => {
+      if (launchId && r.launchId) return r.launchId === launchId;
+      const at = Number(r.atMs);
+      return Number.isFinite(at) && at > 0 && launchAtMs > 0 && at >= launchAtMs;
+    });
+  }
+  if (scope === 'day') {
+    const cutoff = nowMs - DIAG_DAY_MS;
+    return reports.filter((r) => {
+      const at = Number(r.atMs);
+      return Number.isFinite(at) && at > 0 && at >= cutoff;
+    });
+  }
+  return reports;
+}
+
+function filterKeyEventsByScope(scope, nowMs) {
+  if (scope === 'day') return getKeyEventLogsSince(nowMs - DIAG_DAY_MS);
+  // keyEventLogs lives in memory for this App launch only, so 'launch' and 'all' contain the same items
+  return keyEventLogs.slice();
+}
+
+function describeDiagScope(scope, nowMs) {
+  if (scope === 'launch') {
+    const since = Number(window.__diagLaunchAtMs) > 0
+      ? `（自 ${new Date(window.__diagLaunchAtMs).toLocaleString()} 起）`
+      : '';
+    return `這次開 App${since}`;
+  }
+  if (scope === 'day') {
+    const from = new Date(nowMs - DIAG_DAY_MS).toLocaleString();
+    return `一天內（最近 24 小時，自 ${from} 起）`;
+  }
+  return '全部';
+}
+
+function buildDiagReport(scope = 'all', nowMs = Date.now()) {
+  const reports = filterIssueReportsByScope(loadIssueReports(), scope, nowMs);
+  const keyLogs = filterKeyEventsByScope(scope, nowMs);
+  const logs = filterDiagLogsByScope(getDiagLogEntries(), scope, nowMs);
   const pack = state.currentPack;
   const standalone = window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone === true;
-  return [
+  const text = [
     `車用盲操英文跟讀播放器 ${APP_VERSION} 診斷紀錄`,
-    `時間：${new Date().toLocaleString()}`,
+    `時間：${new Date(nowMs).toLocaleString()}`,
+    `範圍：${describeDiagScope(scope, nowMs)}`,
     `瀏覽器：${navigator.userAgent}`,
     `開啟方式：${standalone ? '主畫面 App (standalone)' : '瀏覽器分頁'}`,
     `AI 金鑰：${['gemini', 'groq', 'openai'].filter((p) => state.aiConfig?.[`${p}Key`]).join('、') || '無'}｜翻譯與查詢模型：${getRememberedModelName() || '未選（自動）'}${state.aiConfig?.lookupKeyless ? '｜查詢不使用金鑰' : ''}`,
@@ -970,15 +1045,19 @@ function buildDiagReportText() {
     `儲存：${describeStorageProtection()}`,
     `螢幕恆亮：${describeScreenWakeLock()}`,
     '',
-    `語音回報（新到舊，共 ${loadIssueReports().length} 筆）：`,
-    ...formatIssueReportsLines(),
+    `語音回報（新到舊，共 ${reports.length} 筆）：`,
+    ...formatIssueReportsLines(reports),
     '',
-    `按鍵 / 遙控器事件（新到舊，共 ${keyEventLogs.length} 筆）：`,
-    ...(keyEventLogs.length > 0 ? keyEventLogs : ['（無）']),
+    `按鍵 / 遙控器事件（新到舊，共 ${keyLogs.length} 筆）：`,
+    ...(keyLogs.length > 0 ? keyLogs : ['（無）']),
     '',
     `錯誤與自動修復（新到舊，共 ${logs.length} 筆）：`,
     ...(logs.length > 0 ? logs : ['（無）'])
   ].join('\n');
+  return {
+    text,
+    counts: { reports: reports.length, keys: keyLogs.length, logs: logs.length }
+  };
 }
 
 // ==========================================
@@ -2881,10 +2960,32 @@ function bindAllEvents() {
 
   // Modal: Diagnostic log viewer (opened from the version / changelog modal)
   const modalDiag = document.getElementById('modalDiag');
+  const diagCopyBtnIds = ['btnCopyDiagLaunch', 'btnCopyDiagDay', 'btnCopyDiagLog'];
+  let diagCopyResetTimerId = null;
+  let diagCopyHighlightTimerId = null;
+  const clearDiagCopyStatus = () => {
+    if (diagCopyResetTimerId) {
+      clearTimeout(diagCopyResetTimerId);
+      diagCopyResetTimerId = null;
+    }
+    if (diagCopyHighlightTimerId) {
+      clearTimeout(diagCopyHighlightTimerId);
+      diagCopyHighlightTimerId = null;
+    }
+    const statusEl = document.getElementById('diagCopyStatus');
+    if (statusEl) {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+    }
+    diagCopyBtnIds.forEach((id) => {
+      document.getElementById(id)?.classList.remove('ring-2', 'ring-emerald-400');
+    });
+  };
   const openDiagModal = () => {
     document.getElementById('modalChangelog')?.classList.add('hidden');
     document.getElementById('modalKeymap')?.classList.add('hidden');
     state.listeningKeyAction = null;
+    clearDiagCopyStatus();
     renderDiagLogList();
     modalDiag?.classList.remove('hidden');
     // Same focus state as the main screen after tapping a control, so a remote behaves here as it does there
@@ -2893,13 +2994,19 @@ function bindAllEvents() {
   safeOn('btnOpenDiagLog', 'click', openDiagModal);
   safeOn('btnOpenDiagFromKeymap', 'click', openDiagModal);
   safeOn('btnCloseDiagLog', 'click', () => {
+    clearDiagCopyStatus();
     modalDiag?.classList.add('hidden');
     focusBtKeyCatcher();
   });
   safeOn('btnClearDiagLog', 'click', () => {
-    if (Array.isArray(window.__diagLogs)) window.__diagLogs.length = 0;
-    window.__persistDiagLogs?.();
-    keyEventLogs.length = 0;
+    if (typeof window.__clearDiagLogs === 'function') {
+      window.__clearDiagLogs();
+    } else {
+      if (Array.isArray(window.__diagLogs)) window.__diagLogs.length = 0;
+      window.__persistDiagLogs?.();
+    }
+    clearKeyEventLogs();
+    clearDiagCopyStatus();
     renderDiagLogList();
     focusBtKeyCatcher();
   });
@@ -2907,18 +3014,44 @@ function bindAllEvents() {
   setKeyEventLogListener(() => {
     if (modalDiag && !modalDiag.classList.contains('hidden')) renderDiagLogList();
   });
-  let diagCopyResetTimerId = null;
-  safeOn('btnCopyDiagLog', 'click', () => {
-    copyTextSynchronously(buildDiagReportText());
-    // The giant HUD sits behind modals, so confirm on the button itself
-    const btn = document.getElementById('btnCopyDiagLog');
-    if (!btn) return;
-    btn.textContent = '✓ 已複製';
-    if (diagCopyResetTimerId) clearTimeout(diagCopyResetTimerId);
-    diagCopyResetTimerId = setTimeout(() => {
-      btn.textContent = '📋 複製全部';
+  const copyDiagWithScope = (scope, label, btnId) => {
+    const { text, counts } = buildDiagReport(scope);
+    copyTextSynchronously(text);
+    // The giant HUD sits behind modals, so confirm right inside the modal footer
+    clearDiagCopyStatus();
+    const btn = document.getElementById(btnId);
+    btn?.classList.add('ring-2', 'ring-emerald-400');
+    diagCopyHighlightTimerId = setTimeout(() => {
+      btn?.classList.remove('ring-2', 'ring-emerald-400');
+      diagCopyHighlightTimerId = null;
     }, 1500);
-  });
+    const statusEl = document.getElementById('diagCopyStatus');
+    if (!statusEl) return;
+    const total = counts.reports + counts.keys + counts.logs;
+    let detail;
+    if (total === 0) {
+      detail = scope === 'launch'
+        ? '本次開啟尚無紀錄，若剛重開 App 可改按「一天內」'
+        : scope === 'day'
+          ? '最近 24 小時無紀錄'
+          : '目前無紀錄';
+    } else {
+      const parts = [];
+      if (counts.reports > 0) parts.push(`語音 ${counts.reports} 筆`);
+      if (counts.keys > 0) parts.push(`按鍵 ${counts.keys} 筆`);
+      if (counts.logs > 0) parts.push(`紀錄 ${counts.logs} 筆`);
+      detail = parts.join('、');
+    }
+    statusEl.textContent = `✓ 已複製「${label}」（${detail}）`;
+    statusEl.classList.remove('hidden');
+    diagCopyResetTimerId = setTimeout(() => {
+      statusEl.classList.add('hidden');
+      diagCopyResetTimerId = null;
+    }, 4000);
+  };
+  safeOn('btnCopyDiagLaunch', 'click', () => copyDiagWithScope('launch', '這次開 App', 'btnCopyDiagLaunch'));
+  safeOn('btnCopyDiagDay', 'click', () => copyDiagWithScope('day', '一天內', 'btnCopyDiagDay'));
+  safeOn('btnCopyDiagLog', 'click', () => copyDiagWithScope('all', '全部', 'btnCopyDiagLog'));
 
   // Modal: Keymap (Bluetooth Page Turner / Keyboard) + iOS PWA Hidden Input Catcher
   const modalKeymap = document.getElementById('modalKeymap');

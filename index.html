@@ -9,26 +9,142 @@
     (function () {
       // Kept on the device, so what happened while the screen was off (or before iOS closed the app in the
       // background) can still be read when the app is opened again
-      var DIAG_LS_KEY = 'car_shadow_diag_log_v1';
+      var DIAG_LS_KEY = 'car_shadow_diag_log_v2';
+      var DIAG_LEGACY_LS_KEY = 'car_shadow_diag_log_v1';
       var DIAG_MAX = 150;
+      var DIAG_LAUNCH_MARKER_PREFIX = '── App 開啟';
+      var DIAG_LAUNCH_MARKER_MSG = '── App 開啟（下面較舊的紀錄來自之前的開啟）──';
+      var launchAtMs = Date.now();
+      var launchId = launchAtMs.toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      window.__diagLaunchAtMs = launchAtMs;
+      window.__diagLaunchId = launchId;
+      window.__diagLogEntries = [];
       window.__diagLogs = [];
+
+      function isLaunchMarkerText(text) {
+        return typeof text === 'string' && text.indexOf(DIAG_LAUNCH_MARKER_PREFIX) !== -1;
+      }
+
+      // Best-effort timestamp recovery for legacy plain-string logs migrated from v1
+      function parseLegacyDiagTime(text, refNowMs) {
+        if (typeof text !== 'string') return null;
+        var m = text.match(/^\[(\d{1,2})\/(\d{1,2})\s+([^\]]+)\]/);
+        if (!m) return null;
+        var month = parseInt(m[1], 10);
+        var day = parseInt(m[2], 10);
+        var timePart = m[3];
+        var tm = timePart.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+        if (!tm) return null;
+        var hour = parseInt(tm[1], 10);
+        var min = parseInt(tm[2], 10);
+        var sec = tm[3] ? parseInt(tm[3], 10) : 0;
+        var isPm = /下午|中午|晚上|傍晚|午後|p\.?m\.?/i.test(timePart);
+        var isAm = /上午|凌晨|清晨|早上|午夜|半夜|午前|a\.?m\.?/i.test(timePart);
+        if (isPm && hour < 12) hour += 12;
+        else if (isAm && hour === 12) hour = 0;
+        if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) return null;
+        var ref = new Date(refNowMs);
+        var year = ref.getFullYear();
+        var cand = new Date(year, month - 1, day, hour, min, sec);
+        if (cand.getMonth() !== month - 1 || cand.getDate() !== day) {
+          cand = new Date(year - 1, month - 1, day, hour, min, sec);
+          if (cand.getMonth() !== month - 1 || cand.getDate() !== day) return null;
+        }
+        // If more than 12 hours ahead of now, it came from the previous calendar year (e.g. Dec 31 seen on Jan 1)
+        if (cand.getTime() > refNowMs + 12 * 3600 * 1000) {
+          var prev = new Date(year - 1, month - 1, day, hour, min, sec);
+          if (prev.getMonth() === month - 1 && prev.getDate() === day) cand = prev;
+        }
+        return Number.isFinite(cand.getTime()) ? cand.getTime() : null;
+      }
+
+      function normalizeEntry(raw, refNowMs) {
+        if (typeof raw === 'string') {
+          return {
+            text: raw,
+            atMs: parseLegacyDiagTime(raw, refNowMs),
+            launchId: null,
+            isLaunch: isLaunchMarkerText(raw)
+          };
+        }
+        if (raw && typeof raw === 'object' && typeof raw.t === 'string') {
+          var ms = typeof raw.ms === 'number' ? raw.ms : NaN;
+          return {
+            text: raw.t,
+            atMs: Number.isFinite(ms) && ms > 0 ? ms : parseLegacyDiagTime(raw.t, refNowMs),
+            launchId: typeof raw.sid === 'string' && raw.sid ? raw.sid : null,
+            isLaunch: Boolean(raw.m) || isLaunchMarkerText(raw.t)
+          };
+        }
+        return null;
+      }
+
+      var migratedFromLegacy = false;
       try {
-        var savedLogs = JSON.parse(window.localStorage.getItem(DIAG_LS_KEY) || '[]');
-        if (Array.isArray(savedLogs)) {
-          window.__diagLogs = savedLogs.filter(function (s) { return typeof s === 'string'; }).slice(0, DIAG_MAX);
+        var rawV2 = window.localStorage.getItem(DIAG_LS_KEY);
+        var saved = rawV2 ? JSON.parse(rawV2) : null;
+        if (!Array.isArray(saved)) {
+          var rawV1 = window.localStorage.getItem(DIAG_LEGACY_LS_KEY);
+          if (rawV1) {
+            saved = JSON.parse(rawV1);
+            migratedFromLegacy = true;
+          }
+        }
+        if (Array.isArray(saved)) {
+          for (var i = 0; i < saved.length && window.__diagLogEntries.length < DIAG_MAX; i++) {
+            var item = normalizeEntry(saved[i], launchAtMs);
+            if (item) {
+              window.__diagLogEntries.push(item);
+              window.__diagLogs.push(item.text);
+            }
+          }
         }
       } catch (e) {}
+
       window.__persistDiagLogs = function () {
-        try { window.localStorage.setItem(DIAG_LS_KEY, JSON.stringify(window.__diagLogs)); } catch (e) {}
+        if (window.__diagLogs.length === 0 && window.__diagLogEntries.length > 0) {
+          window.__diagLogEntries.length = 0;
+        }
+        var payload = window.__diagLogEntries.map(function (item) {
+          var rec = { t: item.text, ms: item.atMs };
+          if (item.launchId) rec.sid = item.launchId;
+          if (item.isLaunch) rec.m = 1;
+          return rec;
+        });
+        try {
+          window.localStorage.setItem(DIAG_LS_KEY, JSON.stringify(payload));
+          if (migratedFromLegacy) {
+            migratedFromLegacy = false;
+            try { window.localStorage.removeItem(DIAG_LEGACY_LS_KEY); } catch (e2) {}
+          }
+        } catch (e) {}
       };
-      window.logDiag = function (level, msg) {
-        const d = new Date();
-        const entry = `[${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString()}] [${level}] ${msg}`;
-        window.__diagLogs.unshift(entry);
+      window.__clearDiagLogs = function () {
+        window.__diagLogEntries.length = 0;
+        window.__diagLogs.length = 0;
+        window.__persistDiagLogs();
+      };
+      window.logDiag = function (level, msg, opts) {
+        var nowMs = Date.now();
+        var d = new Date(nowMs);
+        var text = `[${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString()}] [${level}] ${msg}`;
+        var isLaunch = Boolean((opts && opts.isLaunch) || isLaunchMarkerText(msg));
+        window.__diagLogEntries.unshift({
+          text: text,
+          atMs: nowMs,
+          launchId: launchId,
+          isLaunch: isLaunch
+        });
+        window.__diagLogs.unshift(text);
+        if (window.__diagLogEntries.length > DIAG_MAX) window.__diagLogEntries.length = DIAG_MAX;
         if (window.__diagLogs.length > DIAG_MAX) window.__diagLogs.length = DIAG_MAX;
         window.__persistDiagLogs();
       };
-      if (window.__diagLogs.length) window.logDiag('INFO', '── App 開啟（下面較舊的紀錄來自之前的開啟）──');
+      if (window.__diagLogEntries.length) {
+        window.logDiag('INFO', DIAG_LAUNCH_MARKER_MSG, { isLaunch: true });
+      } else if (migratedFromLegacy) {
+        window.__persistDiagLogs();
+      }
       window.addEventListener('error', function (e) {
         var el = e.target;
         if (el && el !== window && el.nodeType === 1) {
@@ -972,11 +1088,19 @@
         </button>
       </div>
       <div id="diagLogContainer" class="p-3.5 overflow-y-auto space-y-1.5 flex-1 text-[11px] font-mono select-text"></div>
-      <div class="p-3.5 border-t border-slate-800 flex justify-between items-center">
-        <button id="btnClearDiagLog" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold">
-          清空
-        </button>
-        <button id="btnCopyDiagLog" type="button" class="px-4 py-1.5 rounded-xl bg-sky-500 text-slate-950 text-xs font-black">📋 複製全部</button>
+      <div class="p-3 sm:p-3.5 border-t border-slate-800 space-y-2 shrink-0">
+        <div id="diagCopyStatus" class="hidden text-[11px] font-bold text-emerald-300 text-right"></div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <button id="btnClearDiagLog" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-transparent text-slate-300 text-xs font-bold shrink-0">
+            清空
+          </button>
+          <div class="flex flex-wrap items-center justify-end gap-1.5 ml-auto">
+            <span class="text-[11px] font-bold text-slate-400">📋 複製：</span>
+            <button id="btnCopyDiagLaunch" type="button" title="只複製這一次開啟 App 以來的紀錄" class="px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-xs font-bold whitespace-nowrap transition">這次開 App</button>
+            <button id="btnCopyDiagDay" type="button" title="只複製最近 24 小時內的紀錄" class="px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-xs font-bold whitespace-nowrap transition">一天內</button>
+            <button id="btnCopyDiagLog" type="button" title="複製全部紀錄" class="px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 border border-transparent text-slate-950 text-xs font-black whitespace-nowrap transition">全部</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

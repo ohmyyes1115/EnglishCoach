@@ -173,6 +173,7 @@ function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
   const report = {
     id: String(Date.now()),
     atMs: Date.now(),
+    launchId: window.__diagLaunchId || null,
     confirmed: Boolean(confirmed),
     summary: (summary || userWords || '（沒有聽到內容）').slice(0, 200),
     transcript,
@@ -397,10 +398,9 @@ function flushReportsAtCallEnd() {
   reportState.confirmIdx = -1;
 }
 
-// Text for the diagnostic report ("複製全部"), newest first
-export function formatIssueReportsLines() {
-  const reports = loadIssueReports();
-  if (reports.length === 0) return ['（無）'];
+// Text for the diagnostic report, newest first
+export function formatIssueReportsLines(reports = loadIssueReports()) {
+  if (!Array.isArray(reports) || reports.length === 0) return ['（無）'];
   const lines = [];
   reports.forEach((r, i) => {
     lines.push(`#${i + 1} ${new Date(Number(r.atMs) || 0).toLocaleString()}${r.confirmed ? '' : '｜未確認（通話結束前沒有聽到確認句）'}`);

@@ -224,6 +224,7 @@ export function showGiantHud(icon, title, sub, borderClass = 'border-sky-400/90'
 // ==========================================
 // Kept apart from window.__diagLogs so a burst of key presses cannot push real errors out of that list.
 export const keyEventLogs = [];
+const keyEventLogTimes = [];
 let keyEventLogListener = null;
 
 export function setKeyEventLogListener(fn) {
@@ -231,14 +232,34 @@ export function setKeyEventLogListener(fn) {
 }
 
 export function logKeyEvent(msg) {
-  const d = new Date();
+  const nowMs = Date.now();
+  const d = new Date(nowMs);
   const two = (n) => String(n).padStart(2, '0');
   const stamp = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}`;
   keyEventLogs.unshift(`[${stamp}] ${msg}`);
-  if (keyEventLogs.length > 80) keyEventLogs.pop();
+  keyEventLogTimes.unshift(nowMs);
+  if (keyEventLogs.length > 80) {
+    keyEventLogs.pop();
+    keyEventLogTimes.pop();
+  }
   if (keyEventLogListener) {
     try { keyEventLogListener(); } catch (e) {}
   }
+}
+
+export function clearKeyEventLogs() {
+  keyEventLogs.length = 0;
+  keyEventLogTimes.length = 0;
+}
+
+export function getKeyEventLogsSince(sinceMs) {
+  if (!(sinceMs > 0)) return keyEventLogs.slice();
+  const out = [];
+  for (let i = 0; i < keyEventLogs.length; i += 1) {
+    const t = keyEventLogTimes[i];
+    if (t === undefined || t >= sinceMs) out.push(keyEventLogs[i]);
+  }
+  return out;
 }
 
 export function copyTextSynchronously(text) {
