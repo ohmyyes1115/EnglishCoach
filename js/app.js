@@ -23,6 +23,8 @@ import {
   logKeyEvent,
   clearKeyEventLogs,
   getKeyEventLogsSince,
+  getKeyEventLogsForLaunch,
+  flushKeyEventLogs,
   setKeyEventLogListener,
   MAX_KEY_CLICKS,
   makeKeyBinding,
@@ -100,6 +102,8 @@ import {
   actionToggleInfiniteLoop,
   actionResetToFirstSentence,
   triggerCopyCurrentSentence,
+  describePlaybackSnapshot,
+  describeAudioEngineStatus,
   describeScreenWakeLock,
   setScreenWakeLockHold,
   primeGapSpeech,
@@ -183,7 +187,8 @@ import {
   openGptLiveAndExplainCurrentSentence,
   loadIssueReports,
   deleteIssueReport,
-  formatIssueReportsLines
+  formatIssueReportsLines,
+  storeQuickBugSnapshot
 } from './gpt-live.js';
 
 // Concise summary of a DOM event for internal pause diagnostics (click / pointerup / change...)
@@ -746,7 +751,8 @@ function refreshKeyHints() {
     todo: ['btnToggleTodoMark', '把這一句加入待辦（之後要查、要做的句子），或取消'],
     hardOnly: ['btnToggleHardOnly', '只播放標成難句的句子，其他句子跳過；再按一次恢復全部'],
     reviewOnly: ['btnToggleReviewOnly', '只播放練好的句子，依序循環，其他句子跳過；再按一次恢復全部'],
-    wordDone: ['btnWordDone', '這一句練好了：標成練好（之後可以總複習）並結束逐字練習']
+    wordDone: ['btnWordDone', '這一句練好了：標成練好（之後可以總複習）並結束逐字練習'],
+    bugSnap: ['btnCaptureBugSnapshot', '立刻凍結當下的畫面狀態、播放設定與最近紀錄供查 bug（不暫停播放、免打字）']
   };
   Object.entries(titledButtons).forEach(([action, [id, text]]) => {
     const el = document.getElementById(id);
@@ -867,8 +873,179 @@ async function ensureStorageProtection() {
 }
 
 // ==========================================
-// DIAGNOSTIC LOG VIEWER
+// DIAGNOSTIC SNAPSHOT & LOG VIEWER
 // ==========================================
+const DIAG_PANEL_LABELS = [
+  ['aiExplainDrawer', 'AI/單字面板'],
+  ['wordPracticePanel', '逐字練習'],
+  ['levelGestureOverlay', '手勢層'],
+  ['modalGptLive', 'GPT-Live'],
+  ['modalSentenceList', '句子清單'],
+  ['modalTodoList', '待辦清單'],
+  ['modalKeymap', '按鍵設定'],
+  ['modalAiSettings', 'AI設定'],
+  ['modalImport', '匯入工作台'],
+  ['modalChangelog', '版本資訊'],
+  ['modalDiag', '診斷紀錄']
+];
+
+const KEYMAP_SHORT_LABELS = {
+  prev: '重聽',
+  restart: '句首',
+  play: '播放/暫停',
+  next: '下一句',
+  speed: '語速',
+  loop: '無限循環',
+  copy: '複製',
+  ai: 'AI簡答',
+  hard: '難句',
+  todo: '待辦',
+  hardOnly: '只練難句',
+  reviewOnly: '總複習',
+  wordMode: '逐字',
+  wordStart: '起點',
+  wordEnd: '終點',
+  wordDone: '練好',
+  easier: '輕鬆',
+  harder: '吃力',
+  liveExplain: 'Live問這句',
+  bugSnap: '抓現場'
+};
+
+function describeBuildTag() {
+  const mod = typeof window !== 'undefined' && window.__diagBuildModified ? String(window.__diagBuildModified) : '';
+  return mod ? `${APP_VERSION}（頁面更新：${mod}）` : APP_VERSION;
+}
+
+function describePlaybackSettingsSnapshot() {
+  const item = state.currentPack?.items?.[state.currentIndex];
+  const speed = effectiveSpeed();
+  const repeatTarget = effectiveRepeatTarget();
+  const zhMode = effectiveZhSpeakMode();
+  const zhText = zhMode === 'every' ? '每一遍' : (zhMode === 'first' ? '第一遍' : '關');
+  const gapText = state.gapMode === 'auto' ? '等長' : `${state.gapMode}秒`;
+  const levelText = state.adaptiveLevels
+    ? `逐句自動調整：開${item ? `（本句第 ${sentenceLevelOf(item)} 級）` : ''}`
+    : '逐句自動調整：關';
+  const modeText = isHardOnlyActive() ? '只練難句' : (isReviewActive() ? '總複習' : '全部句子');
+  const subText = state.subMode === 'both' ? '英+中' : (state.subMode === 'en' ? '僅英文' : '隱藏');
+  return [
+    `語速 ${speed.toFixed(2)}x`,
+    `重複 ${repeatTarget >= 999 ? '無限' : `${repeatTarget}次`}（目前第${state.repeatCountCurrent}遍）`,
+    `留白 ${gapText}`,
+    `唸中文 ${zhText}`,
+    levelText,
+    `模式 ${modeText}`,
+    `字幕 ${subText}`
+  ].join('｜');
+}
+
+function describeUiStateSnapshot() {
+  const statusText = (document.getElementById('statStatusText')?.textContent || '').trim() || '無';
+  const playBtnLabel = (document.getElementById('labelPlayPause')?.textContent || '').trim() || '無';
+  const wordView = getWordPracticeView();
+  const wordText = wordView
+    ? (wordView.playing ? '播放中' : (wordView.loading ? '準備中' : '已暫停'))
+    : '關';
+  const openPanels = DIAG_PANEL_LABELS
+    .filter(([id]) => {
+      const el = document.getElementById(id);
+      return el && !el.classList.contains('hidden');
+    })
+    .map(([, label]) => label);
+  const w = window.innerWidth || 0;
+  const h = window.innerHeight || 0;
+  const orient = w > h ? '橫向' : '直向';
+  const pausedAt = !state.isPlaying && state.pausedOffsetSec > 0.08
+    ? `，停於 ${formatTimeSec(state.pausedOffsetSec)}`
+    : '';
+  return [
+    `狀態列「${statusText}」`,
+    `播放鈕「${playBtnLabel}」（${state.isPlaying ? '播放中' : '未播放'}${pausedAt}）`,
+    `逐字練習 ${wordText}`,
+    `開啟面板 ${openPanels.length ? openPanels.join('、') : '無'}`,
+    `視窗 ${w}×${h}（${orient}）`
+  ].join('｜');
+}
+
+function describeAudioStateSnapshot() {
+  const parts = [describePlaybackSnapshot(), describeAudioEngineStatus()].filter(Boolean);
+  return parts.join('｜');
+}
+
+function describeKeymapSnapshot() {
+  const parts = [];
+  Object.entries(state.keymap || {}).forEach(([act, info]) => {
+    const codes = Array.isArray(info?.codes) ? info.codes : [];
+    if (!codes.length) return;
+    const label = KEYMAP_SHORT_LABELS[act] || act;
+    parts.push(`${label}=${codes.map((c) => describeKeyBinding(c)).join('/')}`);
+  });
+  return parts.length ? parts.join('｜') : '（無綁定）';
+}
+
+function captureDiagnosticSnapshot() {
+  const atMs = Date.now();
+  const pack = state.currentPack;
+  const total = pack?.items?.length || 0;
+  const item = pack?.items?.[state.currentIndex];
+  const standalone = window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone === true;
+  const statusText = (document.getElementById('statStatusText')?.textContent || '').trim();
+  const cleanEn = item ? String(item.en || '').replace(/^\d+[\.\)、\-\s]+/, '').trim().slice(0, 80) : '';
+  const context = [
+    describeBuildTag(),
+    pack ? `教材「${pack.name || '未命名'}」第 ${state.currentIndex + 1}/${total} 句` : '沒有教材',
+    cleanEn ? `句子：${cleanEn}` : '',
+    statusText ? `狀態：${statusText}` : '',
+    `播放：${describePlaybackSnapshot()}`,
+    `視窗 ${window.innerWidth}×${window.innerHeight}${standalone ? '（主畫面 App）' : ''}`
+  ].filter(Boolean).join('｜');
+  const lines = [
+    `播放設定：${describePlaybackSettingsSnapshot()}`,
+    `畫面狀態：${describeUiStateSnapshot()}`,
+    `音訊狀態：${describeAudioStateSnapshot()}`,
+    `熱鍵綁定：${describeKeymapSnapshot()}`
+  ];
+  return {
+    atMs,
+    statusText,
+    context,
+    lines,
+    keys: keyEventLogs.slice(0, 15),
+    diag: (Array.isArray(window.__diagLogs) ? window.__diagLogs : []).slice(0, 20)
+  };
+}
+
+function actionCaptureBugSnapshot(trigger = '') {
+  // Capture FIRST before HUD / cue tone / diag log alter anything on screen
+  const captured = captureDiagnosticSnapshot();
+  flushKeyEventLogs();
+  const note = typeof trigger === 'string' ? trigger.trim() : '';
+  const { ok, report } = storeQuickBugSnapshot(captured, note);
+  if (typeof window.logDiag === 'function') {
+    window.logDiag(
+      ok ? 'INFO' : 'WARN',
+      ok
+        ? `🐞 已記下現場快照｜${captured.statusText || '無狀態字'}｜${describePlaybackSnapshot()}`
+        : '🐞 現場快照無法寫入儲存空間（空間可能已滿）'
+    );
+  }
+  playCueTone(ok ? 'bugSnap' : 'denied');
+  showGiantHud(
+    ok ? '🐞' : '⚠️',
+    ok ? '已記下這瞬間' : '現場快照儲存失敗',
+    ok
+      ? `${report.summary}｜稍後到診斷紀錄一鍵複製即可`
+      : '裝置儲存空間可能已滿，請查看診斷紀錄',
+    ok ? 'border-rose-400/90' : 'border-amber-400/90',
+    1600
+  );
+  const modalDiag = document.getElementById('modalDiag');
+  if (modalDiag && !modalDiag.classList.contains('hidden')) {
+    renderDiagLogList();
+  }
+}
+
 function renderDiagLogList() {
   const box = document.getElementById('diagLogContainer');
   if (!box) return;
@@ -900,22 +1077,24 @@ function renderDiagLogList() {
     box.appendChild(empty);
   };
 
-  // Voice reports left during a GPT-Live call. They stay until deleted one by one ("清空" keeps them).
+  // Voice reports & quick bug snapshots. They stay until deleted one by one ("清空" keeps them).
   const reports = loadIssueReports();
   addHeading(
-    `🐞 語音回報（${reports.length}）`,
-    '暫停時進 GPT-Live 直接回報，或在通話中說「我要回報 bug」留下的紀錄。複製紀錄時會依所選範圍一起複製；「清空」不會刪掉這裡。'
+    `🐞 回報與現場快照（${reports.length}）`,
+    '按「🐞 抓現場」（熱鍵 B）或透過 GPT-Live 語音回報凍結的現場紀錄。複製紀錄時會依所選範圍一起複製；「清空」不會刪掉這裡。'
   );
   if (reports.length === 0) {
-    addEmpty('還沒有回報。');
+    addEmpty('還沒有回報或現場快照。');
   } else {
     reports.forEach((r) => {
+      const isSnap = r.kind === 'snapshot';
       const card = document.createElement('div');
-      card.className = 'px-2 py-1.5 rounded-lg bg-slate-950 border border-emerald-500/30 font-sans space-y-1 break-words';
+      card.className = `px-2 py-1.5 rounded-lg bg-slate-950 border ${isSnap ? 'border-rose-500/35' : 'border-emerald-500/30'} font-sans space-y-1 break-words`;
       const top = document.createElement('div');
       top.className = 'flex items-center justify-between gap-2 text-[10px] text-slate-400';
       const when = document.createElement('span');
-      when.textContent = `${new Date(Number(r.atMs) || 0).toLocaleString()}${r.confirmed ? '' : '｜未確認'}`;
+      const kindBadge = isSnap ? '📸 現場快照' : '🎙️ 語音回報';
+      when.textContent = `${kindBadge}｜${new Date(Number(r.atMs) || 0).toLocaleString()}${!isSnap && !r.confirmed ? '｜未確認' : ''}`;
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-900 border border-slate-700 text-slate-300 font-bold shrink-0';
@@ -926,16 +1105,21 @@ function renderDiagLogList() {
       });
       top.append(when, del);
       const summary = document.createElement('div');
-      summary.className = 'text-xs font-bold text-emerald-200';
+      summary.className = `text-xs font-bold ${isSnap ? 'text-rose-200' : 'text-emerald-200'}`;
       summary.textContent = r.summary || '';
       const detail = document.createElement('details');
       detail.className = 'text-[11px] text-slate-400';
       const detailHead = document.createElement('summary');
       detailHead.className = 'cursor-pointer select-none';
-      detailHead.textContent = '對話與當時狀態';
+      detailHead.textContent = isSnap ? '凍結的現場狀態與最近輸入' : '對話與凍結的當時狀態';
       const detailBody = document.createElement('div');
       detailBody.className = 'mt-1 space-y-0.5 font-mono';
-      [r.context || '', ...(Array.isArray(r.transcript) ? r.transcript : []).map((t) => `${t.who}：${t.text}`)]
+      [
+        r.context || '',
+        ...(Array.isArray(r.snapshot) ? r.snapshot : []),
+        ...(Array.isArray(r.transcript) ? r.transcript : []).map((t) => `${t.who}：${t.text}`),
+        ...(Array.isArray(r.keys) && r.keys.length ? ['最近按鍵：', ...r.keys.slice(0, 5).map((k) => `  ${k}`)] : [])
+      ]
         .filter(Boolean)
         .forEach((text) => {
           const row = document.createElement('div');
@@ -950,7 +1134,7 @@ function renderDiagLogList() {
 
   addHeading(
     `🎮 按鍵 / 遙控器事件（${keyEventLogs.length}）`,
-    '開著這個視窗按遙控器，收到的事件會即時出現在這裡。按了卻什麼都沒出現，代表遙控器送的是網頁收不到的訊號（例如音量鍵）。'
+    '開著這個視窗按遙控器會即時顯示；最近 30 筆（24 小時內）也會自動保留，重開 App 後仍可透過「一天內」複製查看。'
   );
   if (keyEventLogs.length === 0) {
     addEmpty('還沒有收到任何按鍵、媒體鍵或觸控事件。');
@@ -1024,8 +1208,10 @@ function filterIssueReportsByScope(reports, scope, nowMs) {
 }
 
 function filterKeyEventsByScope(scope, nowMs) {
+  if (scope === 'launch') {
+    return getKeyEventLogsForLaunch(window.__diagLaunchId || null, Number(window.__diagLaunchAtMs) || 0);
+  }
   if (scope === 'day') return getKeyEventLogsSince(nowMs - DIAG_DAY_MS);
-  // keyEventLogs lives in memory for this App launch only, so 'launch' and 'all' contain the same items
   return keyEventLogs.slice();
 }
 
@@ -1051,6 +1237,7 @@ function buildDiagReport(scope = 'all', nowMs = Date.now()) {
   const standalone = window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone === true;
   const text = [
     `車用盲操英文跟讀播放器 ${APP_VERSION} 診斷紀錄`,
+    `版次：${describeBuildTag()}`,
     `時間：${new Date(nowMs).toLocaleString()}`,
     `範圍：${describeDiagScope(scope, nowMs)}`,
     `瀏覽器：${navigator.userAgent}`,
@@ -1058,10 +1245,14 @@ function buildDiagReport(scope = 'all', nowMs = Date.now()) {
     `AI 金鑰：${['gemini', 'groq', 'openai'].filter((p) => state.aiConfig?.[`${p}Key`]).join('、') || '無'}｜翻譯與查詢模型：${getRememberedModelName() || '未選（自動）'}${state.aiConfig?.lookupKeyless ? '｜查詢不使用金鑰' : ''}`,
     `AI 花費：${describeMonthSpendLine() || '本月沒有記錄'}`,
     `目前教材：${pack ? `${pack.items?.length || 0} 句，第 ${state.currentIndex + 1} 句` : '無'}`,
+    `播放設定：${describePlaybackSettingsSnapshot()}`,
+    `畫面狀態：${describeUiStateSnapshot()}`,
+    `音訊狀態：${describeAudioStateSnapshot()}`,
+    `熱鍵綁定：${describeKeymapSnapshot()}`,
     `儲存：${describeStorageProtection()}`,
     `螢幕恆亮：${describeScreenWakeLock()}`,
     '',
-    `語音回報（新到舊，共 ${reports.length} 筆）：`,
+    `回報與現場快照（新到舊，共 ${reports.length} 筆）：`,
     ...formatIssueReportsLines(reports),
     '',
     `按鍵 / 遙控器事件（新到舊，共 ${keyLogs.length} 筆）：`,
@@ -1900,6 +2091,7 @@ function bindAllEvents() {
   safeOn('btnCloseAiDrawer', 'click', () => document.getElementById('aiExplainDrawer')?.classList.add('hidden'));
 
   safeOn('btnCopySentence', 'click', (e) => triggerCopyCurrentSentence(describeUiEvent('點擊 #btnCopySentence', e)));
+  safeOn('btnCaptureBugSnapshot', 'click', (e) => actionCaptureBugSnapshot(describeUiEvent('點擊 #btnCaptureBugSnapshot', e)));
   safeOn('btnToggleHardMark', 'click', actionToggleHardMark);
   safeOn('btnToggleTodoMark', 'click', () => {
     // The button shows the sentence on screen and marks that one (the key goes by what was just heard)
@@ -3389,7 +3581,8 @@ function bindAllEvents() {
     harder: actionSentenceHarder,
     // Keep btKeyCatcher focus intact when triggered from a remote hotkey so hands-free iOS PWA
     // remotes stay responsive after voice hangup ("掰掰" / "通話結束") closes the modal
-    liveExplain: (trigger) => openGptLiveAndExplainCurrentSentence({ trigger })
+    liveExplain: (trigger) => openGptLiveAndExplainCurrentSentence({ trigger }),
+    bugSnap: (trigger) => actionCaptureBugSnapshot(trigger)
   };
 
   let lastKeydownHandledCode = '';
@@ -3620,7 +3813,7 @@ function bindAllEvents() {
   }
 
   // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
-  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish'].forEach((id) => {
+  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish', 'btnCaptureBugSnapshot'].forEach((id) => {
     safeOn(id, 'click', focusBtKeyCatcher);
   });
   // The control buttons also act on a press that slid a little, and then no click follows
@@ -3637,7 +3830,8 @@ function bindAllEvents() {
   initGptLiveModule({
     onOpenAiSettings: openAiSettingsModal,
     onBlurBtCatcher: blurBtKeyCatcher,
-    onFocusBtCatcher: focusBtKeyCatcher
+    onFocusBtCatcher: focusBtKeyCatcher,
+    onCaptureSnapshot: captureDiagnosticSnapshot
   });
   safeOn('btnOpenGptLive', 'click', (e) => {
     blurBtKeyCatcher();

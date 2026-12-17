@@ -16,6 +16,7 @@ import {
   copyTextSynchronously,
   logKeyEvent,
   getKeyEventLogsSince,
+  flushKeyEventLogs,
   savePrefsSync,
   savePackToDB,
   countHardSentences,
@@ -512,6 +513,19 @@ function describeSpeechAudioEnv() {
   return parts.join(' ');
 }
 
+export function describeAudioEngineStatus() {
+  const parts = [];
+  const env = describeSpeechAudioEnv();
+  if (env) parts.push(env);
+  try {
+    const synth = getSpeechSynth();
+    if (synth) {
+      parts.push(`tts=spk:${synth.speaking ? 1 : 0}/pnd:${synth.pending ? 1 : 0}/pau:${synth.paused ? 1 : 0}`);
+    }
+  } catch (e) {}
+  return parts.join('｜');
+}
+
 function chineseToSpeakAfterGap(item) {
   const mode = effectiveZhSpeakMode();
   if (mode !== 'first' && mode !== 'every') return '';
@@ -971,6 +985,9 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
   } catch (e) {}
 
   setMediaSessionPlaybackState('paused');
+  if (wasPlaying) {
+    flushKeyEventLogs();
+  }
   if (shouldLogInternal) {
     logInternalPause(reasonLabel, opts?.trigger, snapshotBeforePause);
   }

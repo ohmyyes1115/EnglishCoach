@@ -66,7 +66,9 @@ export const DEFAULT_KEYMAP = {
   easier: { label: '這句輕鬆（升一級：更快、少念幾遍）', codes: ['KeyU'] },
   harder: { label: '這句吃力（降一級：更慢、多念幾遍）', codes: ['KeyJ'] },
   // One-press GPT-Live shortcut (explain current sentence while playing, report directly while paused, hang up while active)
-  liveExplain: { label: 'Live 問這句（播放中講解本句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] }
+  liveExplain: { label: 'Live 問這句（播放中講解本句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] },
+  // Silent one-tap bug snapshot: freezes current screen state, settings and recent events without pausing
+  bugSnap: { label: '🐞 抓現場（凍結當下狀態供查 bug，不暫停）', codes: ['KeyB'] }
 };
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
@@ -223,9 +225,76 @@ export function showGiantHud(icon, title, sub, borderClass = 'border-sky-400/90'
 // INPUT EVENT TRACE (WHAT A REMOTE / KEYBOARD ACTUALLY SENDS)
 // ==========================================
 // Kept apart from window.__diagLogs so a burst of key presses cannot push real errors out of that list.
+// The latest entries are also persisted to localStorage (debounced, plus flushed on pause/background)
+// so an unexpected pause can still be traced even after iOS kills and restarts the PWA.
+const KEY_EVENTS_LS_KEY = 'car_shadow_key_events_v1';
+const KEY_EVENTS_MAX = 80;
+const KEY_EVENTS_PERSIST_MAX = 30;
+const KEY_EVENTS_PERSIST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const KEY_EVENTS_PERSIST_DELAY_MS = 800;
+
 export const keyEventLogs = [];
 const keyEventLogTimes = [];
+const keyEventLogLaunchIds = [];
 let keyEventLogListener = null;
+let keyEventPersistTimerId = null;
+
+function restorePersistedKeyEventLogs() {
+  try {
+    const raw = safeStorage.getItem(KEY_EVENTS_LS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const cutoff = Date.now() - KEY_EVENTS_PERSIST_MAX_AGE_MS;
+    for (let i = 0; i < parsed.length && keyEventLogs.length < KEY_EVENTS_PERSIST_MAX; i += 1) {
+      const rec = parsed[i];
+      if (!rec || typeof rec.t !== 'string' || !rec.t) continue;
+      const ms = Number(rec.ms);
+      if (!Number.isFinite(ms) || ms < cutoff) continue;
+      keyEventLogs.push(rec.t);
+      keyEventLogTimes.push(ms);
+      keyEventLogLaunchIds.push(typeof rec.sid === 'string' && rec.sid ? rec.sid : null);
+    }
+  } catch (e) {}
+}
+restorePersistedKeyEventLogs();
+
+export function flushKeyEventLogs() {
+  if (keyEventPersistTimerId) {
+    clearTimeout(keyEventPersistTimerId);
+    keyEventPersistTimerId = null;
+  }
+  try {
+    const cutoff = Date.now() - KEY_EVENTS_PERSIST_MAX_AGE_MS;
+    const payload = [];
+    for (let i = 0; i < keyEventLogs.length && payload.length < KEY_EVENTS_PERSIST_MAX; i += 1) {
+      const ms = keyEventLogTimes[i];
+      if (!Number.isFinite(ms) || ms < cutoff) continue;
+      const rec = { t: keyEventLogs[i], ms };
+      if (keyEventLogLaunchIds[i]) rec.sid = keyEventLogLaunchIds[i];
+      payload.push(rec);
+    }
+    if (payload.length === 0) {
+      safeStorage.removeItem(KEY_EVENTS_LS_KEY);
+    } else {
+      safeStorage.setItem(KEY_EVENTS_LS_KEY, JSON.stringify(payload));
+    }
+  } catch (e) {}
+}
+
+function schedulePersistKeyEventLogs() {
+  if (keyEventPersistTimerId) return;
+  keyEventPersistTimerId = setTimeout(flushKeyEventLogs, KEY_EVENTS_PERSIST_DELAY_MS);
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushKeyEventLogs();
+  });
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushKeyEventLogs);
+}
 
 export function setKeyEventLogListener(fn) {
   keyEventLogListener = fn;
@@ -236,12 +305,16 @@ export function logKeyEvent(msg) {
   const d = new Date(nowMs);
   const two = (n) => String(n).padStart(2, '0');
   const stamp = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+  const sid = (typeof window !== 'undefined' && window.__diagLaunchId) ? window.__diagLaunchId : null;
   keyEventLogs.unshift(`[${stamp}] ${msg}`);
   keyEventLogTimes.unshift(nowMs);
-  if (keyEventLogs.length > 80) {
+  keyEventLogLaunchIds.unshift(sid);
+  if (keyEventLogs.length > KEY_EVENTS_MAX) {
     keyEventLogs.pop();
     keyEventLogTimes.pop();
+    keyEventLogLaunchIds.pop();
   }
+  schedulePersistKeyEventLogs();
   if (keyEventLogListener) {
     try { keyEventLogListener(); } catch (e) {}
   }
@@ -250,6 +323,8 @@ export function logKeyEvent(msg) {
 export function clearKeyEventLogs() {
   keyEventLogs.length = 0;
   keyEventLogTimes.length = 0;
+  keyEventLogLaunchIds.length = 0;
+  flushKeyEventLogs();
 }
 
 export function getKeyEventLogsSince(sinceMs) {
@@ -258,6 +333,20 @@ export function getKeyEventLogsSince(sinceMs) {
   for (let i = 0; i < keyEventLogs.length; i += 1) {
     const t = keyEventLogTimes[i];
     if (t === undefined || t >= sinceMs) out.push(keyEventLogs[i]);
+  }
+  return out;
+}
+
+export function getKeyEventLogsForLaunch(launchId, launchAtMs = 0) {
+  const out = [];
+  for (let i = 0; i < keyEventLogs.length; i += 1) {
+    const sid = keyEventLogLaunchIds[i];
+    if (launchId && sid) {
+      if (sid === launchId) out.push(keyEventLogs[i]);
+    } else if (launchAtMs > 0) {
+      const t = keyEventLogTimes[i];
+      if (Number.isFinite(t) && t >= launchAtMs) out.push(keyEventLogs[i]);
+    }
   }
   return out;
 }

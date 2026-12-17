@@ -13,7 +13,20 @@
       var DIAG_LEGACY_LS_KEY = 'car_shadow_diag_log_v1';
       var DIAG_MAX = 150;
       var DIAG_LAUNCH_MARKER_PREFIX = '── App 開啟';
-      var DIAG_LAUNCH_MARKER_MSG = '── App 開啟（下面較舊的紀錄來自之前的開啟）──';
+      var buildModMs = Date.parse(document.lastModified || '');
+      var buildModLabel = (Number.isFinite(buildModMs) && buildModMs > 0)
+        ? (function () {
+            var bd = new Date(buildModMs);
+            var pad = function (n) { return String(n).padStart(2, '0'); };
+            return bd.getFullYear() + '-' + pad(bd.getMonth() + 1) + '-' + pad(bd.getDate())
+              + ' ' + pad(bd.getHours()) + ':' + pad(bd.getMinutes());
+          })()
+        : '';
+      window.__diagBuildModified = buildModLabel;
+      window.__diagBuildModifiedMs = (Number.isFinite(buildModMs) && buildModMs > 0) ? buildModMs : 0;
+      var DIAG_LAUNCH_MARKER_MSG = buildModLabel
+        ? '── App 開啟（頁面更新 ' + buildModLabel + '｜下面較舊的紀錄來自之前的開啟）──'
+        : '── App 開啟（下面較舊的紀錄來自之前的開啟）──';
       var launchAtMs = Date.now();
       var launchId = launchAtMs.toString(36) + '-' + Math.random().toString(36).slice(2, 6);
       window.__diagLaunchAtMs = launchAtMs;
@@ -383,6 +396,9 @@
           </button>
           <button id="btnCopySentence" type="button" title="點擊複製本句乾淨英文並自動原地暫停 (快捷鍵 C)" class="px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/50 text-sky-300 font-sans font-bold transition flex items-center gap-1">
             <span>📋 複製</span>
+          </button>
+          <button id="btnCaptureBugSnapshot" type="button" title="立刻凍結當下的畫面狀態、播放設定與最近紀錄供查 bug（不暫停播放、免打字，快捷鍵 B）" class="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-200 font-sans font-bold transition flex items-center gap-1">
+            <span>🐞 抓現場</span>
           </button>
           <button id="btnToggleSubMode" type="button" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans font-bold transition">
             👁️ 字幕：英+中

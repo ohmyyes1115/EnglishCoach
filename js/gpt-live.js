@@ -97,7 +97,8 @@ const liveState = {
 let liveCallbacks = {
   onOpenAiSettings: () => {},
   onBlurBtCatcher: () => {},
-  onFocusBtCatcher: () => {}
+  onFocusBtCatcher: () => {},
+  onCaptureSnapshot: null
 };
 
 // ==========================================
@@ -140,7 +141,9 @@ const reportState = {
   turns: [], // { speaker, text, savedLen } of this call, in order
   intentIdx: -1, // turn where the user asked to report and no report has been stored since
   confirmIdx: -1, // assistant turn holding a confirmation that is not stored yet
-  settleTimerId: null
+  settleTimerId: null,
+  // Snapshot captured the instant GPT-Live opens (before pausing or opening the modal alters the screen)
+  frozenAtOpen: null
 };
 
 export function loadIssueReports() {
@@ -181,6 +184,52 @@ function describeReportContext() {
   ].filter(Boolean).join('｜');
 }
 
+function captureFrozenSnapshot() {
+  if (typeof liveCallbacks.onCaptureSnapshot === 'function') {
+    try {
+      const snap = liveCallbacks.onCaptureSnapshot();
+      if (snap && typeof snap === 'object') return snap;
+    } catch (e) {}
+  }
+  return {
+    atMs: Date.now(),
+    context: describeReportContext(),
+    lines: [],
+    keys: keyEventLogs.slice(0, 15),
+    diag: (Array.isArray(window.__diagLogs) ? window.__diagLogs : []).slice(0, 20)
+  };
+}
+
+export function storeQuickBugSnapshot(captured, note = '') {
+  const snap = captured && typeof captured === 'object' ? captured : captureFrozenSnapshot();
+  const atMs = Number(snap.atMs) || Date.now();
+  const statusShort = snap.statusText ? `｜${snap.statusText}` : '';
+  const idxText = state.currentPack?.items?.length ? `#${state.currentIndex + 1}` : '無教材';
+  const noteText = String(note || '').trim();
+  const summary = `現場快照（${idxText}${statusShort}）`.slice(0, 200);
+  const snapshotLines = Array.isArray(snap.lines) ? snap.lines.slice() : [];
+  if (noteText) snapshotLines.unshift(`觸發方式：${noteText}`);
+
+  const report = {
+    id: String(atMs),
+    atMs,
+    launchId: window.__diagLaunchId || null,
+    kind: 'snapshot',
+    confirmed: true,
+    summary,
+    transcript: [],
+    context: snap.context || describeReportContext(),
+    snapshot: snapshotLines,
+    diag: Array.isArray(snap.diag) ? snap.diag.slice(0, 20) : (Array.isArray(window.__diagLogs) ? window.__diagLogs : []).slice(0, 20),
+    keys: Array.isArray(snap.keys) ? snap.keys.slice(0, 15) : keyEventLogs.slice(0, 15)
+  };
+  const list = loadIssueReports();
+  list.unshift(report);
+  if (list.length > ISSUE_REPORTS_MAX) list.length = ISSUE_REPORTS_MAX;
+  const saved = persistIssueReports(list);
+  return { ok: saved, report };
+}
+
 function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
   const transcript = reportState.turns
     .slice(Math.max(0, fromIdx), toIdx + 1)
@@ -195,16 +244,20 @@ function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
   // Without the model's confirmation there has to be something the user actually said
   if (!confirmed && !userWords) return;
 
+  const frozen = reportState.frozenAtOpen || captureFrozenSnapshot();
   const report = {
     id: String(Date.now()),
     atMs: Date.now(),
+    frozenAtMs: Number(frozen?.atMs) || Date.now(),
     launchId: window.__diagLaunchId || null,
+    kind: 'voice',
     confirmed: Boolean(confirmed),
     summary: (summary || userWords || '（沒有聽到內容）').slice(0, 200),
     transcript,
-    context: describeReportContext(),
-    diag: (Array.isArray(window.__diagLogs) ? window.__diagLogs : []).slice(0, 15),
-    keys: keyEventLogs.slice(0, 8)
+    context: frozen?.context || describeReportContext(),
+    snapshot: Array.isArray(frozen?.lines) ? frozen.lines.slice() : [],
+    diag: (Array.isArray(window.__diagLogs) ? window.__diagLogs : []).slice(0, 20),
+    keys: Array.isArray(frozen?.keys) && frozen.keys.length ? frozen.keys.slice(0, 15) : keyEventLogs.slice(0, 15)
   };
   const list = loadIssueReports();
   list.unshift(report);
@@ -428,11 +481,23 @@ export function formatIssueReportsLines(reports = loadIssueReports()) {
   if (!Array.isArray(reports) || reports.length === 0) return ['（無）'];
   const lines = [];
   reports.forEach((r, i) => {
-    lines.push(`#${i + 1} ${new Date(Number(r.atMs) || 0).toLocaleString()}${r.confirmed ? '' : '｜未確認（通話結束前沒有聽到確認句）'}`);
+    const isSnap = r.kind === 'snapshot';
+    const tag = isSnap ? '[現場快照]' : '[語音回報]';
+    const unconfirmed = !isSnap && !r.confirmed ? '｜未確認（通話結束前沒有聽到確認句）' : '';
+    const frozenNote = !isSnap && Number(r.frozenAtMs) > 0 && Math.abs(Number(r.frozenAtMs) - Number(r.atMs || 0)) > 1500
+      ? `（現場凍結於 ${new Date(Number(r.frozenAtMs)).toLocaleTimeString()}）`
+      : '';
+    lines.push(`#${i + 1} ${tag} ${new Date(Number(r.atMs) || 0).toLocaleString()}${frozenNote}${unconfirmed}`);
     lines.push(`摘要：${r.summary || ''}`);
     lines.push(`情境：${r.context || ''}`);
-    lines.push('對話：');
-    (Array.isArray(r.transcript) ? r.transcript : []).forEach((t) => lines.push(`  ${t.who}：${t.text}`));
+    if (Array.isArray(r.snapshot) && r.snapshot.length) {
+      lines.push('當時凍結的畫面與設定快照：');
+      r.snapshot.forEach((s) => lines.push(`  ${s}`));
+    }
+    if (Array.isArray(r.transcript) && r.transcript.length) {
+      lines.push('對話：');
+      r.transcript.forEach((t) => lines.push(`  ${t.who}：${t.text}`));
+    }
     if (Array.isArray(r.keys) && r.keys.length) {
       lines.push('當時最近的按鍵事件（新到舊）：');
       r.keys.forEach((k) => lines.push(`  ${k}`));
@@ -1367,6 +1432,7 @@ function scheduleResumePlaybackAfterCall() {
 
 function hideGptLiveModalSurface() {
   closeBalanceEditor();
+  reportState.frozenAtOpen = null;
   if (liveState.reportMode) {
     liveState.reportMode = false;
     renderCurrentSentencePreview();
@@ -1605,6 +1671,9 @@ export async function startGptLiveSession(options = {}) {
     return;
   }
 
+  if (!reportState.frozenAtOpen) {
+    reportState.frozenAtOpen = captureFrozenSnapshot();
+  }
   pausePlaybackForLive('GPT-Live 對話中', options.trigger || '');
 
   const seq = ++liveState.sessionSeq;
@@ -2070,6 +2139,8 @@ export function openGptLiveModal(options = {}) {
     modal.classList.remove('hidden');
     return { wasPlaying: Boolean(liveState.resumePlaybackMode), reportMode: Boolean(liveState.reportMode) };
   }
+  // Freeze the screen & playback state BEFORE pausing or opening the modal overwrites status text
+  reportState.frozenAtOpen = captureFrozenSnapshot();
   const wasPlaying = pausePlaybackForLive('開啟 GPT-Live', options.trigger || '');
   const forceExplain = Boolean(options.forceExplain);
   const reportMode = typeof options.reportMode === 'boolean'
@@ -2145,6 +2216,7 @@ export function initGptLiveModule(cbs = {}) {
   if (typeof cbs.onOpenAiSettings === 'function') liveCallbacks.onOpenAiSettings = cbs.onOpenAiSettings;
   if (typeof cbs.onBlurBtCatcher === 'function') liveCallbacks.onBlurBtCatcher = cbs.onBlurBtCatcher;
   if (typeof cbs.onFocusBtCatcher === 'function') liveCallbacks.onFocusBtCatcher = cbs.onFocusBtCatcher;
+  if (typeof cbs.onCaptureSnapshot === 'function') liveCallbacks.onCaptureSnapshot = cbs.onCaptureSnapshot;
 
   if (liveState.initialized) return;
   liveState.initialized = true;

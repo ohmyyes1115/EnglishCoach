@@ -400,7 +400,9 @@ const CUE_TONES = {
   gestureOn: [1047],
   // Word-by-word practice: the practice range was set
   wordStart: [440, 660],
-  wordEnd: [660, 880]
+  wordEnd: [660, 880],
+  // Quick diagnostic snapshot captured ("🐞 抓現場")
+  bugSnap: [784, 1047]
 };
 const CUE_NOTE_SEC = 0.11;
 const CUE_NOTE_STEP_SEC = 0.14;
