@@ -15,6 +15,7 @@ import {
   showGiantHud,
   copyTextSynchronously,
   logKeyEvent,
+  getKeyEventLogsSince,
   savePrefsSync,
   savePackToDB,
   countHardSentences,
@@ -159,13 +160,13 @@ function registerMediaSessionHandlers() {
       if (interceptedByOtherMode('mediaPause')) return;
       if (state.isPlaying && !absorbSystemPause('pause')) {
         logExternalPause('媒體鍵 pause（控制中心、耳機按鍵，或系統自己送的）');
-        pausePlaybackInPlace('控制中心暫停');
+        pausePlaybackInPlace('控制中心暫停', { alreadyLogged: true });
       }
     });
     safeSet('stop', () => {
       if (state.isPlaying && !absorbSystemPause('stop')) {
         logExternalPause('媒體鍵 stop');
-        pausePlaybackInPlace('系統停止');
+        pausePlaybackInPlace('系統停止', { alreadyLogged: true });
       }
     });
     safeSet('previoustrack', () => {
@@ -914,7 +915,23 @@ function logExternalPause(source) {
   window.logDiag('WARN', `播放被外部暫停：${source}｜${describePlaybackSnapshot()}`);
 }
 
-export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
+// App-internal pauses (on-screen tap, Bluetooth HID key, word lookup...) are also kept in the
+// persistent diagnostic log with the trigger event and the latest input trace, so an unexpected
+// pause can still be traced even after iOS restarts the app and clears the in-memory key trace.
+const INTERNAL_PAUSE_RECENT_INPUT_MS = 5000;
+function logInternalPause(reasonLabel, trigger, snapshot) {
+  if (typeof window.logDiag !== 'function') return;
+  const sourceText = (typeof trigger === 'string' ? trigger.trim() : '') || '未附觸發來源';
+  const recent = getKeyEventLogsSince(Date.now() - INTERNAL_PAUSE_RECENT_INPUT_MS).slice(0, 3);
+  const recentText = recent.length ? recent.join(' ; ') : '無';
+  window.logDiag('INFO', `播放暫停（${reasonLabel}）：${sourceText}｜${snapshot}｜近期輸入：${recentText}`);
+}
+
+export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
+  const wasPlaying = Boolean(state.isPlaying);
+  const shouldLogInternal = wasPlaying && !opts?.alreadyLogged;
+  const snapshotBeforePause = shouldLogInternal ? describePlaybackSnapshot() : '';
+
   playbackAttemptId++;
   recoveryInProgress = false;
   const wasInGap = state.isInGap;
@@ -954,6 +971,9 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停') {
   } catch (e) {}
 
   setMediaSessionPlaybackState('paused');
+  if (shouldLogInternal) {
+    logInternalPause(reasonLabel, opts?.trigger, snapshotBeforePause);
+  }
   playerCallbacks.onUpdatePlayPauseUI(`${reasonLabel} (${formatTimeSec(state.pausedOffsetSec)})`);
 }
 
@@ -1188,13 +1208,13 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       const ok = await startWebAudioMainPlaybackFallback(item, resumeAt, attemptId);
       if (!ok && attemptId === playbackAttemptId && state.isPlaying && !state.isInGap) {
         logExternalPause('播放自癒 #2 失敗，WebAudio 備援也無法發聲，自動轉為暫停');
-        pausePlaybackInPlace('系統暫停，點播放續播');
+        pausePlaybackInPlace('系統暫停，點播放續播', { alreadyLogged: true });
         showGiantHud('⏸️', '系統暫停了音訊', '點擊播放鍵即可原地繼續', 'border-amber-400/90');
       }
     } else {
       // Stage 3: Both channels blocked by OS
       logExternalPause(`播放自癒終止 (${reason})：音訊通道遭系統中斷，自動轉為原地暫停`);
-      pausePlaybackInPlace('系統暫停，點播放續播');
+      pausePlaybackInPlace('系統暫停，點播放續播', { alreadyLogged: true });
       showGiantHud('⏸️', '系統中斷音訊', '點擊播放鍵即可原地繼續', 'border-amber-400/90');
     }
   } finally {
@@ -1348,7 +1368,7 @@ export function setupWatchdogTimer() {
         // Stopped by the silent priming voice on the first play, not by the user: resumed in place
         if (absorbSystemPauseFromSpeechPrime('音軌暫停')) return;
         logExternalPause('主音軌被系統暫停（沒有收到媒體鍵：可能是藍牙切換、來電、Siri 或其他 App 搶走音訊）');
-        pausePlaybackInPlace('系統面板暫停');
+        pausePlaybackInPlace('系統面板暫停', { alreadyLogged: true });
       });
 
       // Respect external resume directly on masterAudio from iOS Control Center
@@ -1384,7 +1404,7 @@ export function setupWatchdogTimer() {
         // Paused by the built-in voice starting, not by the user: the reading goes on
         if (gapSpeech) return;
         logExternalPause('留白期間靜音音軌被系統暫停（控制中心、藍牙切換、來電或其他 App 搶走音訊）');
-        pausePlaybackInPlace('系統面板暫停');
+        pausePlaybackInPlace('系統面板暫停', { alreadyLogged: true });
       });
 
       // If user taps Play in Control Center while paused after a gap, hand off cleanly to masterAudio
@@ -1547,7 +1567,7 @@ function restartCurrentSentence(hint) {
   playCurrentSentenceClip(true, 0);
 }
 
-export function actionTogglePlayPause() {
+export function actionTogglePlayPause(trigger = '') {
   if (interceptedByOtherMode('play')) return;
   unlockiOSAudioAndSpeechSynchronously();
   primeGapSpeech();
@@ -1556,7 +1576,9 @@ export function actionTogglePlayPause() {
     return;
   }
   if (state.isPlaying) {
-    pausePlaybackInPlace('已暫停');
+    pausePlaybackInPlace('已暫停', {
+      trigger: (typeof trigger === 'string' && trigger) ? trigger : 'actionTogglePlayPause'
+    });
     showGiantHud('⏸️', '原地暫停', `停於 ${formatTimeSec(state.pausedOffsetSec)} (再按繼續播)`, 'border-amber-400/90');
   } else {
     const resumeFrom = state.pausedOffsetSec || 0;
@@ -2084,7 +2106,7 @@ export async function deleteSentenceAt(index) {
   if (items.length <= 1) return { ok: false, reason: 'last' };
 
   const wasCurrent = index === state.currentIndex;
-  if (state.isPlaying) pausePlaybackInPlace('刪除句子');
+  if (state.isPlaying) pausePlaybackInPlace('刪除句子', { trigger: `刪除句子 #${index + 1}` });
   const hardBefore = countHardSentences(pack);
   const masteredBefore = countMasteredSentences(pack);
   items.splice(index, 1);
@@ -2122,7 +2144,7 @@ export async function mergeSentenceWithNext(index) {
   const second = pack?.items?.[index + 1];
   if (!first || !second) return { ok: false, reason: 'missing' };
   if (!first.audioDataUri || !second.audioDataUri) return { ok: false, reason: 'no-audio' };
-  if (state.isPlaying) pausePlaybackInPlace('合併句子');
+  if (state.isPlaying) pausePlaybackInPlace('合併句子', { trigger: `合併句子 #${index + 1}+#${index + 2}` });
 
   let joined;
   try {
@@ -2227,10 +2249,12 @@ export function actionToggleReviewOnly() {
 // ==========================================
 // COPY CURRENT SENTENCE
 // ==========================================
-export function triggerCopyCurrentSentence() {
+export function triggerCopyCurrentSentence(trigger = '') {
   if (!state.currentPack || !state.currentPack.items.length) return;
   if (state.isPlaying) {
-    pausePlaybackInPlace('複製暫停');
+    pausePlaybackInPlace('複製暫停', {
+      trigger: (typeof trigger === 'string' && trigger) ? trigger : 'triggerCopyCurrentSentence'
+    });
   }
   const item = state.currentPack.items[state.currentIndex];
   const cleanEn = String(item.en || '').replace(/^\d+[\.\)、\-\s]+/, '').trim();

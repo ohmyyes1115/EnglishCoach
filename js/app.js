@@ -186,6 +186,19 @@ import {
   formatIssueReportsLines
 } from './gpt-live.js';
 
+// Concise summary of a DOM event for internal pause diagnostics (click / pointerup / change...)
+function describeUiEvent(label, e) {
+  if (!e || typeof e !== 'object') return label;
+  const parts = [e.type || '?'];
+  if (e.pointerType) parts.push(`type=${e.pointerType}`);
+  if (e.type === 'click' && typeof e.detail === 'number') parts.push(`detail=${e.detail}`);
+  if (typeof e.isTrusted === 'boolean') parts.push(`trusted=${e.isTrusted ? 1 : 0}`);
+  if (typeof e.clientX === 'number' && typeof e.clientY === 'number' && (e.clientX || e.clientY)) {
+    parts.push(`(${Math.round(e.clientX)},${Math.round(e.clientY)})`);
+  }
+  return `${label} (${parts.join(' ')})`;
+}
+
 // ==========================================
 // UI RENDERING & INTERACTIVE WORD TOKENS
 // ==========================================
@@ -222,13 +235,14 @@ function renderInteractiveEnglishTokens(enText) {
     span.textContent = tok;
     span.addEventListener('click', (e) => {
       e.stopPropagation();
+      const trigger = describeUiEvent(`點字「${cleanAlpha}」`, e);
       // The tap may be the first of a double tap (see bindLevelGestureMode): then no word is looked up
       const pack = state.currentPack;
       const index = state.currentIndex;
       runUnlessDoubleTap(() => {
         // The lookup is about the sentence on the stage: not if it changed while the tap waited
         if (state.currentPack !== pack || state.currentIndex !== index) return;
-        handleTapEnglishWordLookup(cleanAlpha, span);
+        handleTapEnglishWordLookup(cleanAlpha, span, trigger);
       });
     });
     container.appendChild(span);
@@ -1805,7 +1819,7 @@ function bindAllEvents() {
   // Main Controls
   bindForgivingTap('btnControlPrev', actionPrevSentence);
   bindForgivingTap('btnControlNext', actionNextSentence);
-  bindForgivingTap('btnControlPlay', actionTogglePlayPause);
+  bindForgivingTap('btnControlPlay', (e) => actionTogglePlayPause(describeUiEvent('點擊 #btnControlPlay', e)));
   safeOn('btnControlSpeed', 'click', (e) => {
     // The click the browser still sends at the end of a swipe is not a tap
     if (speedSwipeUsedUntil > Date.now()) {
@@ -1878,14 +1892,14 @@ function bindAllEvents() {
   bindLandscapeDrivingView();
 
   // Stage Top Toolbar Buttons
-  safeOn('btnAiExplain', 'click', () => actionAiExplainCurrentSentence(false));
-  safeOn('badgeAiParsed', 'click', () => actionAiExplainCurrentSentence(false));
-  safeOn('btnForceReExplain', 'click', () => actionAiExplainCurrentSentence(true));
+  safeOn('btnAiExplain', 'click', (e) => actionAiExplainCurrentSentence(false, describeUiEvent('點擊 #btnAiExplain', e)));
+  safeOn('badgeAiParsed', 'click', (e) => actionAiExplainCurrentSentence(false, describeUiEvent('點擊 #badgeAiParsed', e)));
+  safeOn('btnForceReExplain', 'click', (e) => actionAiExplainCurrentSentence(true, describeUiEvent('點擊 #btnForceReExplain', e)));
   safeOn('btnSpeakChineseNote', 'click', speakChineseExplanationAloud);
   safeOn('btnCopyWithPrompt', 'click', actionCopySentenceWithAiPrompt);
   safeOn('btnCloseAiDrawer', 'click', () => document.getElementById('aiExplainDrawer')?.classList.add('hidden'));
 
-  safeOn('btnCopySentence', 'click', triggerCopyCurrentSentence);
+  safeOn('btnCopySentence', 'click', (e) => triggerCopyCurrentSentence(describeUiEvent('點擊 #btnCopySentence', e)));
   safeOn('btnToggleHardMark', 'click', actionToggleHardMark);
   safeOn('btnToggleTodoMark', 'click', () => {
     // The button shows the sentence on screen and marks that one (the key goes by what was just heard)
@@ -1897,7 +1911,7 @@ function bindAllEvents() {
   safeOn('btnToggleReviewOnly', 'click', actionToggleReviewOnly);
 
   // Word-by-word practice
-  safeOn('btnWordPractice', 'click', () => { toggleWordPractice(); });
+  safeOn('btnWordPractice', 'click', (e) => { toggleWordPractice({ trigger: describeUiEvent('點擊 #btnWordPractice', e) }); });
   safeOn('btnWordSetStart', 'click', wordPracticeSetStart);
   safeOn('btnWordSetEnd', 'click', wordPracticeSetEnd);
   safeOn('btnWordReturn', 'click', wordPracticeReturnToStart);
@@ -1919,7 +1933,7 @@ function bindAllEvents() {
   // "接續練習": back to the sentence whose word-by-word practice was left unfinished, in whatever pack
   // it is, and straight into the practice with the marks and the speed it had. Everything happens
   // inside the tap, which iOS needs before the practice may play.
-  function actionResumeWordPractice() {
+  function actionResumeWordPractice(e) {
     const target = getResumablePractice();
     if (!target) {
       showGiantHud('ℹ️', '沒有可以接續的逐字練習', '', 'border-sky-400/90');
@@ -1927,7 +1941,7 @@ function bindAllEvents() {
       return;
     }
     if (getWordPracticeView()) exitWordPractice({ silent: true });
-    if (state.isPlaying) pausePlaybackInPlace('接續練習');
+    if (state.isPlaying) pausePlaybackInPlace('接續練習', { trigger: describeUiEvent('點擊 #btnResumePractice', e) });
     if (state.currentPack !== target.pack) {
       setReadyBackup(null);
       state.currentPack = target.pack;
@@ -1947,7 +1961,7 @@ function bindAllEvents() {
     if (found) {
       // Packs only visited from the "待辦" list get their remembered progress back first
       endTodoVisit(false);
-      pausePlaybackInPlace('切換教材');
+      pausePlaybackInPlace('切換教材', { trigger: describeUiEvent('變更 #selectCoursePack', e) });
       setReadyBackup(null);
       state.currentPack = found;
       state.currentIndex = Number(state.packProgressMap[found.id]) || 0;
@@ -1970,7 +1984,7 @@ function bindAllEvents() {
     document.getElementById('btnDeletePack')?.classList.remove('btn-delete-armed');
   };
 
-  safeOn('btnDeletePack', 'click', async () => {
+  safeOn('btnDeletePack', 'click', async (e) => {
     if (!state.currentPack) {
       showGiantHud('ℹ️', '沒有教材可以刪除', '', 'border-sky-400/90');
       return;
@@ -1986,7 +2000,7 @@ function bindAllEvents() {
       return;
     }
     disarmDeleteButton();
-    pausePlaybackInPlace('刪除教材');
+    pausePlaybackInPlace('刪除教材', { trigger: describeUiEvent('點擊 #btnDeletePack', e) });
     await deletePackFromDB(delId);
     state.packs = state.packs.filter(p => p.id !== delId);
     delete state.packProgressMap[delId];
@@ -2608,7 +2622,7 @@ function bindAllEvents() {
     const index = pack.items.indexOf(item);
     if (index < 0 || !allPacksForMarks().includes(pack)) return false;
     if (getWordPracticeView()) exitWordPractice({ silent: true });
-    if (state.isPlaying) pausePlaybackInPlace('查看待辦句子');
+    if (state.isPlaying) pausePlaybackInPlace('查看待辦句子', { trigger: `待辦清單跳至 #${index + 1}` });
     const moving = state.currentPack !== pack || state.currentIndex !== index;
     if (moving && !todoReturnPoint && state.currentPack) {
       todoReturnPoint = {
@@ -2649,7 +2663,7 @@ function bindAllEvents() {
       return false;
     }
     if (getWordPracticeView()) exitWordPractice({ silent: true });
-    if (state.isPlaying) pausePlaybackInPlace('回到原本位置');
+    if (state.isPlaying) pausePlaybackInPlace('回到原本位置', { trigger: '待辦清單回原本位置' });
     if (state.currentPack !== point.pack) {
       setReadyBackup(null);
       state.currentPack = point.pack;
@@ -3361,13 +3375,13 @@ function bindAllEvents() {
     next: actionNextSentence,
     speed: actionCycleSpeed,
     loop: actionToggleInfiniteLoop,
-    copy: triggerCopyCurrentSentence,
-    ai: () => actionAiExplainCurrentSentence(false),
+    copy: (trigger) => triggerCopyCurrentSentence(trigger),
+    ai: (trigger) => actionAiExplainCurrentSentence(false, trigger),
     hard: actionToggleHardMark,
     todo: actionToggleTodoMark,
     hardOnly: actionToggleHardOnly,
     reviewOnly: actionToggleReviewOnly,
-    wordMode: () => { toggleWordPractice(); },
+    wordMode: (trigger) => { toggleWordPractice({ trigger }); },
     wordStart: wordPracticeSetStart,
     wordEnd: wordPracticeSetEnd,
     wordDone: wordPracticeMarkDone,
@@ -3375,7 +3389,7 @@ function bindAllEvents() {
     harder: actionSentenceHarder,
     // Keep btKeyCatcher focus intact when triggered from a remote hotkey so hands-free iOS PWA
     // remotes stay responsive after voice hangup ("掰掰" / "通話結束") closes the modal
-    liveExplain: openGptLiveAndExplainCurrentSentence
+    liveExplain: (trigger) => openGptLiveAndExplainCurrentSentence({ trigger })
   };
 
   let lastKeydownHandledCode = '';
@@ -3423,15 +3437,16 @@ function bindAllEvents() {
   let pendingClickCount = 0;
   let pendingClickTimerId = null;
   let pendingClickIsLearning = false;
+  let pendingClickSource = '';
 
   const findActionForBinding = (binding) =>
     KEY_ACTION_ORDER.find((act) => (state.keymap[act]?.codes || []).includes(binding));
 
-  const runKeyAction = (action) => {
+  const runKeyAction = (action, trigger = '') => {
     if (action === 'play') {
-      actionTogglePlayPause();
+      actionTogglePlayPause(trigger);
     } else if (typeof keyActionHandlers[action] === 'function') {
-      keyActionHandlers[action]();
+      keyActionHandlers[action](trigger);
     }
   };
 
@@ -3443,9 +3458,11 @@ function bindAllEvents() {
     const code = pendingClickCode;
     const count = pendingClickCount;
     const wasLearning = pendingClickIsLearning;
+    const source = pendingClickSource;
     pendingClickCode = null;
     pendingClickCount = 0;
     pendingClickIsLearning = false;
+    pendingClickSource = '';
     if (code === null) return;
 
     const binding = makeKeyBinding(code, count);
@@ -3466,10 +3483,10 @@ function bindAllEvents() {
       return;
     }
     logKeyEvent(`${name} → 執行動作：${state.keymap[action]?.label || action}`);
-    runKeyAction(action);
+    runKeyAction(action, source ? `按鍵 ${name}（${source}）` : `按鍵 ${name}`);
   };
 
-  const registerKeyClick = (code, maxClicks, isLearning) => {
+  const registerKeyClick = (code, maxClicks, isLearning, inputSource = '') => {
     // A press of a different key ends the count for the previous one right away
     if (pendingClickCode !== null && (pendingClickCode !== code || pendingClickIsLearning !== isLearning)) {
       resolvePendingClicks();
@@ -3479,6 +3496,7 @@ function bindAllEvents() {
     pendingClickCode = code;
     pendingClickCount += 1;
     pendingClickIsLearning = isLearning;
+    pendingClickSource = inputSource || pendingClickSource;
     if (pendingClickCount >= maxClicks) {
       resolvePendingClicks();
       return;
@@ -3487,20 +3505,20 @@ function bindAllEvents() {
   };
 
   // One physical press of a key that is bound, or of any key while learning.
-  const handleKeyPress = (code, trace) => {
+  const handleKeyPress = (code, trace, inputSource = '') => {
     const isLearning = Boolean(state.listeningKeyAction);
     const nth = (pendingClickCode === code && pendingClickIsLearning === isLearning ? pendingClickCount : 0) + 1;
 
     if (isLearning) {
       trace(`學習中：第 ${nth} 下（停 ${MULTI_CLICK_WINDOW_MS / 1000} 秒後綁定，連按可綁雙擊 / 三擊）`);
-      registerKeyClick(code, MAX_KEY_CLICKS, true);
+      registerKeyClick(code, MAX_KEY_CLICKS, true, inputSource);
       return;
     }
 
     const maxClicks = maxClicksBoundToKey(code);
     if (maxClicks > 1) {
       trace(`第 ${nth} 下（這顆鍵設有連擊，停 ${MULTI_CLICK_WINDOW_MS / 1000} 秒後才執行）`);
-      registerKeyClick(code, maxClicks, false);
+      registerKeyClick(code, maxClicks, false, inputSource);
       return;
     }
 
@@ -3509,7 +3527,8 @@ function bindAllEvents() {
     const action = findActionForBinding(code);
     if (!action) return;
     trace(`執行動作：${state.keymap[action]?.label || action}`);
-    runKeyAction(action);
+    const name = describeKeyBinding(code);
+    runKeyAction(action, inputSource ? `按鍵 ${name}（${inputSource}）` : `按鍵 ${name}`);
   };
 
   // --- Input event trace (shown in the diagnostics viewer) ---
@@ -3555,7 +3574,7 @@ function bindAllEvents() {
 
     // A held key auto-repeats keydown; one physical press must count only once
     if (e.repeat) return;
-    handleKeyPress(code, trace);
+    handleKeyPress(code, trace, `${describeKeyEvent(e)} trusted=${e.isTrusted ? 1 : 0}`);
   });
 
   window.addEventListener('keyup', (e) => {
@@ -3576,7 +3595,7 @@ function bindAllEvents() {
 
   // Fallback for iOS PWA where Bluetooth HID letters (a, b, c) fire `input` without a usable `keydown`
   if (btCatcher) {
-    btCatcher.addEventListener('input', () => {
+    btCatcher.addEventListener('input', (e) => {
       const val = btCatcher.value;
       btCatcher.value = '';
       if (!val) return;
@@ -3595,7 +3614,8 @@ function bindAllEvents() {
         trace('沒有綁定任何動作');
         return;
       }
-      handleKeyPress(code, trace);
+      const inputSource = `隱藏輸入框 input "${ch === ' ' ? '(空白)' : ch}" code=${code} inputType=${e?.inputType || '?'} trusted=${e?.isTrusted ? 1 : 0}`;
+      handleKeyPress(code, trace, inputSource);
     });
   }
 
@@ -3619,13 +3639,13 @@ function bindAllEvents() {
     onBlurBtCatcher: blurBtKeyCatcher,
     onFocusBtCatcher: focusBtKeyCatcher
   });
-  safeOn('btnOpenGptLive', 'click', () => {
+  safeOn('btnOpenGptLive', 'click', (e) => {
     blurBtKeyCatcher();
-    openGptLiveModal();
+    openGptLiveModal({ trigger: describeUiEvent('點擊 #btnOpenGptLive', e) });
   });
-  safeOn('btnGptLiveExplainSentence', 'click', () => {
+  safeOn('btnGptLiveExplainSentence', 'click', (e) => {
     focusBtKeyCatcher();
-    openGptLiveAndExplainCurrentSentence();
+    openGptLiveAndExplainCurrentSentence({ trigger: describeUiEvent('點擊 #btnGptLiveExplainSentence', e) });
   });
 
   // Modal: Import & Smart VAD Splitter Workbench (Tab A + Tab B)
@@ -3650,8 +3670,8 @@ function bindAllEvents() {
     }
   };
 
-  safeOn('btnOpenImportModal', 'click', () => {
-    pausePlaybackInPlace('開啟匯入工作台');
+  safeOn('btnOpenImportModal', 'click', (e) => {
+    pausePlaybackInPlace('開啟匯入工作台', { trigger: describeUiEvent('點擊 #btnOpenImportModal', e) });
     modalImport?.classList.remove('hidden');
     renderStorageStatusLine();
     refreshStorageUsage().then(renderStorageStatusLine);

@@ -1319,7 +1319,7 @@ function clearResumePlaybackTimer() {
   pendingResumeMode = null;
 }
 
-function pausePlaybackForLive(reasonLabel) {
+function pausePlaybackForLive(reasonLabel, trigger = '') {
   const carryOverMode = resumePlaybackTimerId ? pendingResumeMode : null;
   clearResumePlaybackTimer();
   if (pauseWordPractice()) {
@@ -1327,7 +1327,7 @@ function pausePlaybackForLive(reasonLabel) {
     return true;
   }
   if (state.isPlaying) {
-    pausePlaybackInPlace(reasonLabel);
+    pausePlaybackInPlace(reasonLabel, { trigger: (typeof trigger === 'string' && trigger) ? trigger : reasonLabel });
     liveState.resumePlaybackMode = 'main';
     return true;
   }
@@ -1605,7 +1605,7 @@ export async function startGptLiveSession(options = {}) {
     return;
   }
 
-  pausePlaybackForLive('GPT-Live 對話中');
+  pausePlaybackForLive('GPT-Live 對話中', options.trigger || '');
 
   const seq = ++liveState.sessionSeq;
   resetBillingTrackers();
@@ -2070,7 +2070,7 @@ export function openGptLiveModal(options = {}) {
     modal.classList.remove('hidden');
     return { wasPlaying: Boolean(liveState.resumePlaybackMode), reportMode: Boolean(liveState.reportMode) };
   }
-  const wasPlaying = pausePlaybackForLive('開啟 GPT-Live');
+  const wasPlaying = pausePlaybackForLive('開啟 GPT-Live', options.trigger || '');
   const forceExplain = Boolean(options.forceExplain);
   const reportMode = typeof options.reportMode === 'boolean'
     ? options.reportMode
@@ -2094,7 +2094,7 @@ export function openGptLiveAndExplainCurrentSentence(options = {}) {
     return closeGptLiveModal();
   }
   const forceExplain = Boolean(options.forceExplain);
-  const { reportMode } = openGptLiveModal({ forceExplain });
+  const { reportMode } = openGptLiveModal({ forceExplain, trigger: options.trigger || '' });
   if (reportMode) {
     startGptLiveSession({
       autoPrompt: REPORT_BUTTON_PROMPT,

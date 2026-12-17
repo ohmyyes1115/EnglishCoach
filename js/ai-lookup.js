@@ -588,11 +588,13 @@ function formatAiErrorBannerHtml(engineLabel, err, noteText) {
 // ==========================================
 // TAP-WORD LOOKUP & FULL-SENTENCE EXPLAIN ACTIONS
 // ==========================================
-export async function handleTapEnglishWordLookup(word, tokenEl) {
+export async function handleTapEnglishWordLookup(word, tokenEl, trigger = '') {
   const cleanWord = String(word || '').trim();
   if (!cleanWord) return;
   state.activeLookupWord = cleanWord;
-  if (state.isPlaying) pausePlaybackInPlace('點字查詢暫停');
+  if (state.isPlaying) {
+    pausePlaybackInPlace('點字查詢暫停', { trigger: (typeof trigger === 'string' && trigger) ? trigger : `點字「${cleanWord}」` });
+  }
 
   document.querySelectorAll('#displayEnglish .word-token').forEach(el => {
     el.classList.toggle('word-token-active', el === tokenEl);
@@ -675,10 +677,12 @@ export async function handleTapEnglishWordLookup(word, tokenEl) {
   renderAiDrawerBodyHtml(bodyEl, errorBanner + formatSavedAiNotesHtml(sentenceZh || item?.zh, noteBlock, '', !hasKey));
 }
 
-export async function actionAiExplainCurrentSentence(forceRefresh = false) {
+export async function actionAiExplainCurrentSentence(forceRefresh = false, trigger = '') {
   const item = state.currentPack?.items?.[state.currentIndex];
   if (!item) return;
-  if (state.isPlaying) pausePlaybackInPlace('AI簡答暫停');
+  if (state.isPlaying) {
+    pausePlaybackInPlace('AI簡答暫停', { trigger: (typeof trigger === 'string' && trigger) ? trigger : 'AI簡答' });
+  }
 
   const cleanSentence = String(item.en || '').replace(/^\d+[\.\)、\-\s]+/, '').trim();
   const drawer = document.getElementById('aiExplainDrawer');

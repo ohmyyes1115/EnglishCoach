@@ -866,7 +866,7 @@ export function syncWordPracticeWithStage() {
   }
 }
 
-export async function enterWordPractice() {
+export async function enterWordPractice(options = {}) {
   if (practice) return true;
   const pack = state.currentPack;
   const index = state.currentIndex;
@@ -879,7 +879,10 @@ export async function enterWordPractice() {
   // Everything that must happen inside the tap / key press
   unlockiOSAudioAndSpeechSynchronously();
   primeWordAudio();
-  if (state.isPlaying) pausePlaybackInPlace('逐字練習');
+  if (state.isPlaying) {
+    const trigger = typeof options?.trigger === 'string' && options.trigger ? options.trigger : '逐字練習';
+    pausePlaybackInPlace('逐字練習', { trigger });
+  }
 
   const p = {
     pack, index, item, loading: true, loadingText: '正在準備這一句…',
@@ -938,12 +941,12 @@ export async function enterWordPractice() {
   }
 }
 
-export function toggleWordPractice() {
+export function toggleWordPractice(options = {}) {
   if (practice) {
     exitWordPractice();
     return Promise.resolve(false);
   }
-  return enterWordPractice();
+  return enterWordPractice(options);
 }
 
 // EOF: js/word-practice.js
