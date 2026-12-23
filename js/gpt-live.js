@@ -15,7 +15,8 @@ import {
   pausePlaybackInPlace,
   resumePlaybackInPlace,
   setScreenWakeLockHold,
-  describePlaybackSnapshot
+  describePlaybackSnapshot,
+  resolveLiveExplainTarget
 } from './player-engine.js';
 import {
   isWordPracticeActive,
@@ -70,6 +71,7 @@ const liveState = {
   // Auto-prompt & wake policy state
   usesSpeechWakePolicy: false,
   reportMode: false, // opened while paused: go straight into issue reporting without a sentence topic
+  topicSentence: null, // resolved target sentence snapshot for this call (may be previous sentence within first 4s)
   pendingAutoPromptText: '',
   pendingAutoCommentary: '',
   pendingAutoPromptSent: false,
@@ -767,16 +769,29 @@ function finalizeLiveSessionBilling(reason = 'closed') {
 // ==========================================
 // CURRENT SENTENCE CONTEXT & UI HELPERS
 // ==========================================
-function getCurrentSentenceSnapshot() {
-  const item = state.currentPack?.items?.[state.currentIndex];
+function buildSentenceSnapshotAt(index, isPrevious = false) {
+  const item = state.currentPack?.items?.[index];
   if (!item) return null;
   const cleanEn = String(item.en || '').replace(/^\d+[\.\)、\-\s]+/, '').trim();
   const cleanZh = String(item.zh || '').trim();
   return {
-    idxLabel: `#${formatIdx(state.currentIndex + 1)}`,
+    index,
+    idxLabel: `#${formatIdx(index + 1)}`,
     en: cleanEn,
-    zh: cleanZh
+    zh: cleanZh,
+    isPrevious: Boolean(isPrevious)
   };
+}
+
+function getCurrentSentenceSnapshot() {
+  return buildSentenceSnapshotAt(state.currentIndex, false);
+}
+
+function getTopicSentenceSnapshot() {
+  if (liveState.topicSentence && liveState.topicSentence.en) {
+    return liveState.topicSentence;
+  }
+  return getCurrentSentenceSnapshot();
 }
 
 function buildExplainCommentary(snap, userPrompt = '什麼意思') {
@@ -810,7 +825,7 @@ function buildEffectiveInstructions(cfg, opts = {}) {
   }
   let text = cfg.instructions || DEFAULT_LIVE_INSTRUCTIONS;
   const includeSentence = Boolean(opts.forceIncludeSentence || cfg.useCurrentSentence);
-  const snap = includeSentence ? getCurrentSentenceSnapshot() : null;
+  const snap = includeSentence ? (opts.topicSentence || getTopicSentenceSnapshot()) : null;
 
   if (snap && snap.en) {
     if (opts.autoPrompt) {
@@ -840,12 +855,14 @@ function renderCurrentSentencePreview() {
       : '🐞 回報流程（不帶主題；勾選上方可改練本句）';
     return;
   }
-  const snap = getCurrentSentenceSnapshot();
+  const snap = getTopicSentenceSnapshot();
   if (!snap || !snap.en) {
     el.textContent = '目前教材尚無句子';
     return;
   }
-  el.textContent = `${snap.idxLabel} ${snap.en}`;
+  el.textContent = snap.isPrevious
+    ? `⏮️ 上一句 ${snap.idxLabel} ${snap.en}`
+    : `${snap.idxLabel} ${snap.en}`;
 }
 
 function showLiveAlert(msg = '') {
@@ -1488,8 +1505,10 @@ function scheduleResumePlaybackAfterCall() {
 function hideGptLiveModalSurface() {
   closeBalanceEditor();
   reportState.frozenAtOpen = null;
-  if (liveState.reportMode) {
-    liveState.reportMode = false;
+  const resetPreview = Boolean(liveState.reportMode || liveState.topicSentence);
+  liveState.reportMode = false;
+  liveState.topicSentence = null;
+  if (resetPreview) {
     renderCurrentSentencePreview();
   }
   document.getElementById('modalGptLive')?.classList.add('hidden');
@@ -1696,6 +1715,7 @@ function cleanupLiveResources(settleReason = '') {
   liveState.sessionId = '';
   liveState.startedAtMs = 0;
   liveState.usesSpeechWakePolicy = false;
+  liveState.topicSentence = null;
   liveState.pendingAutoPromptText = '';
   liveState.pendingAutoCommentary = '';
   liveState.pendingAutoPromptSent = false;
@@ -1862,10 +1882,19 @@ export async function startGptLiveSession(options = {}) {
   const seq = ++liveState.sessionSeq;
   resetBillingTrackers();
   liveState.reportMode = reportMode;
+  if (reportMode) {
+    liveState.topicSentence = null;
+  } else if (options.topicSentence) {
+    liveState.topicSentence = options.topicSentence;
+  }
+  const activeTopicSnap = reportMode ? null : getTopicSentenceSnapshot();
+  if (activeTopicSnap?.isPrevious && typeof window.logDiag === 'function') {
+    window.logDiag('INFO', `GPT-Live 問這句（前 4 秒改問上一句）：${activeTopicSnap.idxLabel}（目前播放 #${formatIdx(state.currentIndex + 1)}）`);
+  }
   liveState.usesSpeechWakePolicy = !immediateStart && cfg.standbySec >= 5 && cfg.standbySec <= 60;
   liveState.pendingAutoPromptText = autoPrompt;
   liveState.pendingAutoCommentary = String(options.autoCommentary || '')
-    || (autoPrompt ? buildExplainCommentary(reportMode ? null : getCurrentSentenceSnapshot(), autoPrompt) : '');
+    || (autoPrompt ? buildExplainCommentary(activeTopicSnap, autoPrompt) : '');
   liveState.pendingAutoPromptSent = false;
   reportState.turns = [];
   reportState.intentIdx = -1;
@@ -2116,7 +2145,12 @@ export async function startGptLiveSession(options = {}) {
     const buildSessionConfig = () => {
       const sc = {
         model: cfg.model,
-        instructions: buildEffectiveInstructions(cfg, { forceIncludeSentence, autoPrompt, reportMode }),
+        instructions: buildEffectiveInstructions(cfg, {
+          forceIncludeSentence,
+          autoPrompt,
+          reportMode,
+          topicSentence: activeTopicSnap
+        }),
         audio: {
           output: {
             voice: cfg.voice
@@ -2457,6 +2491,7 @@ export function openGptLiveModal(options = {}) {
     ? options.reportMode
     : (!wasPlaying && !forceExplain);
   liveState.reportMode = reportMode;
+  liveState.topicSentence = (!reportMode && options.topicSentence) ? options.topicSentence : null;
   const cfg = loadGptLiveConfig();
   warmEndpointOrigin(cfg.endpoint);
   applyConfigToUI(cfg);
@@ -2475,7 +2510,19 @@ export function openGptLiveAndExplainCurrentSentence(options = {}) {
     return closeGptLiveModal();
   }
   const forceExplain = Boolean(options.forceExplain);
-  const { reportMode } = openGptLiveModal({ forceExplain, trigger: options.trigger || '' });
+  // Resolve BEFORE openGptLiveModal -> pausePlaybackForLive() clears state.isPlaying / state.isInGap
+  let topicSentence = null;
+  if (!forceExplain && !isWordPracticeActive() && state.isPlaying) {
+    const target = resolveLiveExplainTarget();
+    if (target) {
+      topicSentence = buildSentenceSnapshotAt(target.index, target.isPrevious);
+    }
+  }
+  const { reportMode } = openGptLiveModal({
+    forceExplain,
+    topicSentence,
+    trigger: options.trigger || ''
+  });
   if (reportMode) {
     startGptLiveSession({
       autoPrompt: REPORT_BUTTON_PROMPT,
@@ -2485,7 +2532,7 @@ export function openGptLiveAndExplainCurrentSentence(options = {}) {
     });
     return;
   }
-  const snap = getCurrentSentenceSnapshot();
+  const snap = getTopicSentenceSnapshot();
   if (!snap || !snap.en) {
     showLiveAlert('⚠️ 目前沒有可解說的句子，請先載入教材（若要直接語音對話或回報問題，可點下方「🎙️ 開始即時對話」）。');
     return;
@@ -2493,6 +2540,7 @@ export function openGptLiveAndExplainCurrentSentence(options = {}) {
   startGptLiveSession({
     autoPrompt: AUTO_EXPLAIN_PROMPT,
     forceIncludeSentence: true,
+    topicSentence: snap,
     immediateStart: true
   });
 }
@@ -2610,6 +2658,8 @@ export function initGptLiveModule(cbs = {}) {
       content: `Let's switch to practicing this sentence (${snap.idxLabel}): "${snap.en}". Please read or discuss it briefly and ask me to practice.`
     });
     if (ok) {
+      liveState.topicSentence = snap;
+      renderCurrentSentencePreview();
       appendSystemTranscriptNote(`📌 已送入練習句子：${snap.idxLabel} ${snap.en}`, 'emerald');
       showGiantHud('📌', '已帶入本句', snap.en, 'border-emerald-400/90');
     }

@@ -1319,8 +1319,14 @@ export function handleClipEnded() {
       state.repeatCountCurrent++;
       playCurrentSentenceClip(true, 0);
     } else {
+      const fromIndex = state.currentIndex;
+      const nextIndex = stepSentenceIndex(fromIndex, 1);
       state.repeatCountCurrent = 1;
-      state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
+      state.currentIndex = nextIndex;
+      lastAutoAdvance = state.currentPack
+        ? { pack: state.currentPack, fromIndex, toIndex: nextIndex, atMs: Date.now() }
+        : null;
+      manualJumpTarget = null;
       savePrefsSync();
       playCurrentSentenceClip(false, 0);
     }
@@ -1523,8 +1529,58 @@ export function setupWatchdogTimer() {
 // reaches the sentence before and repeated presses walk back sentence by sentence.
 const PREV_RESTART_AFTER_SEC = 4.0;
 const PREV_AGAIN_WINDOW_MS = 4000;
+const LIVE_PREV_AUTO_ADVANCE_WINDOW_MS = 30000;
 let lastSentenceJumpMs = 0;
 let heardSentence = { pack: null, index: -1 };
+let lastAutoAdvance = null; // { pack, fromIndex, toIndex, atMs }
+let manualJumpTarget = null; // { pack, index }
+
+export function markManualSentenceJump() {
+  lastAutoAdvance = null;
+  manualJumpTarget = state.currentPack
+    ? { pack: state.currentPack, index: state.currentIndex }
+    : null;
+}
+
+// Which sentence "Live 問這句" should ask about while main playback is running.
+// Follows the same 4-second real-time rule as the "previous" button (prevShouldRestartCurrentSentence):
+// within the first PREV_RESTART_AFTER_SEC (4.0s real time) of repeat #1 (and not in the gap), it asks
+// about the previous sentence instead of the one that just started — while staying on the current
+// sentence if the listener already heard it to its end, just manually jumped onto it (e.g. pressed
+// Prev then Live), or is on the first sentence without having just wrapped around from the last.
+export function resolveLiveExplainTarget() {
+  const pack = state.currentPack;
+  const items = pack?.items;
+  if (!items || !items.length) return null;
+  const curIdx = state.currentIndex;
+  const currentItem = items[curIdx];
+  if (!currentItem) return null;
+  const current = { pack, index: curIdx, item: currentItem, isPrevious: false };
+
+  if (!state.isPlaying || state.isInGap || state.repeatCountCurrent !== 1) return current;
+  if (heardSentence.pack === pack && heardSentence.index === curIdx) return current;
+  if (manualJumpTarget && manualJumpTarget.pack === pack && manualJumpTarget.index === curIdx) return current;
+
+  const speed = effectiveSpeed();
+  const playedSec = (primeQuietStart ? primeQuietStart.offsetSec : getLivePlaybackTimeSec()) / speed;
+  if (playedSec > PREV_RESTART_AFTER_SEC) return current;
+
+  const adv = lastAutoAdvance;
+  if (
+    adv &&
+    adv.pack === pack &&
+    adv.toIndex === curIdx &&
+    adv.fromIndex !== curIdx &&
+    items[adv.fromIndex] &&
+    Date.now() - adv.atMs <= LIVE_PREV_AUTO_ADVANCE_WINDOW_MS
+  ) {
+    return { pack, index: adv.fromIndex, item: items[adv.fromIndex], isPrevious: true };
+  }
+
+  const prevIdx = stepSentenceIndex(curIdx, -1);
+  if (prevIdx === curIdx || !items[prevIdx] || prevIdx > curIdx) return current;
+  return { pack, index: prevIdx, item: items[prevIdx], isPrevious: true };
+}
 
 function prevShouldRestartCurrentSentence() {
   if (Date.now() - lastSentenceJumpMs < PREV_AGAIN_WINDOW_MS) return false;
@@ -1550,6 +1606,7 @@ export function actionPrevSentence() {
   if (!state.currentPack || !state.currentPack.items.length) return;
   lastSentenceJumpMs = Date.now();
   state.currentIndex = stepSentenceIndex(state.currentIndex, -1);
+  markManualSentenceJump();
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   document.getElementById('aiExplainDrawer')?.classList.add('hidden');
@@ -1569,6 +1626,7 @@ function restartCurrentSentence(hint) {
   primeGapSpeech();
   if (!state.currentPack || !state.currentPack.items.length) return;
   lastSentenceJumpMs = Date.now();
+  markManualSentenceJump();
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   const timeCurEl = document.getElementById('timeCurrent');
@@ -1611,6 +1669,7 @@ export function actionNextSentence() {
   if (!state.currentPack || !state.currentPack.items.length) return;
   lastSentenceJumpMs = Date.now();
   state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
+  markManualSentenceJump();
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   document.getElementById('aiExplainDrawer')?.classList.add('hidden');
@@ -1916,6 +1975,7 @@ export function actionResetToFirstSentence() {
   unlockiOSAudioAndSpeechSynchronously();
   if (!state.currentPack || !state.currentPack.items.length) return;
   state.currentIndex = firstSentenceIndex();
+  markManualSentenceJump();
   state.repeatCountCurrent = 1;
   state.pausedOffsetSec = 0;
   savePrefsSync();
@@ -1995,6 +2055,7 @@ export function actionToggleHardOnly() {
     // Start from a marked sentence: the next one when the current sentence is not marked
     if (!pack.items[state.currentIndex]?.hard) {
       state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
+      markManualSentenceJump();
       state.repeatCountCurrent = 1;
       state.pausedOffsetSec = 0;
       document.getElementById('aiExplainDrawer')?.classList.add('hidden');
@@ -2138,6 +2199,8 @@ export async function deleteSentenceAt(index) {
   state.packProgressMap[pack.id] = state.currentIndex;
   // Positions shifted: the "already heard" memory of the previous-sentence button no longer applies
   heardSentence = { pack: null, index: -1 };
+  lastAutoAdvance = null;
+  manualJumpTarget = null;
   // A mode whose last marked sentence was removed has nothing left to play
   if (state.hardOnly && hardBefore > 0 && countHardSentences(pack) === 0) state.hardOnly = false;
   if (state.reviewOnly && masteredBefore > 0 && countMasteredSentences(pack) === 0) state.reviewOnly = false;
@@ -2219,6 +2282,8 @@ export async function mergeSentenceWithNext(index) {
   }
   state.packProgressMap[pack.id] = state.currentIndex;
   heardSentence = { pack: null, index: -1 };
+  lastAutoAdvance = null;
+  manualJumpTarget = null;
   if (state.hardOnly && hardBefore > 0 && countHardSentences(pack) === 0) state.hardOnly = false;
   if (state.reviewOnly && masteredBefore > 0 && countMasteredSentences(pack) === 0) state.reviewOnly = false;
   savePrefsSync();
@@ -2249,6 +2314,7 @@ export function actionToggleReviewOnly() {
     // Start from a mastered sentence: the next one when the current sentence is not marked
     if (!pack.items[state.currentIndex]?.mastered) {
       state.currentIndex = stepSentenceIndex(state.currentIndex, 1);
+      markManualSentenceJump();
       state.repeatCountCurrent = 1;
       state.pausedOffsetSec = 0;
       document.getElementById('aiExplainDrawer')?.classList.add('hidden');

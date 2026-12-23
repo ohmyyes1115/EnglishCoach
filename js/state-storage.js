@@ -65,8 +65,8 @@ export const DEFAULT_KEYMAP = {
   // Feedback for "逐句自動調整" (see SENTENCE_LEVELS): one level up / down for the current sentence
   easier: { label: '這句輕鬆（升一級：更快、少念幾遍）', codes: ['KeyU'] },
   harder: { label: '這句吃力（降一級：更慢、多念幾遍）', codes: ['KeyJ'] },
-  // One-press GPT-Live shortcut (explain current sentence while playing, report directly while paused, hang up while active)
-  liveExplain: { label: 'Live 問這句（播放中講解本句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] },
+  // One-press GPT-Live shortcut (explain current sentence while playing, previous sentence within first 4s, report directly while paused, hang up while active)
+  liveExplain: { label: 'Live 問這句（播放中講解本句，開頭 4 秒內改問上一句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] },
   // Silent one-tap bug snapshot: freezes current screen state, settings and recent events without pausing
   bugSnap: { label: '🐞 抓現場（凍結當下狀態供查 bug，不暫停）', codes: ['KeyB'] }
 };
