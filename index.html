@@ -1298,6 +1298,12 @@
         <!-- Error / Warning Banner -->
         <div id="gptLiveAlertBox" class="hidden p-2.5 rounded-xl bg-rose-950/40 border border-rose-500/40 text-[11px] text-rose-200 leading-relaxed"></div>
 
+        <!-- Prominent Mic Muted / Interrupted Banner (visible in both call view and full panel) -->
+        <button id="btnGptLiveMutedBanner" type="button" class="hidden w-full text-left p-3 rounded-2xl bg-amber-400 hover:bg-amber-300 border-2 border-amber-200 text-slate-950 font-black text-xs sm:text-sm leading-snug shadow-lg shadow-amber-500/20 transition items-center justify-between gap-2">
+          <span id="gptLiveMutedBannerText" class="flex-1">🔇 麥克風已靜音（對方聽不到你說話）</span>
+          <span id="gptLiveMutedBannerAction" class="px-2.5 py-1 rounded-xl bg-slate-950/90 text-amber-300 text-xs font-black shrink-0">點此恢復</span>
+        </button>
+
         <!-- Live Transcript Box -->
         <div id="gptLiveTranscriptBox" class="bg-slate-950 border border-slate-800 rounded-2xl p-3 space-y-2">
           <div id="gptLiveTranscriptHead" class="flex items-center justify-between gap-2">

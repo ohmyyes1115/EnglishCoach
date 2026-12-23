@@ -435,6 +435,12 @@ body {
   line-height: 1.4;
 }
 
+#modalGptLive.live-call-view #btnGptLiveMutedBanner {
+  flex: 0 0 auto;
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
 #modalGptLive.live-call-view #gptLiveTranscriptBox {
   flex: 1 1 0;
   min-height: 0;
@@ -476,7 +482,7 @@ body {
 }
 
 #modalGptLive.live-call-view #gptLiveFooter {
-  padding: 8px 10px;
+  padding: 8px 10px calc(12px + env(safe-area-inset-bottom, 0px));
   flex-wrap: nowrap;
 }
 
@@ -503,6 +509,11 @@ body {
     padding: 6px 8px;
   }
 
+  #modalGptLive.live-call-view #btnGptLiveMutedBanner {
+    padding: 6px 10px;
+    font-size: 0.875rem;
+  }
+
   /* Wide enough for the sentence and the button side by side */
   #modalGptLive.live-call-view #gptLiveCurrentSentenceBox {
     flex-wrap: nowrap;
@@ -518,7 +529,7 @@ body {
     flex: 0 0 128px;
     flex-direction: column;
     align-items: stretch;
-    padding: 8px;
+    padding: 8px calc(8px + env(safe-area-inset-right, 0px)) 8px 8px;
     border-top: 0;
     border-left: 1px solid #1e293b;
   }

@@ -55,7 +55,15 @@ const liveState = {
   pc: null,
   dc: null,
   localStream: null,
+  audioSender: null,
+  micTrackCleanup: null,
   isMuted: false,
+  micTrackMuted: false,
+  micTrackEnded: false,
+  micRecovering: false,
+  muteOpSeq: 0,
+  pendingMuteEventId: '',
+  handledDelegationIds: new Set(),
   sessionId: '',
   startedAtMs: 0,
   timerId: null,
@@ -778,9 +786,27 @@ function buildExplainCommentary(snap, userPrompt = '什麼意思') {
   return `User asks: "${userPrompt}". Please respond aloud concisely in Traditional Chinese (Taiwan).`;
 }
 
+// GPT-Live defaults to client delegation when `delegation` is omitted: without an explicit policy
+// telling the model no backend exists, it may emit `session.delegation.created` and stall with
+// fillers like "稍等一下我幫你查" / "我在整理一下" waiting forever for a backend result.
+function buildNoDelegationRule(model = 'gpt-live-1.1') {
+  const neverDirective = model === 'gpt-live-1'
+    ? 'Do not generate <|SpawnThinking|> for any request.'
+    : 'Do not delegate to the backend for any request.';
+  return [
+    'Delegation policy:',
+    'Backend tools: None. This session runs standalone with no backend agent, database, note-taking tool, or web search connected.',
+    neverDirective,
+    'Always answer every question or confirm every app feedback report directly and immediately yourself.',
+    'Never ask the user to wait or say you are checking, looking up, organizing, or saving something in the background (such as "稍等一下我幫你查", "還沒好再一下", "我在整理一下", or "快好了再等一下").',
+    'If a question truly requires live internet data you cannot access, say so briefly right away instead of delegating or pretending to search.'
+  ].join(' ');
+}
+
 function buildEffectiveInstructions(cfg, opts = {}) {
+  const noDelegationRule = buildNoDelegationRule(cfg?.model);
   if (opts.reportMode) {
-    return `${REPORT_MODE_INSTRUCTIONS}\n${REPORT_RULE}\n${END_CALL_RULE}`;
+    return `${REPORT_MODE_INSTRUCTIONS}\n${REPORT_RULE}\n${END_CALL_RULE}\n${noDelegationRule}`;
   }
   let text = cfg.instructions || DEFAULT_LIVE_INSTRUCTIONS;
   const includeSentence = Boolean(opts.forceIncludeSentence || cfg.useCurrentSentence);
@@ -794,7 +820,7 @@ function buildEffectiveInstructions(cfg, opts = {}) {
     }
   }
   // Always added, also behind instructions the user has rewritten
-  return `${text}\n${REPORT_RULE}\n${END_CALL_RULE}`;
+  return `${text}\n${REPORT_RULE}\n${END_CALL_RULE}\n${noDelegationRule}`;
 }
 
 function renderCurrentSentencePreview() {
@@ -973,6 +999,9 @@ function updateLiveStatusUI() {
 
   const isConnected = liveState.status === 'active' || liveState.status === 'standby';
   const isClosing = liveState.status === 'closing';
+  const mutedBanner = document.getElementById('btnGptLiveMutedBanner');
+  const mutedBannerText = document.getElementById('gptLiveMutedBannerText');
+  const mutedBannerAction = document.getElementById('gptLiveMutedBannerAction');
 
   const statusMap = {
     idle: { dot: 'bg-slate-500', label: '待命就緒', cls: 'text-slate-300' },
@@ -985,7 +1014,14 @@ function updateLiveStatusUI() {
     standby: { dot: 'bg-amber-400 animate-pulse', label: '省費待命中 (Standby・開口即喚醒)', cls: 'text-amber-300' },
     closing: { dot: 'bg-rose-400', label: '正在結束並結算連線...', cls: 'text-rose-300' }
   };
-  const info = statusMap[liveState.status] || statusMap.idle;
+  let info = statusMap[liveState.status] || statusMap.idle;
+  if (isConnected && liveState.isMuted) {
+    info = { dot: 'bg-amber-400 animate-pulse', label: '🔇 麥克風已靜音（對方聽不到你說話）', cls: 'text-amber-300' };
+  } else if (isConnected && liveState.micTrackEnded) {
+    info = { dot: 'bg-rose-500 animate-pulse', label: '⚠️ 麥克風音軌已中斷（點橫幅重連）', cls: 'text-rose-300' };
+  } else if (isConnected && liveState.micTrackMuted) {
+    info = { dot: 'bg-amber-400 animate-pulse', label: '⚠️ 系統暫停麥克風收音', cls: 'text-amber-300' };
+  }
   if (dot) dot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${info.dot}`;
   if (text) {
     text.textContent = info.label;
@@ -1034,13 +1070,32 @@ function updateLiveStatusUI() {
   if (btnMute && iconMute && labelMute) {
     btnMute.disabled = !isConnected;
     if (liveState.isMuted) {
-      btnMute.className = 'px-3.5 py-2.5 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-500/60 text-rose-200 text-xs font-extrabold transition disabled:opacity-40 flex items-center gap-1.5';
+      btnMute.className = 'px-3.5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 border-2 border-amber-200 text-slate-950 text-xs font-black shadow-lg shadow-amber-400/25 transition disabled:opacity-40 flex items-center gap-1.5';
       iconMute.className = 'fa-solid fa-microphone-slash';
       labelMute.textContent = '已靜音';
     } else {
       btnMute.className = 'px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-extrabold transition disabled:opacity-40 flex items-center gap-1.5';
       iconMute.className = 'fa-solid fa-microphone';
       labelMute.textContent = '麥克風開啟';
+    }
+  }
+
+  if (mutedBanner) {
+    const showMutedBanner = isConnected && (liveState.isMuted || liveState.micTrackEnded || liveState.micTrackMuted);
+    mutedBanner.classList.toggle('hidden', !showMutedBanner);
+    mutedBanner.classList.toggle('flex', showMutedBanner);
+    mutedBanner.disabled = liveState.micRecovering;
+    if (showMutedBanner) {
+      if (liveState.isMuted) {
+        if (mutedBannerText) mutedBannerText.textContent = '🔇 麥克風已靜音（對方聽不到你說話）';
+        if (mutedBannerAction) mutedBannerAction.textContent = '點此恢復';
+      } else if (liveState.micTrackEnded) {
+        if (mutedBannerText) mutedBannerText.textContent = '⚠️ 麥克風音軌已中斷（對方聽不到你說話）';
+        if (mutedBannerAction) mutedBannerAction.textContent = liveState.micRecovering ? '重連中...' : '點此重連';
+      } else {
+        if (mutedBannerText) mutedBannerText.textContent = '⚠️ 系統暫停了麥克風收音（可能被來電、導航或藍牙切換中斷）';
+        if (mutedBannerAction) mutedBannerAction.textContent = liveState.micRecovering ? '重連中...' : '嘗試重連';
+      }
     }
   }
 
@@ -1489,6 +1544,105 @@ function flushPendingAutoPrompt() {
   sendMidCallTextPrompt(displayText, commentary);
 }
 
+function detachLocalMicTrackListeners() {
+  if (typeof liveState.micTrackCleanup === 'function') {
+    try { liveState.micTrackCleanup(); } catch (e) {}
+    liveState.micTrackCleanup = null;
+  }
+}
+
+function applyLocalAudioTrackEnabled(enabled) {
+  if (!liveState.localStream || typeof liveState.localStream.getAudioTracks !== 'function') return;
+  liveState.localStream.getAudioTracks().forEach((track) => {
+    try { track.enabled = Boolean(enabled); } catch (e) {}
+  });
+}
+
+function attachLocalMicTrackListeners(stream, seq) {
+  detachLocalMicTrackListeners();
+  const track = stream?.getAudioTracks?.()[0] || null;
+  liveState.micTrackMuted = Boolean(track?.muted);
+  liveState.micTrackEnded = track?.readyState === 'ended';
+  if (!track || typeof track.addEventListener !== 'function') return;
+
+  const isCurrent = () => seq === liveState.sessionSeq && liveState.localStream === stream;
+
+  const onMute = () => {
+    if (!isCurrent()) return;
+    liveState.micTrackMuted = true;
+    updateLiveStatusUI();
+    if (liveState.status === 'active' || liveState.status === 'standby') {
+      appendSystemTranscriptNote('⚠️ 系統暫停了麥克風收音（可能被來電、導航或藍牙切換中斷）', 'rose');
+      if (typeof window.logDiag === 'function') {
+        window.logDiag('WARN', 'GPT-Live：系統暫停了麥克風收音 (track muted)');
+      }
+    }
+  };
+
+  const onUnmute = () => {
+    if (!isCurrent()) return;
+    const wasMuted = liveState.micTrackMuted;
+    liveState.micTrackMuted = false;
+    updateLiveStatusUI();
+    if (wasMuted && (liveState.status === 'active' || liveState.status === 'standby')) {
+      appendSystemTranscriptNote('🎙️ 麥克風收音已恢復', 'emerald');
+      if (typeof window.logDiag === 'function') {
+        window.logDiag('INFO', 'GPT-Live：麥克風收音已恢復 (track unmuted)');
+      }
+    }
+  };
+
+  const onEnded = () => {
+    if (!isCurrent()) return;
+    liveState.micTrackEnded = true;
+    updateLiveStatusUI();
+    if (liveState.status === 'active' || liveState.status === 'standby') {
+      appendSystemTranscriptNote('⚠️ 麥克風音軌已中斷，請點上方黃色橫幅重新連接麥克風', 'rose');
+      if (typeof window.logDiag === 'function') {
+        window.logDiag('WARN', 'GPT-Live：麥克風音軌已中斷 (track ended)');
+      }
+    }
+  };
+
+  track.addEventListener('mute', onMute);
+  track.addEventListener('unmute', onUnmute);
+  track.addEventListener('ended', onEnded);
+  liveState.micTrackCleanup = () => {
+    try { track.removeEventListener('mute', onMute); } catch (e) {}
+    try { track.removeEventListener('unmute', onUnmute); } catch (e) {}
+    try { track.removeEventListener('ended', onEnded); } catch (e) {}
+  };
+}
+
+function handleUnexpectedDelegation(ev) {
+  if (liveState.status !== 'active' && liveState.status !== 'standby') return;
+  const rawId = typeof ev?.delegation?.id === 'string' ? ev.delegation.id.trim() : '';
+  const target = String(ev?.delegation?.target || 'client');
+  if (rawId) {
+    if (liveState.handledDelegationIds.has(rawId)) return;
+    liveState.handledDelegationIds.add(rawId);
+  }
+  const delegationId = target === 'client' && rawId ? rawId : null;
+  if (typeof window.logDiag === 'function') {
+    const tag = rawId ? `${target}/${rawId.slice(0, 14)}` : target;
+    window.logDiag('WARN', `GPT-Live 觸發未預期的背景委派 (${tag})，已立即通知模型直接作答`);
+  }
+  // Appending thinking cancels OpenAI's pending automatic spoken filler ("稍等一下我幫你查")
+  sendDataChannelEvent({
+    type: 'session.thinking.append',
+    delegation_id: delegationId,
+    content: 'Delegation cancelled immediately: no backend agent, database, note-taking tool, or web search is connected in this app. Do not wait for any backend result.'
+  });
+  const isReporting = Boolean(liveState.reportMode) || reportState.intentIdx >= 0;
+  sendDataChannelEvent({
+    type: 'session.instructions.append',
+    delegation_id: delegationId,
+    content: isReporting
+      ? 'No backend is connected to organize or save reports. Do not delegate or ask the user to wait. Immediately respond aloud now in Traditional Chinese: if their app report is clear, speak one sentence starting with "回報已記錄：" summarizing it; otherwise ask one short clarifying question.'
+      : 'No backend or external search tool is connected. Do not delegate, stall, or say you are checking or waiting. Immediately answer the user\'s latest question directly aloud using your own knowledge (or briefly state if it needs live internet data you cannot access).'
+  });
+}
+
 function cleanupLiveResources(settleReason = '') {
   liveState.sessionSeq += 1;
   if (liveState.connectAbortCtrl) {
@@ -1509,6 +1663,7 @@ function cleanupLiveResources(settleReason = '') {
   if (liveState.dc) {
     try { liveState.dc.onopen = null; } catch (e) {}
     try { liveState.dc.onmessage = null; } catch (e) {}
+    try { liveState.dc.onerror = null; } catch (e) {}
     try { liveState.dc.onclose = null; } catch (e) {}
     try { liveState.dc.close(); } catch (e) {}
     liveState.dc = null;
@@ -1516,9 +1671,12 @@ function cleanupLiveResources(settleReason = '') {
   if (liveState.pc) {
     try { liveState.pc.ontrack = null; } catch (e) {}
     try { liveState.pc.onconnectionstatechange = null; } catch (e) {}
+    try { liveState.pc.oniceconnectionstatechange = null; } catch (e) {}
     try { liveState.pc.close(); } catch (e) {}
     liveState.pc = null;
   }
+  detachLocalMicTrackListeners();
+  liveState.audioSender = null;
   if (liveState.localStream) {
     stopMediaStream(liveState.localStream);
     liveState.localStream = null;
@@ -1530,6 +1688,11 @@ function cleanupLiveResources(settleReason = '') {
   }
   setAudioSessionTypeSafe('playback');
   liveState.isMuted = false;
+  liveState.micTrackMuted = false;
+  liveState.micTrackEnded = false;
+  liveState.micRecovering = false;
+  liveState.pendingMuteEventId = '';
+  liveState.handledDelegationIds.clear();
   liveState.sessionId = '';
   liveState.startedAtMs = 0;
   liveState.usesSpeechWakePolicy = false;
@@ -1575,16 +1738,29 @@ function handleServerEvent(ev) {
   }
 
   if (type === 'session.resumed') {
+    const wasStandby = liveState.status === 'standby';
     liveState.status = 'active';
     switchBillingPhase('active');
     updateLiveStatusUI();
+    if (wasStandby && typeof window.logDiag === 'function') {
+      window.logDiag('INFO', 'GPT-Live：自 Standby 喚醒恢復通話');
+    }
     return;
   }
 
   if (type === 'session.paused') {
+    const wasStandby = liveState.status === 'standby';
     liveState.status = 'standby';
     switchBillingPhase('standby');
     updateLiveStatusUI();
+    if (!wasStandby && typeof window.logDiag === 'function') {
+      window.logDiag('INFO', 'GPT-Live：進入 Standby 省費待命');
+    }
+    return;
+  }
+
+  if (type === 'session.delegation.created') {
+    handleUnexpectedDelegation(ev);
     return;
   }
 
@@ -1599,15 +1775,22 @@ function handleServerEvent(ev) {
     return;
   }
 
-  if (type === 'session.input_audio.muted') {
-    liveState.isMuted = true;
+  if (type === 'session.input_audio.muted' || type === 'session.input_audio.unmuted') {
+    const serverMuted = type === 'session.input_audio.muted';
+    const ackId = typeof ev.client_event_id === 'string' ? ev.client_event_id : '';
+    if (liveState.pendingMuteEventId && ackId && ackId !== liveState.pendingMuteEventId) {
+      return;
+    }
+    if (ackId && ackId === liveState.pendingMuteEventId) {
+      liveState.pendingMuteEventId = '';
+    }
+    const changed = liveState.isMuted !== serverMuted;
+    liveState.isMuted = serverMuted;
+    applyLocalAudioTrackEnabled(!serverMuted);
     updateLiveStatusUI();
-    return;
-  }
-
-  if (type === 'session.input_audio.unmuted') {
-    liveState.isMuted = false;
-    updateLiveStatusUI();
+    if (changed && typeof window.logDiag === 'function') {
+      window.logDiag('WARN', `GPT-Live：伺服器同步麥克風狀態為${serverMuted ? '已靜音' : '開啟'}`);
+    }
     return;
   }
 
@@ -1710,6 +1893,12 @@ export async function startGptLiveSession(options = {}) {
 
   liveState.status = 'connecting';
   liveState.isMuted = false;
+  liveState.micTrackMuted = false;
+  liveState.micTrackEnded = false;
+  liveState.micRecovering = false;
+  liveState.pendingMuteEventId = '';
+  liveState.handledDelegationIds.clear();
+  liveState.audioSender = null;
   liveState.connectingStageText = '正在開啟麥克風與建立連線...';
   renderCurrentSentencePreview();
   updateLiveStatusUI();
@@ -1745,10 +1934,13 @@ export async function startGptLiveSession(options = {}) {
     };
 
     pc.onconnectionstatechange = () => {
-      if (!liveState.pc) return;
+      if (!liveState.pc || seq !== liveState.sessionSeq) return;
       const st = pc.connectionState;
       if (st === 'failed' || st === 'disconnected' || st === 'closed') {
         if (liveState.status !== 'idle' && liveState.status !== 'closing') {
+          if (typeof window.logDiag === 'function') {
+            window.logDiag('WARN', `GPT-Live WebRTC 連線中斷 (${st})`);
+          }
           appendSystemTranscriptNote(`⚠️ WebRTC 連線中斷 (${st})`, 'rose');
           handleUnexpectedCallEnd(`webrtc_${st}`, {
             hudIcon: '⚠️',
@@ -1756,6 +1948,23 @@ export async function startGptLiveSession(options = {}) {
             hudTone: 'border-amber-400/90'
           });
         }
+      }
+    };
+
+    let lastIceIssue = '';
+    pc.oniceconnectionstatechange = () => {
+      if (!liveState.pc || seq !== liveState.sessionSeq) return;
+      const iceSt = pc.iceConnectionState;
+      if (iceSt === 'disconnected' || iceSt === 'failed') {
+        if (lastIceIssue !== iceSt && typeof window.logDiag === 'function') {
+          window.logDiag('WARN', `GPT-Live ICE 狀態異常 (${iceSt})`);
+        }
+        lastIceIssue = iceSt;
+      } else if (lastIceIssue && (iceSt === 'connected' || iceSt === 'completed')) {
+        if (typeof window.logDiag === 'function') {
+          window.logDiag('INFO', `GPT-Live ICE 連線已恢復 (${iceSt})`);
+        }
+        lastIceIssue = '';
       }
     };
 
@@ -1769,6 +1978,7 @@ export async function startGptLiveSession(options = {}) {
     if (canParallelMic) {
       setConnectingStage('同步開啟麥克風與連線伺服器...');
       const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      liveState.audioSender = audioTransceiver?.sender || null;
       const micAttachPromise = micPromise.then(async (localStream) => {
         markConnectTiming('micReadyMs');
         markMicPermissionGranted();
@@ -1781,12 +1991,14 @@ export async function startGptLiveSession(options = {}) {
         if (audioTrack && audioTransceiver?.sender && typeof audioTransceiver.sender.replaceTrack === 'function') {
           await audioTransceiver.sender.replaceTrack(audioTrack);
         }
+        attachLocalMicTrackListeners(localStream, seq);
         if (liveState.isMuted && audioTrack) {
           audioTrack.enabled = false;
         }
         if (remoteAudio && remoteAudio.srcObject) {
           remoteAudio.play().catch(() => {});
         }
+        updateLiveStatusUI();
         return localStream;
       }).catch((err) => {
         parallelMicError = err;
@@ -1825,7 +2037,11 @@ export async function startGptLiveSession(options = {}) {
         return;
       }
       liveState.localStream = localStream;
-      localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+      localStream.getTracks().forEach((track) => {
+        const sender = pc.addTrack(track, localStream);
+        if (track.kind === 'audio' && sender) liveState.audioSender = sender;
+      });
+      attachLocalMicTrackListeners(localStream, seq);
     }
 
     const bindDataChannel = (channel) => {
@@ -1848,6 +2064,13 @@ export async function startGptLiveSession(options = {}) {
           handleServerEvent(parsed);
         } catch (e) {}
       };
+      channel.onerror = (event) => {
+        if (seq !== liveState.sessionSeq || liveState.dc !== channel) return;
+        if (typeof window.logDiag === 'function') {
+          const msg = event?.error?.message || event?.message || 'unknown';
+          window.logDiag('WARN', `GPT-Live DataChannel 錯誤：${msg}`);
+        }
+      };
       channel.onclose = () => {
         if (seq !== liveState.sessionSeq || liveState.dc !== channel) return;
         if (liveState.closeResolve) {
@@ -1857,6 +2080,9 @@ export async function startGptLiveSession(options = {}) {
           return;
         }
         if (liveState.status !== 'idle' && liveState.status !== 'closing') {
+          if (typeof window.logDiag === 'function') {
+            window.logDiag('WARN', 'GPT-Live DataChannel 意外關閉');
+          }
           handleUnexpectedCallEnd('datachannel_closed');
         }
       };
@@ -2049,20 +2275,104 @@ export async function stopGptLiveSession() {
   return run;
 }
 
-function toggleGptLiveMute() {
+function setGptLiveMuted(nextMuted, source = 'button') {
   if (liveState.status !== 'active' && liveState.status !== 'standby') return;
-  const nextMuted = !liveState.isMuted;
-  liveState.isMuted = nextMuted;
-
-  if (liveState.localStream) {
-    liveState.localStream.getAudioTracks().forEach((track) => {
-      track.enabled = !nextMuted;
-    });
+  const muted = Boolean(nextMuted);
+  if (liveState.isMuted === muted) {
+    applyLocalAudioTrackEnabled(!muted);
+    updateLiveStatusUI();
+    return;
   }
+  liveState.isMuted = muted;
+  applyLocalAudioTrackEnabled(!muted);
+
+  const eventId = `mute_${++liveState.muteOpSeq}`;
+  liveState.pendingMuteEventId = eventId;
   sendDataChannelEvent({
-    type: nextMuted ? 'session.input_audio.mute' : 'session.input_audio.unmute'
+    type: muted ? 'session.input_audio.mute' : 'session.input_audio.unmute',
+    event_id: eventId
   });
   updateLiveStatusUI();
+
+  if (muted) {
+    appendSystemTranscriptNote('🔇 麥克風已靜音（對方聽不到你說話，點上方黃色橫幅或下方按鈕可恢復）', 'rose');
+    showGiantHud('🔇', '麥克風已靜音', '對方聽不到你說話・再點一次可恢復', 'border-amber-400/90', 1800);
+  } else {
+    appendSystemTranscriptNote('🎙️ 麥克風已恢復收音', 'emerald');
+    showGiantHud('🎙️', '麥克風已恢復', '現在可以直接開口說話', 'border-emerald-400/90', 1400);
+  }
+  if (typeof window.logDiag === 'function') {
+    const label = source === 'banner' ? '點擊橫幅' : '點擊靜音鈕';
+    window.logDiag('INFO', `GPT-Live：麥克風${muted ? '已靜音' : '已恢復收音'}（${label}）`);
+  }
+}
+
+function toggleGptLiveMute() {
+  setGptLiveMuted(!liveState.isMuted, 'button');
+}
+
+async function recoverGptLiveMic() {
+  if (liveState.micRecovering) return false;
+  if (liveState.status !== 'active' && liveState.status !== 'standby') return false;
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') return false;
+  const sender = liveState.audioSender
+    || liveState.pc?.getSenders?.().find((s) => s?.track?.kind === 'audio')
+    || null;
+  if (!sender || typeof sender.replaceTrack !== 'function') return false;
+
+  const seq = liveState.sessionSeq;
+  liveState.micRecovering = true;
+  updateLiveStatusUI();
+  try {
+    setAudioSessionTypeSafe('play-and-record');
+    const newStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    });
+    if (seq !== liveState.sessionSeq || (liveState.status !== 'active' && liveState.status !== 'standby')) {
+      stopMediaStream(newStream);
+      return false;
+    }
+    const newTrack = newStream.getAudioTracks()[0] || newStream.getTracks()[0] || null;
+    if (!newTrack) {
+      stopMediaStream(newStream);
+      throw new Error('沒有取得麥克風音軌');
+    }
+    newTrack.enabled = !liveState.isMuted;
+    await sender.replaceTrack(newTrack);
+    const oldStream = liveState.localStream;
+    detachLocalMicTrackListeners();
+    liveState.localStream = newStream;
+    liveState.audioSender = sender;
+    if (oldStream && oldStream !== newStream) stopMediaStream(oldStream);
+    attachLocalMicTrackListeners(newStream, seq);
+    if (!liveState.isMuted) {
+      const eventId = `mute_${++liveState.muteOpSeq}`;
+      liveState.pendingMuteEventId = eventId;
+      sendDataChannelEvent({ type: 'session.input_audio.unmute', event_id: eventId });
+    }
+    appendSystemTranscriptNote('🎙️ 已重新連接麥克風，現在可以直接開口說話', 'emerald');
+    showGiantHud('🎙️', '已重新連接麥克風', '現在可以直接開口說話', 'border-emerald-400/90', 1600);
+    if (typeof window.logDiag === 'function') {
+      window.logDiag('INFO', 'GPT-Live：已重新連接麥克風音軌');
+    }
+    return true;
+  } catch (err) {
+    const rawMsg = String(err?.message || err || '未知錯誤');
+    showLiveAlert(`⚠️ 無法重新連接麥克風：${rawMsg}`);
+    if (typeof window.logDiag === 'function') {
+      window.logDiag('WARN', `GPT-Live 重新連接麥克風失敗：${rawMsg}`);
+    }
+    return false;
+  } finally {
+    if (seq === liveState.sessionSeq) {
+      liveState.micRecovering = false;
+      updateLiveStatusUI();
+    }
+  }
 }
 
 function sendMidCallTextPrompt(rawText, customCommentary = '') {
@@ -2251,6 +2561,16 @@ export function initGptLiveModule(cbs = {}) {
   });
 
   safeOn('btnGptLiveMute', 'click', toggleGptLiveMute);
+  safeOn('btnGptLiveMutedBanner', 'click', () => {
+    if (liveState.isMuted) {
+      setGptLiveMuted(false, 'banner');
+      if (liveState.micTrackEnded) recoverGptLiveMic();
+      return;
+    }
+    if (liveState.micTrackEnded || liveState.micTrackMuted) {
+      recoverGptLiveMic();
+    }
+  });
   safeOn('btnGptLiveClearTranscript', 'click', clearTranscriptUI);
   safeOn('btnGptLiveCallDetails', 'click', () => {
     liveState.callDetailsOpen = !liveState.callDetailsOpen;
