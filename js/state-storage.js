@@ -68,8 +68,40 @@ export const DEFAULT_KEYMAP = {
   // One-press GPT-Live shortcut (explain current sentence while playing, previous sentence within first 4s, report directly while paused, hang up while active)
   liveExplain: { label: 'Live 問這句（播放中講解本句，開頭 4 秒內改問上一句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] },
   // Silent one-tap bug snapshot: freezes current screen state, settings and recent events without pausing
-  bugSnap: { label: '🐞 抓現場（凍結當下狀態供查 bug，不暫停）', codes: ['KeyB'] }
+  bugSnap: { label: '🐞 抓現場（凍結當下狀態供查 bug，不暫停）', codes: ['KeyB'] },
+  // The only way the keys change the volume (see js/volume.js): this key opens the volume mode, and
+  // while it is open this key and 重聽這句 turn it down one step, 下一句 turns it up one step.
+  volMode: { label: '🔊 音量模式（開啟後 3 秒內：本鍵或「重聽這句」鍵＝小聲一格，「下一句」鍵＝大聲一格）', codes: ['KeyM'] }
 };
+
+// ==========================================
+// APP VOLUME
+// ==========================================
+// The app's own volume is a step down from the phone's system volume and never above it: at
+// VOLUME_LEVEL_MAX the audio plays exactly as it did before there was a volume setting, and every
+// level below takes VOLUME_STEP_DB off. The app cannot change the system volume and never amplifies,
+// so nothing done inside the app (a remote pressed by accident included) can get louder than what
+// the user set on the phone by hand.
+export const VOLUME_LEVEL_MAX = 10;
+export const VOLUME_LEVEL_MIN = 1;
+export const VOLUME_STEP_DB = 3;
+
+// A stored or typed level as a valid one; anything unusable is the maximum (= no change to the audio)
+export function sanitizeVolumeLevel(raw) {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || raw === null || raw === undefined || raw === '') return VOLUME_LEVEL_MAX;
+  return Math.max(VOLUME_LEVEL_MIN, Math.min(VOLUME_LEVEL_MAX, n));
+}
+
+// What every sample is multiplied by at this level: 1 at the maximum, never more
+export function volumeGainForLevel(level) {
+  const steps = VOLUME_LEVEL_MAX - sanitizeVolumeLevel(level);
+  return steps <= 0 ? 1 : Math.pow(10, -(steps * VOLUME_STEP_DB) / 20);
+}
+
+export function appVolumeGain() {
+  return volumeGainForLevel(state.volumeLevel);
+}
 
 // A binding is a key code, optionally followed by "@2" / "@3" for a double / triple click of that key.
 // Cheap remotes send key-down and key-up together the moment a button is pressed, so a long press is
@@ -110,6 +142,8 @@ export const state = {
   // The two modes exclude each other: switching one on switches the other off.
   reviewOnly: false,
   speedIndex: 0,
+  // The app's own volume, VOLUME_LEVEL_MIN..VOLUME_LEVEL_MAX (see APP VOLUME above). Kept between starts.
+  volumeLevel: VOLUME_LEVEL_MAX,
   subMode: 'both', // 'both' | 'en' | 'hide'
   isPlaying: false,
   isInGap: false,
@@ -779,6 +813,7 @@ export function savePrefsSync() {
       reviewOnly: Boolean(state.reviewOnly),
       speedIndex: state.speedIndex,
       speed: SPEED_STEPS[state.speedIndex] || 1.0,
+      volumeLevel: sanitizeVolumeLevel(state.volumeLevel),
       subMode: state.subMode
     };
     safeStorage.setItem(PREFS_LS_KEY, JSON.stringify(payload));

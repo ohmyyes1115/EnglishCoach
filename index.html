@@ -516,6 +516,17 @@
         <button id="btnToggleAdaptive" type="button" aria-pressed="false" title="打開後，每一句用自己的等級播放（第 1 級 0.5x 念 5 次每遍唸中文 → 第 4 級原速念 2 次不唸中文），新句子從第 2 級開始。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）。不想對準句子卡片：在畫面任何地方（按鈕除外）快點兩下，聽到提示音後左右滑，第二下也可以不放手直接滑；或用一根手指按住 1.5 秒（下方大按鈕除外）再滑" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">關</button>
         <span id="adaptiveLevelNote" class="text-[11px] text-slate-400">每句各自記住語速、次數和唸中文</span>
       </div>
+
+      <!-- The app's own volume: a step down from the phone's volume, never above it (see APP VOLUME in
+           js/state-storage.js). These buttons step it directly; the remote's keys change it only inside
+           the volume mode (js/volume.js) -->
+      <div class="flex items-center gap-1.5 flex-wrap">
+        <span class="text-slate-400 font-bold mr-1">🔊 音量：</span>
+        <button id="btnVolumeDown" type="button" title="小聲一格" class="px-3.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-black transition">－</button>
+        <span id="volumeLevelText" class="px-1 font-mono font-black text-sky-300">10 / 10</span>
+        <button id="btnVolumeUp" type="button" title="大聲一格" class="px-3.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-black transition">＋</button>
+        <span class="text-[11px] text-slate-400">最大＝手機本身的音量，App 只會往下調｜遙控器：先按「音量模式」鍵，3 秒內重聽鍵＝小聲、下一句鍵＝大聲</span>
+      </div>
     </section>
 
   </main>
@@ -1349,7 +1360,7 @@
        A new file under js/ must be added to MODULES, or it loads without the stamp as before. -->
   <script>
     (function () {
-      var MODULES = ['app', 'state-storage', 'player-engine', 'audio-processor', 'word-practice', 'ai-lookup', 'gpt-live', 'pack-translate', 'backup-settings', 'cost', 'prices'];
+      var MODULES = ['app', 'state-storage', 'player-engine', 'audio-processor', 'word-practice', 'ai-lookup', 'gpt-live', 'pack-translate', 'backup-settings', 'cost', 'prices', 'volume'];
       var SEEN_KEY = 'car_shadow_deploy_seen_v1';
       var RELOADED_KEY = 'car_shadow_deploy_reloaded_v1';
       var START_TIMEOUT_MS = 15000;

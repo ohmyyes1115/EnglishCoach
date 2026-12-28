@@ -11,7 +11,8 @@ import {
   sanitizeWordTimes,
   storedSentenceLevel,
   todoFieldsOf,
-  MANUAL_ZH_SOURCE
+  MANUAL_ZH_SOURCE,
+  appVolumeGain
 } from './state-storage.js';
 
 let sharedAudioCtx = null;
@@ -323,20 +324,64 @@ export function createSilentWavDataUri(durationSec = 1.0) {
   return 'data:audio/wav;base64,' + btoa(binary);
 }
 
-export function dataUriToBlobUrl(dataUri) {
+// ==========================================
+// APP VOLUME: A QUIETER COPY OF A CLIP
+// ==========================================
+// The iPhone does not let a page set the volume of an <audio> element (element.volume is ignored
+// there), so the app's own volume (see APP VOLUME in state-storage.js) is written into the samples of
+// the clip that is handed to the element.
+
+// Multiplies every sample of a 16-bit PCM WAV file by `gain` (0..1: it can only get quieter), in place.
+// Returns false, with the bytes untouched, for anything else (compressed audio, another sample size).
+export function scalePcm16WavBytes(bytes, gain) {
+  if (!bytes || bytes.length < 44) return false;
+  const factor = Math.max(0, Math.min(1, Number(gain)));
+  if (!Number.isFinite(factor)) return false;
+  const tag = (o) => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let isPcm16 = false;
+  let pos = 12;
+  while (pos + 8 <= bytes.length) {
+    const id = tag(pos);
+    const size = view.getUint32(pos + 4, true);
+    const body = pos + 8;
+    if (id === 'fmt ') {
+      if (size < 16 || body + 16 > bytes.length) return false;
+      isPcm16 = view.getUint16(body, true) === 1 && view.getUint16(body + 14, true) === 16;
+      if (!isPcm16) return false;
+    } else if (id === 'data') {
+      if (!isPcm16) return false;
+      // A size that runs past the file (a header written before the length was known): up to the end
+      const end = Math.min(bytes.length, body + size);
+      for (let o = body; o + 1 < end; o += 2) {
+        view.setInt16(o, Math.round(view.getInt16(o, true) * factor), true);
+      }
+      return true;
+    }
+    pos = body + size + (size % 2);
+  }
+  return false;
+}
+
+// A blob URL for the clip at the app volume `gain` (1 = as it is, never more).
+// Returns { url, scaled }: scaled is false when the clip could not be made quieter (see above); the
+// caller then has to fall back on the element's own volume.
+export function dataUriToBlobUrlAtVolume(dataUri, gain = 1) {
   try {
     const str = String(dataUri || '');
     const match = str.match(/^data:([^;]+);base64,(.+)$/);
-    if (!match) return str;
+    if (!match) return { url: str, scaled: false };
     const mime = match[1] || 'audio/wav';
     const bin = atob(match[2]);
     const len = bin.length;
     const bytes = new Uint8Array(len);
     for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+    const scaled = gain < 1 ? scalePcm16WavBytes(bytes, gain) : false;
     const blob = new Blob([bytes], { type: mime });
-    return URL.createObjectURL(blob);
+    return { url: URL.createObjectURL(blob), scaled };
   } catch (e) {
-    return dataUri;
+    return { url: dataUri, scaled: false };
   }
 }
 
@@ -402,8 +447,18 @@ const CUE_TONES = {
   wordStart: [440, 660],
   wordEnd: [660, 880],
   // Quick diagnostic snapshot captured ("🐞 抓現場")
-  bugSnap: [784, 1047]
+  bugSnap: [784, 1047],
+  // Volume mode (js/volume.js): two high notes of the same pitch = the keys now change the volume,
+  // one lower note = they are back to normal. A step itself sounds as two neighbouring notes of
+  // VOLUME_LEVEL_TONES_HZ (from the old level to the new one), passed to playCueTone as `notes`.
+  volModeOn: [1319, 1319],
+  volModeOff: [659],
+  volStep: [523, 587]
 };
+
+// One pitch per volume level, lowest level first (a scale from G4 up to B5): a step up is heard as a
+// rising pair, a step down as a falling one, and how high the pair sits tells roughly where the volume is
+export const VOLUME_LEVEL_TONES_HZ = [392, 440, 494, 523, 587, 659, 698, 784, 880, 988];
 const CUE_NOTE_SEC = 0.11;
 const CUE_NOTE_STEP_SEC = 0.14;
 const CUE_TONE_GAIN = 0.25;
@@ -467,6 +522,8 @@ function scheduleCueToneNotes(ctx, entry) {
   const tBefore = Number(ctx.currentTime) || 0;
   const startAt = tBefore + 0.02;
   const gains = [];
+  // The tones follow the app volume like everything else the app plays
+  const peak = Math.max(0.0002, CUE_TONE_GAIN * appVolumeGain());
   entry.notes.forEach((freqHz, i) => {
     const t = startAt + i * CUE_NOTE_STEP_SEC;
     const osc = ctx.createOscillator();
@@ -475,8 +532,8 @@ function scheduleCueToneNotes(ctx, entry) {
     osc.frequency.value = freqHz;
     // Short fade in and out, otherwise each note starts and ends with a click
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(CUE_TONE_GAIN, t + 0.01);
-    g.gain.setValueAtTime(CUE_TONE_GAIN, t + CUE_NOTE_SEC - 0.03);
+    g.gain.linearRampToValueAtTime(peak, t + 0.01);
+    g.gain.setValueAtTime(peak, t + CUE_NOTE_SEC - 0.03);
     g.gain.linearRampToValueAtTime(0.0001, t + CUE_NOTE_SEC);
     osc.connect(g);
     g.connect(ctx.destination);
@@ -557,8 +614,9 @@ export function flushPendingCueTone({ retryOnBlocked = false } = {}) {
 // On iOS Safari, built-in speechSynthesis puts AudioContext into 'interrupted': instead of dropping
 // notes into a halted context, we resume and play as soon as the context returns to 'running'.
 // Returns false when the tone could not be scheduled (unknown cue, no WebAudio).
-export function playCueTone(kind) {
-  const notes = CUE_TONES[kind];
+// `customNotes` (frequencies in Hz) replaces the cue's own notes: the volume step uses it.
+export function playCueTone(kind, customNotes = null) {
+  const notes = Array.isArray(customNotes) && customNotes.length ? customNotes : CUE_TONES[kind];
   if (!notes) return false;
   try {
     // First, so a Chinese reading in progress can make way before the context is resumed

@@ -28,7 +28,8 @@ import {
   firstSentenceIndex,
   sanitizeWordTimes,
   stripLineNumber,
-  MANUAL_ZH_SOURCE
+  MANUAL_ZH_SOURCE,
+  appVolumeGain
 } from './state-storage.js';
 
 import {
@@ -36,7 +37,7 @@ import {
   getAudioContextState,
   createToneWavDataUri,
   createSilentWavDataUri,
-  dataUriToBlobUrl,
+  dataUriToBlobUrlAtVolume,
   decodeWavDataUriToPCM,
   unlockiOSAudioAndSpeechSynchronously,
   playCueTone,
@@ -67,9 +68,13 @@ let ignoreKeepAlivePlayUntil = 0;
 
 let activeBlobUrl = null;
 let loadedAudioDataUri = null;
+// The app volume the loaded clip was made at (see ensureMasterAudioSource)
+let loadedAudioGain = 1;
+let unscaledClipLogged = false;
 
 let activeWebAudioSource = null;
 let activeWebAudioCtx = null;
+let activeWebAudioGain = null;
 let webAudioStartTimestamp = 0;
 let webAudioStartOffset = 0;
 let webAudioDuration = 0;
@@ -281,18 +286,55 @@ export function describeScreenWakeLock() {
 // ==========================================
 // BLOB URL & GAP KEEP-ALIVE HELPERS
 // ==========================================
+// The clip is handed to the element at the app volume in force (see APP VOLUME in state-storage.js):
+// the samples themselves are made quieter, because the iPhone ignores the element's own volume. A
+// change of the volume therefore counts as a new source.
 function ensureMasterAudioSource(audio, targetDataUri) {
-  if (loadedAudioDataUri === targetDataUri && activeBlobUrl && audio.src === activeBlobUrl) {
+  const gain = appVolumeGain();
+  if (loadedAudioDataUri === targetDataUri && loadedAudioGain === gain && activeBlobUrl && audio.src === activeBlobUrl) {
     return false; // Already loaded
   }
   ignoreMasterPauseUntil = Date.now() + 500;
   if (activeBlobUrl && activeBlobUrl.startsWith('blob:')) {
     try { URL.revokeObjectURL(activeBlobUrl); } catch (e) {}
   }
-  activeBlobUrl = dataUriToBlobUrl(targetDataUri);
+  const made = dataUriToBlobUrlAtVolume(targetDataUri, gain);
+  activeBlobUrl = made.url;
   loadedAudioDataUri = targetDataUri;
+  loadedAudioGain = gain;
+  // A clip that is not the app's own WAV (an original file kept as it was) cannot be rewritten: the
+  // element's volume is all there is for it. That works on a computer; the iPhone plays it unreduced.
+  const elementVolume = gain < 1 && !made.scaled ? gain : 1;
+  try { if (audio.volume !== elementVolume) audio.volume = elementVolume; } catch (e) {}
+  if (gain < 1 && !made.scaled && !unscaledClipLogged && typeof window.logDiag === 'function') {
+    unscaledClipLogged = true;
+    window.logDiag('WARN', `音量：第 ${state.currentIndex + 1} 句的音檔不是 App 自己的 WAV，無法把音量寫進音檔，改用播放器音量（iPhone 會照系統音量播出）`);
+  }
   audio.src = activeBlobUrl;
   return true; // Newly assigned
+}
+
+// The app volume was changed: what is sounding now follows it, instead of only the next clip.
+// A clip of the main player that is playing starts again where it is, as the quieter / louder copy;
+// in the gap, during the Chinese reading and while paused there is nothing to redo, the next clip and
+// the next reading are made at the new volume. Returns true when a clip was started again.
+export function applyAppVolumeToPlayback() {
+  const gain = appVolumeGain();
+  if (activeWebAudioGain) {
+    try { activeWebAudioGain.gain.value = gain; } catch (e) {}
+  }
+  // primeQuietStart: the muted start is about to start the clip again by itself
+  if (!state.isPlaying || state.isInGap || activeWebAudioSource || primeQuietStart) return false;
+  if (loadedAudioGain === gain) return false;
+  const item = state.currentPack?.items?.[state.currentIndex];
+  const audio = document.getElementById('masterAudio');
+  if (!item || !audio || audio.ended) return false;
+  const at = Math.max(0, getLivePlaybackTimeSec());
+  // In its last moments: let it end, the next clip is already made at the new volume
+  const dur = Number(audio.duration) || Number(item.durationSec) || 0;
+  if (dur > 0 && at > dur - 0.25) return false;
+  playCurrentSentenceClip(at > 0.08, at);
+  return true;
 }
 
 function startGapKeepAlive() {
@@ -676,7 +718,8 @@ function speakChineseThen(text, onDone) {
       utter.lang = 'zh-TW';
       utter.rate = 1.0;
       utter.pitch = 1.0;
-      utter.volume = 1.0;
+      // 1.0 at the highest app volume, as before there was a volume setting
+      utter.volume = appVolumeGain();
       utter.onstart = () => {
         if (gapSpeech !== session || session.utter !== utter) return;
         onStartAtMs = Date.now() - startedAtMs;
@@ -902,6 +945,7 @@ export function stopAllAudioTimers() {
     try { activeWebAudioSource.stop(); } catch (e) {}
     activeWebAudioSource = null;
     activeWebAudioCtx = null;
+    activeWebAudioGain = null;
   }
 }
 
@@ -1084,7 +1128,12 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
   src.buffer = buf;
   const speed = effectiveSpeed();
   src.playbackRate.value = speed;
-  src.connect(ctx.destination);
+  // Through a gain node, so this channel follows the app volume too (applyAppVolumeToPlayback)
+  const volumeNode = ctx.createGain();
+  volumeNode.gain.value = appVolumeGain();
+  src.connect(volumeNode);
+  volumeNode.connect(ctx.destination);
+  activeWebAudioGain = volumeNode;
 
   activeWebAudioCtx = ctx;
   webAudioStartTimestamp = ctx.currentTime;
@@ -1098,6 +1147,7 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
     if (activeWebAudioSource === src && attemptId === playbackAttemptId && state.isPlaying && !state.isInGap) {
       activeWebAudioSource = null;
       activeWebAudioCtx = null;
+      activeWebAudioGain = null;
       handleClipEnded();
     }
   };

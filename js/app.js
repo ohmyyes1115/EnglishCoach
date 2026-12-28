@@ -56,8 +56,19 @@ import {
   describeSentenceLevel,
   effectiveSpeed,
   effectiveRepeatTarget,
-  effectiveZhSpeakMode
+  effectiveZhSpeakMode,
+  VOLUME_LEVEL_MAX,
+  VOLUME_LEVEL_MIN,
+  sanitizeVolumeLevel
 } from './state-storage.js';
+
+import {
+  initVolume,
+  registerVolumeCallbacks,
+  stepVolume,
+  handleVolumeKeyAction,
+  noteVolumeModeKeyPress
+} from './volume.js';
 
 import {
   buildSettingsBackup,
@@ -332,6 +343,21 @@ function renderRepeatAndGapButtons() {
       ? 'zh-speak-btn px-2.5 py-1 rounded-lg bg-violet-400 text-slate-950 font-black transition shadow'
       : 'zh-speak-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition') + levelRuled;
   });
+
+  renderVolumeRow();
+}
+
+// The app's own volume in the settings bar (see APP VOLUME in state-storage.js and js/volume.js)
+function renderVolumeRow() {
+  const level = sanitizeVolumeLevel(state.volumeLevel);
+  const text = document.getElementById('volumeLevelText');
+  if (text) text.textContent = `${level} / ${VOLUME_LEVEL_MAX}`;
+  const dim = (id, atLimit) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.classList.toggle('opacity-40', atLimit);
+  };
+  dim('btnVolumeDown', level <= VOLUME_LEVEL_MIN);
+  dim('btnVolumeUp', level >= VOLUME_LEVEL_MAX);
 }
 
 function updatePlayPauseUI(customStatusText = '') {
@@ -911,7 +937,8 @@ const KEYMAP_SHORT_LABELS = {
   easier: '輕鬆',
   harder: '吃力',
   liveExplain: 'Live問這句',
-  bugSnap: '抓現場'
+  bugSnap: '抓現場',
+  volMode: '音量模式'
 };
 
 function describeBuildTag() {
@@ -933,6 +960,7 @@ function describePlaybackSettingsSnapshot() {
   const subText = state.subMode === 'both' ? '英+中' : (state.subMode === 'en' ? '僅英文' : '隱藏');
   return [
     `語速 ${speed.toFixed(2)}x`,
+    `音量 ${sanitizeVolumeLevel(state.volumeLevel)}/${VOLUME_LEVEL_MAX}`,
     `重複 ${repeatTarget >= 999 ? '無限' : `${repeatTarget}次`}（目前第${state.repeatCountCurrent}遍）`,
     `留白 ${gapText}`,
     `唸中文 ${zhText}`,
@@ -1305,8 +1333,11 @@ async function initApplication() {
     state.hardOnly = Boolean(prefs.hardOnly);
     state.reviewOnly = Boolean(prefs.reviewOnly) && !state.hardOnly;
     state.speedIndex = speedIndexFromPrefs(prefs);
+    // The volume the app was left at: it starts there again
+    state.volumeLevel = sanitizeVolumeLevel(prefs.volumeLevel);
     state.subMode = prefs.subMode || 'both';
   }
+  initVolume();
 
   renderMainStage();
 
@@ -2079,6 +2110,13 @@ function bindAllEvents() {
   });
 
   safeOn('btnToggleAdaptive', 'click', actionToggleAdaptiveLevels);
+
+  // Volume: the on-screen buttons step it directly (a tap is deliberate); the remote goes through
+  // the volume mode instead
+  registerVolumeCallbacks({ onChange: renderVolumeRow });
+  safeOn('btnVolumeDown', 'click', () => stepVolume(-1, { source: '螢幕按鈕' }));
+  safeOn('btnVolumeUp', 'click', () => stepVolume(1, { source: '螢幕按鈕' }));
+
   bindSentenceLevelSwipe();
   bindLevelGestureMode();
 
@@ -3641,6 +3679,9 @@ function bindAllEvents() {
     KEY_ACTION_ORDER.find((act) => (state.keymap[act]?.codes || []).includes(binding));
 
   const runKeyAction = (action, trigger = '') => {
+    // The volume mode comes first: while it is open, the keys of three actions change the volume
+    // instead, and "音量模式" itself never has another meaning (see js/volume.js)
+    if (handleVolumeKeyAction(action, trigger)) return;
     if (action === 'play') {
       actionTogglePlayPause(trigger);
     } else if (typeof keyActionHandlers[action] === 'function') {
@@ -3712,6 +3753,9 @@ function bindAllEvents() {
       registerKeyClick(code, MAX_KEY_CLICKS, true, inputSource);
       return;
     }
+
+    // An open volume mode stays open while this press is counted or carried out
+    noteVolumeModeKeyPress();
 
     const maxClicks = maxClicksBoundToKey(code);
     if (maxClicks > 1) {
@@ -3818,7 +3862,7 @@ function bindAllEvents() {
   }
 
   // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
-  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish', 'btnCaptureBugSnapshot'].forEach((id) => {
+  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish', 'btnCaptureBugSnapshot', 'btnVolumeDown', 'btnVolumeUp'].forEach((id) => {
     safeOn(id, 'click', focusBtKeyCatcher);
   });
   // The control buttons also act on a press that slid a little, and then no click follows

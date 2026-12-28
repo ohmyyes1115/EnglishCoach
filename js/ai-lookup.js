@@ -9,7 +9,8 @@ import {
   copyTextSynchronously,
   savePackToDB,
   isProtectedZh,
-  stripLineNumber
+  stripLineNumber,
+  appVolumeGain
 } from './state-storage.js';
 
 import {
@@ -74,6 +75,7 @@ export function speakSingleEnglishWord(word) {
       const utter = new SpeechSynthesisUtterance(word);
       utter.lang = 'en-US';
       utter.rate = 0.9;
+      utter.volume = appVolumeGain();
       window.speechSynthesis.speak(utter);
     }
   } catch (e) {}
@@ -106,6 +108,7 @@ export function speakChineseExplanationAloud() {
       const utter = new SpeechSynthesisUtterance(toSpeak);
       utter.lang = 'zh-TW';
       utter.rate = 1.05;
+      utter.volume = appVolumeGain();
       window.speechSynthesis.speak(utter);
       showGiantHud('🔊', '正在朗讀中文解析', '開車免看螢幕，聽完可按播放繼續跟讀', 'border-emerald-400/90');
     }

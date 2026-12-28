@@ -17,7 +17,8 @@ import {
   savePackToDB,
   safeStorage,
   stripLineNumber,
-  sanitizeWordTimes
+  sanitizeWordTimes,
+  appVolumeGain
 } from './state-storage.js';
 
 import {
@@ -126,9 +127,11 @@ export function computeSpanBounds(units, a, b, durationSec, loudness = null) {
 }
 
 // The loop clip: samples fromSec..toSec with a short fade at both ends (no click at the cut),
-// followed by silenceSec of silence. 16-bit mono WAV.
+// followed by silenceSec of silence. 16-bit mono WAV. `gain` is the app volume (1 = as recorded,
+// never more): it is written into the samples because the iPhone ignores an <audio> element's volume.
 const FADE_SEC = 0.005;
-export function buildLoopWav(samples, sampleRate, fromSec, toSec, silenceSec) {
+export function buildLoopWav(samples, sampleRate, fromSec, toSec, silenceSec, gain = 1) {
+  const level = Math.max(0, Math.min(1, Number(gain) || 0));
   const s0 = Math.max(0, Math.min(samples.length, Math.floor(fromSec * sampleRate)));
   const s1 = Math.max(s0, Math.min(samples.length, Math.ceil(toSec * sampleRate)));
   const voiced = s1 - s0;
@@ -155,7 +158,7 @@ export function buildLoopWav(samples, sampleRate, fromSec, toSec, silenceSec) {
 
   const fade = Math.min(Math.floor(voiced / 2), Math.round(FADE_SEC * sampleRate));
   for (let i = 0; i < voiced; i++) {
-    let v = samples[s0 + i];
+    let v = samples[s0 + i] * level;
     if (i < fade) v *= i / fade;
     else if (i >= voiced - fade) v *= (voiced - 1 - i) / fade;
     v = Math.max(-1, Math.min(1, v));
@@ -570,13 +573,14 @@ function ensureClip() {
   const speed = WORD_SPEED_STEPS[p.speedIndex];
   const [a, b] = p.session.span();
   const whole = p.session.mode !== 'range';
-  const key = `${whole ? 'whole' : `${a}-${b}`}@${speed}`;
+  const gain = appVolumeGain();
+  const key = `${whole ? 'whole' : `${a}-${b}`}@${speed}@${gain}`;
   if (p.clip && p.clip.key === key) return false;
   const bounds = whole
     ? { fromSec: 0, toSec: p.durationSec }
     : computeSpanBounds(p.units, a, b, p.durationSec, p.loudness);
   // The silence is stretched by the playback rate like the rest, so it is written shorter by that much
-  const wav = buildLoopWav(p.samples, p.sampleRate, bounds.fromSec, bounds.toSec, WORD_LOOP_GAP_SEC * speed);
+  const wav = buildLoopWav(p.samples, p.sampleRate, bounds.fromSec, bounds.toSec, WORD_LOOP_GAP_SEC * speed, gain);
   const old = p.clip;
   p.clip = { key, url: URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })), fromSec: bounds.fromSec, toSec: bounds.toSec };
   if (old) setTimeout(() => { try { URL.revokeObjectURL(old.url); } catch (e) {} }, 1500);
@@ -809,6 +813,14 @@ export function wordPracticeClearMarks() {
 export function wordPracticeSelectWord(index) {
   if (!practice || practice.loading) return;
   goToWord(index);
+}
+
+// The app volume was changed: the loop is built again at the new volume and goes on where it is
+// (playing or paused). Returns true when a practice was running.
+export function wordPracticeApplyVolume() {
+  if (!practice || practice.loading || !practice.session) return false;
+  if (practice.clip) syncAudio({ play: practice.playing });
+  return true;
 }
 
 export function wordPracticeSetSpeed(speedIndex) {
