@@ -1315,6 +1315,8 @@
           <div id="gptLiveTranscriptList" data-empty="1" class="space-y-2 min-h-[160px] max-h-[260px] overflow-y-auto pr-1 text-xs">
             <div class="text-center py-8 text-slate-500">點擊下方「🎙️ 開始即時對話」建立 WebRTC 語音連線（需授權麥克風與 OpenAI Paid Tier 金鑰）</div>
           </div>
+          <!-- During a call (gpt-live.js): seconds since the last words, so a reply that does not come is visible -->
+          <div id="gptLiveReplyWaitLine" class="hidden text-[11px] font-bold tabular-nums text-slate-500"></div>
           <div id="gptLiveTextRow" class="flex items-center gap-1.5 pt-1 border-t border-slate-800">
             <input id="inputGptLiveTextPrompt" type="text" disabled placeholder="通話中可輸入文字指令（例：請放慢語速、幫我糾正剛才的文法）..." class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400 disabled:opacity-50" />
             <button id="btnGptLiveSendText" type="button" disabled class="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-bold text-xs transition disabled:opacity-40 shrink-0">

@@ -244,7 +244,12 @@ function storeIssueReport({ confirmed, summary, fromIdx, toIdx }) {
   const transcript = reportState.turns
     .slice(Math.max(0, fromIdx), toIdx + 1)
     .slice(-14)
-    .map((t) => ({ who: t.speaker === 'user' ? '你' : 'GPT', text: String(t.text || '').trim().slice(0, 600) }))
+    .map((t) => ({
+      who: t.speaker === 'user' ? '你' : 'GPT',
+      text: String(t.text || '').trim().slice(0, 600),
+      atMs: Number(t.startedAtMs) || 0,
+      waitMs: Number.isFinite(t.waitMs) ? t.waitMs : null
+    }))
     .filter((t) => t.text);
   const userWords = transcript
     .filter((t) => t.who === '你' && t.text !== AUTO_EXPLAIN_TURN_TEXT && t.text !== REPORT_BUTTON_TURN_TEXT)
@@ -443,17 +448,18 @@ function checkAssistantFarewell(assistantTurnText) {
 }
 
 // Called for every piece of transcript. sameBubble: it continues the bubble shown last.
-function trackReportTurn(speaker, chunk, sameBubble) {
+// waitMs: for GPT's first piece after the user's words, how long that took (see REPLY TIMING).
+function trackReportTurn(speaker, chunk, sameBubble, nowMs = Date.now(), waitMs = null) {
   const turns = reportState.turns;
-  const nowMs = Date.now();
   let idx = turns.length - 1;
   if (!sameBubble || idx < 0 || turns[idx].speaker !== speaker) {
-    turns.push({ speaker, text: '', savedLen: 0, updatedAtMs: nowMs });
+    turns.push({ speaker, text: '', savedLen: 0, startedAtMs: nowMs, updatedAtMs: nowMs, waitMs: null });
     idx = turns.length - 1;
   }
   const turn = turns[idx];
   turn.text += chunk;
   turn.updatedAtMs = nowMs;
+  if (waitMs !== null && turn.waitMs === null) turn.waitMs = Math.round(waitMs);
 
   if (speaker === 'user') {
     // The user talking again means the confirming sentence is over
@@ -486,6 +492,15 @@ function flushReportsAtCallEnd() {
   reportState.confirmIdx = -1;
 }
 
+// One line of a stored report's conversation: "[14:03:25 等2.8秒] GPT：…". Reports stored before the
+// times were kept have none and print as "GPT：…".
+export function formatReportTranscriptLine(t) {
+  const atMs = Number(t?.atMs) || 0;
+  const wait = Number.isFinite(t?.waitMs) ? ` 等${formatWaitSec(t.waitMs)}秒` : '';
+  const stamp = atMs > 0 ? `[${formatClock(atMs)}${wait}] ` : '';
+  return `${stamp}${t?.who || ''}：${t?.text || ''}`;
+}
+
 // Text for the diagnostic report, newest first
 export function formatIssueReportsLines(reports = loadIssueReports()) {
   if (!Array.isArray(reports) || reports.length === 0) return ['（無）'];
@@ -506,7 +521,7 @@ export function formatIssueReportsLines(reports = loadIssueReports()) {
     }
     if (Array.isArray(r.transcript) && r.transcript.length) {
       lines.push('對話：');
-      r.transcript.forEach((t) => lines.push(`  ${t.who}：${t.text}`));
+      r.transcript.forEach((t) => lines.push(`  ${formatReportTranscriptLine(t)}`));
     }
     if (Array.isArray(r.keys) && r.keys.length) {
       lines.push('當時最近的按鍵事件（新到舊）：');
@@ -1121,6 +1136,159 @@ function updateLiveStatusUI() {
   if (btnInject) btnInject.classList.toggle('hidden', !isConnected || liveState.reportMode);
 
   updateLiveTimerAndCostUI();
+  updateReplyWaitUI();
+}
+
+// ==========================================
+// REPLY TIMING (WHEN EACH PIECE ARRIVED, HOW LONG GPT HAS NOT REPLIED)
+// ==========================================
+// Every bubble and note carries the clock time it started at, a reply carries how long it took after
+// the user's last words, and during a call one line under the transcript counts the seconds since
+// the last words. All of these are the moments a piece of transcript reached this device, not the
+// moments the words were spoken: the user's own words arrive only once speech recognition is done.
+const REPLY_WAIT_SHOW_MS = 2000; // the waiting line starts counting in amber
+const REPLY_STALL_MS = 8000; // the waiting line turns red and the diagnostics log gets one line
+const REPLY_SLOW_LOG_MS = 4000; // a reply slower than this is logged on its own
+const BUBBLE_GAP_MARK_MS = 5000; // a pause this long inside one bubble is marked where it happened
+
+const replyTiming = {
+  lastUserAtMs: 0,
+  lastAssistantAtMs: 0,
+  lastBubbleAtMs: 0,
+  lastServerEventAtMs: 0,
+  lastServerEventType: '',
+  stallLoggedForMs: 0, // lastUserAtMs of the wait that has already been logged as stalled
+  waitCount: 0,
+  waitSumMs: 0,
+  waitMaxMs: 0
+};
+
+function resetReplyTiming() {
+  replyTiming.lastUserAtMs = 0;
+  replyTiming.lastAssistantAtMs = 0;
+  replyTiming.lastBubbleAtMs = 0;
+  replyTiming.lastServerEventAtMs = 0;
+  replyTiming.lastServerEventType = '';
+  replyTiming.stallLoggedForMs = 0;
+  replyTiming.waitCount = 0;
+  replyTiming.waitSumMs = 0;
+  replyTiming.waitMaxMs = 0;
+}
+
+// 24-hour HH:MM:SS (toLocaleTimeString on iOS adds 上午/下午 and takes twice the room)
+function formatClock(ms) {
+  const d = new Date(ms);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+function formatWaitSec(ms) {
+  const sec = Math.max(0, Number(ms) || 0) / 1000;
+  return sec < 10 ? sec.toFixed(1) : String(Math.round(sec));
+}
+
+function isWaitingForReply() {
+  return replyTiming.lastUserAtMs > 0 && replyTiming.lastUserAtMs >= replyTiming.lastAssistantAtMs;
+}
+
+// Called for every piece of transcript. For GPT's first piece after the user's words it returns how
+// long that took (ms), otherwise null.
+function noteTranscriptActivity(speaker, nowMs) {
+  if (speaker === 'user') {
+    replyTiming.lastUserAtMs = nowMs;
+    return null;
+  }
+  let waitMs = null;
+  if (isWaitingForReply()) {
+    waitMs = Math.max(0, nowMs - replyTiming.lastUserAtMs);
+    replyTiming.waitCount += 1;
+    replyTiming.waitSumMs += waitMs;
+    replyTiming.waitMaxMs = Math.max(replyTiming.waitMaxMs, waitMs);
+    if (waitMs >= REPLY_SLOW_LOG_MS && typeof window.logDiag === 'function') {
+      window.logDiag('INFO', `GPT-Live：這次回覆等了 ${formatWaitSec(waitMs)} 秒`);
+    }
+  }
+  replyTiming.lastAssistantAtMs = nowMs;
+  return waitMs;
+}
+
+function describeLinkStateForDiag(nowMs) {
+  const age = (atMs) => (atMs > 0 ? `${formatWaitSec(nowMs - atMs)} 秒前` : '無');
+  const mic = liveState.isMuted
+    ? '靜音'
+    : liveState.micTrackEnded
+      ? '音軌中斷'
+      : liveState.micTrackMuted ? '系統暫停' : '正常';
+  return [
+    `狀態 ${liveState.status}`,
+    `GPT 上一段文字 ${age(replyTiming.lastAssistantAtMs)}`,
+    `伺服器最後事件 ${replyTiming.lastServerEventType || '—'} ${age(replyTiming.lastServerEventAtMs)}`,
+    `pc ${liveState.pc?.connectionState || '—'}`,
+    `ice ${liveState.pc?.iceConnectionState || '—'}`,
+    `dc ${liveState.dc?.readyState || '—'}`,
+    `麥克風 ${mic}`
+  ].join('｜');
+}
+
+// Once per wait: the user's words arrived and nothing came back for REPLY_STALL_MS
+function checkReplyStall(nowMs = Date.now()) {
+  if (liveState.status !== 'active' && liveState.status !== 'standby') return;
+  if (!isWaitingForReply() || replyTiming.stallLoggedForMs === replyTiming.lastUserAtMs) return;
+  const waitedMs = nowMs - replyTiming.lastUserAtMs;
+  if (waitedMs < REPLY_STALL_MS) return;
+  replyTiming.stallLoggedForMs = replyTiming.lastUserAtMs;
+  if (typeof window.logDiag === 'function') {
+    window.logDiag('WARN', `GPT-Live：你說完 ${Math.round(waitedMs / 1000)} 秒仍沒有回覆（${describeLinkStateForDiag(nowMs)}）`);
+  }
+}
+
+function logReplyWaitSummary() {
+  if (replyTiming.waitCount <= 0 || typeof window.logDiag !== 'function') return;
+  const avgMs = replyTiming.waitSumMs / replyTiming.waitCount;
+  window.logDiag(
+    'INFO',
+    `GPT-Live 回覆等待：${replyTiming.waitCount} 次，平均 ${formatWaitSec(avgMs)} 秒，最長 ${formatWaitSec(replyTiming.waitMaxMs)} 秒`
+  );
+}
+
+// The line under the transcript, shown from the moment the call is connected until it ends
+function updateReplyWaitUI(nowMs = Date.now()) {
+  const el = document.getElementById('gptLiveReplyWaitLine');
+  if (!el) return;
+  const isConnected = liveState.status === 'active' || liveState.status === 'standby';
+  el.classList.toggle('hidden', !isConnected);
+  if (!isConnected) return;
+
+  const wholeSec = (ms) => Math.max(0, Math.floor(ms / 1000));
+  let text = '';
+  let tone = 'text-slate-500';
+  if (isWaitingForReply()) {
+    const waitedMs = nowMs - replyTiming.lastUserAtMs;
+    if (waitedMs >= REPLY_STALL_MS) {
+      text = `⚠️ GPT 已 ${wholeSec(waitedMs)} 秒沒回覆`;
+      tone = 'text-rose-300';
+    } else if (waitedMs >= REPLY_WAIT_SHOW_MS) {
+      text = `⏳ 等 GPT 回覆 ${wholeSec(waitedMs)} 秒`;
+      tone = 'text-amber-300';
+    } else {
+      text = '⏳ 等 GPT 回覆…';
+    }
+  } else if (replyTiming.lastAssistantAtMs > 0) {
+    const quietMs = nowMs - replyTiming.lastAssistantAtMs;
+    text = quietMs < REPLY_WAIT_SHOW_MS ? '💬 GPT 回覆中' : `💬 GPT 上一段文字 ${wholeSec(quietMs)} 秒前`;
+  } else {
+    const sinceStartMs = liveState.startedAtMs > 0 ? nowMs - liveState.startedAtMs : 0;
+    text = `接通 ${wholeSec(sinceStartMs)} 秒，還沒有對話`;
+  }
+  if (el.textContent !== text) el.textContent = text;
+  const cls = `text-[11px] font-bold tabular-nums ${tone}`;
+  if (el.className !== cls) el.className = cls;
+}
+
+// Once a second during a call
+function tickLiveCall() {
+  updateLiveTimerAndCostUI();
+  updateReplyWaitUI();
+  checkReplyStall();
 }
 
 // ==========================================
@@ -1150,7 +1318,10 @@ function appendSystemTranscriptNote(text, tone = 'slate') {
 
   const row = document.createElement('div');
   row.className = `live-note text-center text-[11px] font-bold px-2.5 py-1 rounded-xl border ${toneCls}`;
-  row.textContent = text;
+  const stamp = document.createElement('span');
+  stamp.className = 'live-stamp mr-1.5 font-mono font-semibold opacity-60';
+  stamp.textContent = formatClock(Date.now());
+  row.append(stamp, text);
   list.appendChild(row);
   list.scrollTop = list.scrollHeight;
 }
@@ -1201,10 +1372,27 @@ function appendTranscriptDelta(speaker, deltaText) {
   if (!chunk) return;
   const list = ensureTranscriptReady();
   if (!list) return;
-  trackReportTurn(speaker, chunk, liveState.lastSpeaker === speaker && Boolean(liveState.lastBubbleEl));
+  const nowMs = Date.now();
+  // Asked again after trackReportTurn: storing a report adds a note, which closes the bubble
+  const continuesBubble = () => liveState.lastSpeaker === speaker && Boolean(liveState.lastBubbleEl);
+  const gapMs = continuesBubble() && replyTiming.lastBubbleAtMs > 0 ? nowMs - replyTiming.lastBubbleAtMs : 0;
+  const waitMs = noteTranscriptActivity(speaker, nowMs);
+  replyTiming.lastBubbleAtMs = nowMs;
+  trackReportTurn(speaker, chunk, continuesBubble(), nowMs, waitMs);
+  updateReplyWaitUI(nowMs);
 
-  if (liveState.lastSpeaker === speaker && liveState.lastBubbleEl) {
-    liveState.lastBubbleEl.textContent += chunk;
+  if (continuesBubble()) {
+    const bubbleEl = liveState.lastBubbleEl;
+    if (gapMs >= BUBBLE_GAP_MARK_MS) {
+      // Same speaker went on after a long pause: mark where the words stopped and for how long
+      const mark = document.createElement('span');
+      mark.className = 'live-gap-mark inline-block whitespace-nowrap mx-1 px-1 rounded bg-slate-800 text-slate-400 text-[10px] font-bold tabular-nums align-middle';
+      mark.textContent = `⏸ ${formatWaitSec(gapMs)} 秒`;
+      bubbleEl.appendChild(mark);
+    }
+    const tail = bubbleEl.lastChild;
+    if (tail && tail.nodeType === Node.TEXT_NODE) tail.appendData(chunk);
+    else bubbleEl.appendChild(document.createTextNode(chunk));
     list.scrollTop = list.scrollHeight;
     return;
   }
@@ -1216,6 +1404,16 @@ function appendTranscriptDelta(speaker, deltaText) {
   const label = document.createElement('span');
   label.className = `live-speaker text-[10px] font-bold mb-0.5 ${isUser ? 'text-sky-400' : 'text-emerald-400'}`;
   label.textContent = isUser ? '你 (You)' : 'GPT-Live';
+  const stamp = document.createElement('span');
+  stamp.className = 'live-stamp ml-1.5 font-mono font-semibold opacity-70';
+  stamp.textContent = formatClock(nowMs);
+  label.appendChild(stamp);
+  if (waitMs !== null) {
+    const waitEl = document.createElement('span');
+    waitEl.className = `live-stamp ml-1.5 font-semibold tabular-nums ${waitMs >= REPLY_SLOW_LOG_MS ? 'text-amber-300' : 'opacity-70'}`;
+    waitEl.textContent = `等 ${formatWaitSec(waitMs)} 秒`;
+    label.appendChild(waitEl);
+  }
 
   // live-bubble*: sized by the call view rules in styles.css
   const bubble = document.createElement('div');
@@ -1672,6 +1870,8 @@ function cleanupLiveResources(settleReason = '') {
   liveState.connectMetrics = null;
   clearFarewellTimer();
   flushReportsAtCallEnd();
+  logReplyWaitSummary();
+  resetReplyTiming();
   if (settleReason && liveState.hasEstablishedWebRtc && !liveState.sessionSettled) {
     finalizeLiveSessionBilling(settleReason);
   }
@@ -1729,6 +1929,9 @@ function cleanupLiveResources(settleReason = '') {
 function handleServerEvent(ev) {
   if (!ev || typeof ev !== 'object') return;
   const type = String(ev.type || '');
+  // Kept for the "no reply" diagnostics line: tells a silent model from a dead event channel
+  replyTiming.lastServerEventAtMs = Date.now();
+  replyTiming.lastServerEventType = type;
 
   if (type === 'session.started') {
     markConnectTiming('sessionStartedMs');
@@ -1901,6 +2104,7 @@ export async function startGptLiveSession(options = {}) {
   reportState.confirmIdx = -1;
   clearReportSettleTimer();
   clearFarewellTimer();
+  resetReplyTiming();
 
   const startedAtPerf = performance.now();
   const connectMetrics = {
@@ -2250,7 +2454,7 @@ export async function startGptLiveSession(options = {}) {
     switchBillingPhase(initialPhase, nowMs);
 
     if (liveState.timerId) clearInterval(liveState.timerId);
-    liveState.timerId = setInterval(updateLiveTimerAndCostUI, 1000);
+    liveState.timerId = setInterval(tickLiveCall, 1000);
     updateLiveStatusUI();
   } catch (err) {
     if (seq !== liveState.sessionSeq) return;

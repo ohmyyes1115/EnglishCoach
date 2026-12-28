@@ -189,6 +189,7 @@ import {
   loadIssueReports,
   deleteIssueReport,
   formatIssueReportsLines,
+  formatReportTranscriptLine,
   storeQuickBugSnapshot
 } from './gpt-live.js';
 
@@ -1118,7 +1119,7 @@ function renderDiagLogList() {
       [
         r.context || '',
         ...(Array.isArray(r.snapshot) ? r.snapshot : []),
-        ...(Array.isArray(r.transcript) ? r.transcript : []).map((t) => `${t.who}：${t.text}`),
+        ...(Array.isArray(r.transcript) ? r.transcript : []).map(formatReportTranscriptLine),
         ...(Array.isArray(r.keys) && r.keys.length ? ['最近按鍵：', ...r.keys.slice(0, 5).map((k) => `  ${k}`)] : [])
       ]
         .filter(Boolean)
