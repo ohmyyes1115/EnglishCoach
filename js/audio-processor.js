@@ -195,22 +195,172 @@ export function decodeWavDataUriToPCM(dataUri) {
     if (len < 44) return null;
     const bytes = new Uint8Array(len);
     for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-    // Verify RIFF header before decoding PCM
-    if (bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46) {
+    const tag = (o) => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+    if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
+
+    const view = new DataView(bytes.buffer);
+    let sampleRate = 0;
+    let numChannels = 0;
+    let bitsPerSample = 0;
+    let audioFormat = 0;
+    let dataOffset = -1;
+    let dataByteLen = 0;
+
+    let pos = 12;
+    while (pos + 8 <= len) {
+      const id = tag(pos);
+      const size = view.getUint32(pos + 4, true);
+      const body = pos + 8;
+      if (id === 'fmt ') {
+        if (size < 16 || body + 16 > len) return null;
+        audioFormat = view.getUint16(body, true);
+        numChannels = view.getUint16(body + 2, true);
+        sampleRate = view.getUint32(body + 4, true);
+        bitsPerSample = view.getUint16(body + 14, true);
+      } else if (id === 'data') {
+        dataOffset = body;
+        dataByteLen = Math.min(len - body, size);
+        break;
+      }
+      pos = body + size + (size & 1);
+    }
+
+    if (audioFormat !== 1 || bitsPerSample !== 16 || numChannels < 1 || sampleRate <= 0 || dataOffset < 0) {
       return null;
     }
-    const view = new DataView(bytes.buffer);
-    const sampleRate = view.getUint32(24, true) || 16000;
-    const dataOffset = 44;
-    const numSamples = Math.floor((len - dataOffset) / 2);
-    const floatSamples = new Float32Array(numSamples);
-    for (let i = 0; i < numSamples; i++) {
-      floatSamples[i] = view.getInt16(dataOffset + i * 2, true) / 32768.0;
+    const frameBytes = numChannels * 2;
+    const numFrames = Math.floor(dataByteLen / frameBytes);
+    if (numFrames <= 0) return null;
+
+    const floatSamples = new Float32Array(numFrames);
+    if (numChannels === 1) {
+      for (let i = 0; i < numFrames; i++) {
+        floatSamples[i] = view.getInt16(dataOffset + i * 2, true) / 32768.0;
+      }
+    } else {
+      for (let i = 0; i < numFrames; i++) {
+        let sum = 0;
+        const base = dataOffset + i * frameBytes;
+        for (let ch = 0; ch < numChannels; ch++) {
+          sum += view.getInt16(base + ch * 2, true);
+        }
+        floatSamples[i] = (sum / numChannels) / 32768.0;
+      }
     }
     return { sampleRate, samples: floatSamples };
   } catch (e) {
     return null;
   }
+}
+
+// Pitch-preserving speech time-stretch (WSOLA: Waveform Similarity Overlap-Add).
+// AudioBufferSourceNode.playbackRate shifts pitch along with speed (at 0.75x a female voice drops
+// 5 semitones and sounds like a deep male voice). Stretching the PCM beforehand lets the WebAudio
+// fallback play at playbackRate = 1.0 with the original voice pitch intact.
+export function timeStretchSpeechPCM(samples, sampleRate, speed) {
+  if (!samples || !samples.length) return samples;
+  const rate = Number(speed);
+  if (!Number.isFinite(rate) || rate <= 0 || Math.abs(rate - 1) < 0.01) return samples;
+  const clampedRate = Math.max(0.25, Math.min(2.0, rate));
+  const sr = Math.max(8000, Number(sampleRate) || 16000);
+
+  // ~32ms even Hann window with 50% overlap (hann[i] + hann[i + hopOut] === 1.0 everywhere)
+  const win = Math.max(256, (Math.round(sr * 0.032) & ~1));
+  const hopOut = win >> 1;
+  if (samples.length < win * 2) return samples;
+
+  const hann = new Float32Array(win);
+  const twoPiOverWin = (2 * Math.PI) / win;
+  for (let i = 0; i < win; i++) {
+    hann[i] = 0.5 * (1 - Math.cos(twoPiOverWin * i));
+  }
+
+  // ±12ms search tolerance covers a full pitch cycle down to ~83 Hz
+  const maxDelta = Math.max(16, Math.round(sr * 0.012));
+  const corrLen = hopOut;
+  const stride = sr >= 32000 ? 4 : 2;
+  const maxInPos = samples.length - win;
+  const outLen = Math.max(win, Math.round(samples.length / clampedRate));
+  const out = new Float32Array(outLen);
+
+  // First frame: unity gain on the opening half, Hann fade-out on the overlap half
+  for (let i = 0; i < hopOut; i++) out[i] = samples[i];
+  for (let i = hopOut; i < win; i++) out[i] = samples[i] * hann[i];
+
+  let naturalNext = hopOut;
+
+  for (let outPos = hopOut; outPos < outLen; outPos += hopOut) {
+    const target = Math.round(outPos * clampedRate);
+    if (target >= samples.length) break;
+    const minPos = Math.max(0, Math.min(maxInPos, target - maxDelta));
+    const maxPos = Math.max(minPos, Math.min(maxInPos, target + maxDelta));
+    let bestPos = Math.max(minPos, Math.min(maxPos, target));
+
+    // Align the new frame to the natural continuation of the previously pasted frame
+    const refPos = naturalNext;
+    if (maxPos > minPos && refPos + corrLen <= samples.length) {
+      let refEnergy = 0;
+      for (let k = 0; k < corrLen; k += stride) {
+        const rv = samples[refPos + k];
+        refEnergy += rv * rv;
+      }
+      if (refEnergy > 1e-8) {
+        let bestScore = -Infinity;
+        let bestCoarse = bestPos;
+        for (let cand = minPos; cand <= maxPos; cand += stride) {
+          let dot = 0;
+          let candEnergy = 0;
+          for (let k = 0; k < corrLen; k += stride) {
+            const rv = samples[refPos + k];
+            const cv = samples[cand + k];
+            dot += rv * cv;
+            candEnergy += cv * cv;
+          }
+          const score = dot / Math.sqrt(refEnergy * candEnergy + 1e-12);
+          if (score > bestScore) {
+            bestScore = score;
+            bestCoarse = cand;
+          }
+        }
+        // Fine pass around the best coarse offset at single-sample resolution
+        const fineStart = Math.max(minPos, bestCoarse - stride + 1);
+        const fineEnd = Math.min(maxPos, bestCoarse + stride - 1);
+        let fineBestScore = -Infinity;
+        let fullRefEnergy = 0;
+        for (let k = 0; k < corrLen; k++) {
+          const rv = samples[refPos + k];
+          fullRefEnergy += rv * rv;
+        }
+        for (let cand = fineStart; cand <= fineEnd; cand++) {
+          let dot = 0;
+          let candEnergy = 0;
+          for (let k = 0; k < corrLen; k++) {
+            const rv = samples[refPos + k];
+            const cv = samples[cand + k];
+            dot += rv * cv;
+            candEnergy += cv * cv;
+          }
+          const score = dot / Math.sqrt(fullRefEnergy * candEnergy + 1e-12);
+          if (score > fineBestScore) {
+            fineBestScore = score;
+            bestPos = cand;
+          }
+        }
+      }
+    }
+
+    const copyLen = Math.min(win, outLen - outPos);
+    for (let i = 0; i < copyLen; i++) {
+      out[outPos + i] += samples[bestPos + i] * hann[i];
+    }
+    naturalNext = Math.min(maxInPos, bestPos + hopOut);
+  }
+
+  for (let i = 0; i < outLen; i++) {
+    if (out[i] > 1) out[i] = 1;
+    else if (out[i] < -1) out[i] = -1;
+  }
+  return out;
 }
 
 // ==========================================

@@ -39,6 +39,7 @@ import {
   createSilentWavDataUri,
   dataUriToBlobUrlAtVolume,
   decodeWavDataUriToPCM,
+  timeStretchSpeechPCM,
   unlockiOSAudioAndSpeechSynchronously,
   playCueTone,
   flushPendingCueTone,
@@ -78,6 +79,7 @@ let activeWebAudioGain = null;
 let webAudioStartTimestamp = 0;
 let webAudioStartOffset = 0;
 let webAudioDuration = 0;
+let webAudioSpeed = 1;
 
 let playerCallbacks = {
   onRenderMainStage: () => {},
@@ -289,9 +291,9 @@ export function describeScreenWakeLock() {
 // The clip is handed to the element at the app volume in force (see APP VOLUME in state-storage.js):
 // the samples themselves are made quieter, because the iPhone ignores the element's own volume. A
 // change of the volume therefore counts as a new source.
-function ensureMasterAudioSource(audio, targetDataUri) {
+function ensureMasterAudioSource(audio, targetDataUri, { forceNewBlob = false } = {}) {
   const gain = appVolumeGain();
-  if (loadedAudioDataUri === targetDataUri && loadedAudioGain === gain && activeBlobUrl && audio.src === activeBlobUrl) {
+  if (!forceNewBlob && loadedAudioDataUri === targetDataUri && loadedAudioGain === gain && activeBlobUrl && audio.src === activeBlobUrl) {
     return false; // Already loaded
   }
   ignoreMasterPauseUntil = Date.now() + 500;
@@ -587,13 +589,14 @@ setCueToneObserver({
 
 function stopGapSpeech() {
   const session = gapSpeech;
-  if (!session) return;
+  if (!session) return false;
   gapSpeech = null;
   clearInterval(session.pollId);
   clearTimeout(session.cueTimerId);
   try { session.logStopDiag?.(); } catch (e) {}
   try { getSpeechSynth()?.cancel(); } catch (e) {}
   flushPendingCueTone({ retryOnBlocked: true });
+  return true;
 }
 
 // Calls onDone exactly once: when the voice finishes, fails, or never starts. Not called when the
@@ -931,7 +934,7 @@ function leaveGapSpeechForBackground() {
 // CORE PLAYBACK ENGINE & WATCHDOG
 // ==========================================
 export function stopAllAudioTimers() {
-  stopGapSpeech();
+  const stoppedGap = stopGapSpeech();
   if (gapTimerId) {
     clearTimeout(gapTimerId);
     gapTimerId = null;
@@ -946,7 +949,9 @@ export function stopAllAudioTimers() {
     activeWebAudioSource = null;
     activeWebAudioCtx = null;
     activeWebAudioGain = null;
+    webAudioSpeed = 1;
   }
+  return stoppedGap;
 }
 
 // A snapshot of the audio state for the diagnostic log, so a pause that came from outside can be
@@ -1002,7 +1007,7 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
   } else if (wasInGap) {
     state.pausedOffsetSec = 0;
   } else if (activeWebAudioSource && activeWebAudioCtx && activeWebAudioCtx.state === 'running') {
-    const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * effectiveSpeed();
+    const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * (webAudioSpeed || effectiveSpeed());
     state.pausedOffsetSec = Math.min(webAudioDuration, webAudioStartOffset + elapsed);
   } else if (audio && !audio.paused && audio.currentTime > 0) {
     state.pausedOffsetSec = audio.currentTime;
@@ -1051,7 +1056,7 @@ function getLivePlaybackTimeSec() {
     if (activeWebAudioCtx.state !== 'running') {
       return webAudioStartOffset;
     }
-    return Math.max(0, webAudioStartOffset + (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * speed);
+    return Math.max(0, webAudioStartOffset + (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * (webAudioSpeed || speed));
   }
   const audio = document.getElementById('masterAudio');
   return audio ? (Number(audio.currentTime) || 0) : 0;
@@ -1122,12 +1127,15 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
     try { activeWebAudioSource.stop(); } catch (e) {}
   }
 
-  const buf = ctx.createBuffer(1, pcm.samples.length, pcm.sampleRate);
-  buf.getChannelData(0).set(pcm.samples);
+  const speed = effectiveSpeed();
+  const originalDuration = pcm.samples.length / pcm.sampleRate;
+  // Time-stretch PCM with WSOLA so playbackRate stays 1.0 and voice pitch does not drop at slow speeds
+  const playbackSamples = timeStretchSpeechPCM(pcm.samples, pcm.sampleRate, speed);
+  const buf = ctx.createBuffer(1, playbackSamples.length, pcm.sampleRate);
+  buf.getChannelData(0).set(playbackSamples);
   const src = ctx.createBufferSource();
   src.buffer = buf;
-  const speed = effectiveSpeed();
-  src.playbackRate.value = speed;
+  src.playbackRate.value = 1.0;
   // Through a gain node, so this channel follows the app volume too (applyAppVolumeToPlayback)
   const volumeNode = ctx.createGain();
   volumeNode.gain.value = appVolumeGain();
@@ -1136,22 +1144,25 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
   activeWebAudioGain = volumeNode;
 
   activeWebAudioCtx = ctx;
+  webAudioSpeed = speed;
   webAudioStartTimestamp = ctx.currentTime;
-  webAudioStartOffset = Math.min(Math.max(0, buf.duration - 0.05), Math.max(0, offsetSec));
-  webAudioDuration = buf.duration;
+  webAudioStartOffset = Math.min(Math.max(0, originalDuration - 0.05), Math.max(0, offsetSec));
+  webAudioDuration = originalDuration;
   activeWebAudioSource = src;
   lastObservedAudioTime = webAudioStartOffset;
   lastProgressAdvanceMs = Date.now();
 
+  const stretchedStartSec = Math.min(Math.max(0, buf.duration - 0.05), webAudioStartOffset / speed);
   src.onended = () => {
     if (activeWebAudioSource === src && attemptId === playbackAttemptId && state.isPlaying && !state.isInGap) {
       activeWebAudioSource = null;
       activeWebAudioCtx = null;
       activeWebAudioGain = null;
+      webAudioSpeed = 1;
       handleClipEnded();
     }
   };
-  src.start(0, webAudioStartOffset);
+  src.start(0, stretchedStartSec);
   setMediaSessionPlaybackState('playing');
   startProgressLoop();
   return true;
@@ -1162,13 +1173,15 @@ export async function startWebAudioMainPlaybackFallback(item, offsetSec = 0, att
 function applySpeedToMasterAudio(audio) {
   if (!audio) return;
   const speed = effectiveSpeed();
+  try { if (audio.preservesPitch === false) audio.preservesPitch = true; } catch (e) {}
+  try { if (audio.webkitPreservesPitch === false) audio.webkitPreservesPitch = true; } catch (e) {}
   try { if (audio.defaultPlaybackRate !== speed) audio.defaultPlaybackRate = speed; } catch (e) {}
   try { if (audio.playbackRate !== speed) audio.playbackRate = speed; } catch (e) {}
 }
 
-function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = false) {
+function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = false, { kickAfterSpeechCancel = false } = {}) {
   const applySeekAndPlay = () => {
-    if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap) return;
+    if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap || activeWebAudioSource) return;
     if (audio.ended) {
       ignoreMasterPauseUntil = Date.now() + 500;
     }
@@ -1210,7 +1223,24 @@ function playMasterAudioAtOffset(audio, targetOffset, attemptId, forceReload = f
   // seek into a clip whose metadata is not loaded yet.
   const needsMetadataForSeek = targetOffset > 0.02 && (forceReload || audio.readyState < 1);
   if (!needsMetadataForSeek) {
+    const wasNotReady = forceReload || audio.readyState < 2;
     applySeekAndPlay();
+    // On iOS Safari (especially right after speechSynthesis ends/cancels), calling play() while
+    // readyState is still 0 can leave CoreMedia idle at 0.00s even after the blob reaches ready4.
+    // Re-kick play() once canplay arrives (and briefly after speechSynthesis.cancel) if still at 0.
+    if (wasNotReady) {
+      const onCanPlayKick = () => {
+        if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap || activeWebAudioSource) return;
+        if (audio.currentTime <= 0.02) applySeekAndPlay();
+      };
+      audio.addEventListener('canplay', onCanPlayKick, { once: true });
+    }
+    if (kickAfterSpeechCancel) {
+      setTimeout(() => {
+        if (attemptId !== playbackAttemptId || !state.isPlaying || state.isInGap || activeWebAudioSource) return;
+        if (audio.currentTime <= 0.02) applySeekAndPlay();
+      }, 220);
+    }
   } else {
     let fired = false;
     const onReady = () => {
@@ -1255,13 +1285,8 @@ async function recoverStalledPlayback(attemptId, reason = 'stalled') {
       try { audio.pause(); } catch (e) {}
 
       const targetUri = item.audioDataUri || createToneWavDataUri(item.durationSec || 2.8);
-      if (activeBlobUrl && activeBlobUrl.startsWith('blob:')) {
-        try { URL.revokeObjectURL(activeBlobUrl); } catch (e) {}
-      }
-      activeBlobUrl = null;
-      loadedAudioDataUri = null;
       applySpeedToMasterAudio(audio);
-      ensureMasterAudioSource(audio, targetUri);
+      ensureMasterAudioSource(audio, targetUri, { forceNewBlob: true });
       applySpeedToMasterAudio(audio);
       playMasterAudioAtOffset(audio, resumeAt, attemptId, false);
       startProgressLoop();
@@ -1295,7 +1320,7 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   recoveryInProgress = false;
   watchdogRetryCount = 0;
 
-  stopAllAudioTimers();
+  const stoppedGapSpeech = stopAllAudioTimers();
   stopGapKeepAlive();
 
   state.isPlaying = true;
@@ -1319,22 +1344,23 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
 
   const targetUri = item.audioDataUri || createToneWavDataUri(item.durationSec || 2.8);
   applySpeedToMasterAudio(audio);
-  const srcChanged = ensureMasterAudioSource(audio, targetUri);
+  // Replaying an ended clip on iOS 18 Safari via audio.load() on the same blob URL frequently stalls
+  // CoreMedia at readyState=0 (especially right after Chinese speechSynthesis); assigning a fresh
+  // blob URL reloads cleanly to ready4 without calling audio.load().
+  const needsFreshBlobForSameSrc = loadedAudioDataUri === targetUri
+    && targetOffset <= 0.08
+    && (audio.ended || stoppedGapSpeech);
+  const srcChanged = ensureMasterAudioSource(audio, targetUri, { forceNewBlob: needsFreshBlobForSameSrc });
   applySpeedToMasterAudio(audio);
 
-  // Only skip load() when resuming mid-sentence or already poised at 0; replaying an ended clip
-  // on iOS Safari via currentTime = 0 + play() without load() frequently stalls CoreMedia at 0.00s
-  // or delivers a stale pause event after play() has already started.
-  // When srcChanged is true, assigning audio.src already synchronously triggers prepareForLoad(),
-  // so calling audio.load() again would abort and restart the load unnecessarily.
   const needsReloadSameSrc = !srcChanged && (audio.ended || (targetOffset <= 0.08 && audio.currentTime > 0.05));
   if (isFastSameSentenceRepeat && !srcChanged && !needsReloadSameSrc && audio.readyState >= 2) {
-    playMasterAudioAtOffset(audio, targetOffset, attemptId, false);
+    playMasterAudioAtOffset(audio, targetOffset, attemptId, false, { kickAfterSpeechCancel: stoppedGapSpeech });
     startProgressLoop();
     return;
   }
 
-  playMasterAudioAtOffset(audio, targetOffset, attemptId, needsReloadSameSrc);
+  playMasterAudioAtOffset(audio, targetOffset, attemptId, needsReloadSameSrc, { kickAfterSpeechCancel: stoppedGapSpeech });
   startProgressLoop();
 }
 
@@ -1553,7 +1579,9 @@ export function setupWatchdogTimer() {
     // window so the watchdog does not falsely pause and reload the first clip mid-startup.
     const stallThresholdMs = activeWebAudioSource
       ? 1500
-      : (!hasEverAdvancedPlayback && liveCur <= 0.02 ? 2500 : 1200);
+      : (!hasEverAdvancedPlayback && liveCur <= 0.02
+        ? 2500
+        : (watchdogRetryCount === 1 ? 1800 : 1200));
     if (stalledMs > stallThresholdMs) {
       recoverStalledPlayback(playbackAttemptId, `stalled ${stalledMs}ms at ${liveCur.toFixed(1)}s`);
     }
@@ -1805,12 +1833,13 @@ export function actionShiftSpeed(steps) {
 // The speed in force has just changed from prevSpeed (another speed chosen, or the sentence moved to
 // another level): the clip that is playing takes the new speed from where it is
 function applySpeedChangeToLiveAudio(prevSpeed) {
-  const speed = effectiveSpeed();
   applySpeedToMasterAudio(document.getElementById('masterAudio'));
   if (activeWebAudioSource && activeWebAudioCtx) {
-    webAudioStartOffset += (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * prevSpeed;
-    webAudioStartTimestamp = activeWebAudioCtx.currentTime;
-    activeWebAudioSource.playbackRate.value = speed;
+    const item = state.currentPack?.items?.[state.currentIndex];
+    const curOffset = Math.max(0, webAudioStartOffset + (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * (webAudioSpeed || prevSpeed));
+    if (item && state.isPlaying && !state.isInGap) {
+      startWebAudioMainPlaybackFallback(item, curOffset, playbackAttemptId);
+    }
   }
   updateMediaSessionMetadata();
 }
