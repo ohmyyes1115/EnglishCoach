@@ -3,9 +3,12 @@
 
 import {
   SPEED_STEPS,
-  SENTENCE_LEVELS,
+  getSentenceLevels,
+  setSentenceLevelsConfig,
+  storedSentenceLevel,
   sentenceLevelOf,
   describeSentenceLevel,
+  adaptiveLevelsNeedZhSpeech,
   effectiveSpeed,
   effectiveRepeatTarget,
   effectiveZhSpeakMode,
@@ -426,8 +429,8 @@ let gapSpeechPrimeInfo = null; // { atMs, events } for diagnostic log
 let speechPrimePauseLogged = false;
 
 export function primeGapSpeech() {
-  // With "逐句自動調整" on, any sentence may be at a level that reads the Chinese
-  if (gapSpeechPrimed || (state.zhSpeakMode === 'off' && !state.adaptiveLevels)) return;
+  // With "逐句自動調整" on, prime only if at least one active level reads the Chinese aloud
+  if (gapSpeechPrimed || (state.zhSpeakMode === 'off' && !adaptiveLevelsNeedZhSpeech())) return;
   const synth = getSpeechSynth();
   if (!synth) return;
   try {
@@ -453,7 +456,7 @@ export function primeGapSpeech() {
 // itself when the app opens: outside a user action iOS ignores speak() and nothing is unlocked.
 // Not during playback: the priming would stall the clip that is playing.
 export function primeGapSpeechOnGesture() {
-  if (state.isPlaying || gapSpeechPrimed || (state.zhSpeakMode === 'off' && !state.adaptiveLevels)) return;
+  if (state.isPlaying || gapSpeechPrimed || (state.zhSpeakMode === 'off' && !adaptiveLevelsNeedZhSpeech())) return;
   // A speak() that iOS ignored would still be remembered as done, and the Chinese would stay silent
   try {
     if (navigator.userActivation && !navigator.userActivation.isActive) return;
@@ -1787,8 +1790,9 @@ export function actionCycleSpeed() {
   unlockiOSAudioAndSpeechSynchronously();
   if (adaptiveLevelsInUse()) {
     // Slower step by step like the speed key, then back to the fastest
+    const levels = getSentenceLevels();
     const level = sentenceLevelOf(state.currentPack.items[state.currentIndex]);
-    setCurrentSentenceLevel(level > 1 ? level - 1 : SENTENCE_LEVELS.length, '調速鍵');
+    setCurrentSentenceLevel(level > 1 ? level - 1 : levels.length, '調速鍵');
     return;
   }
   applySpeedIndex((state.speedIndex + 1) % SPEED_STEPS.length, '按調速鍵可循環切換');
@@ -1801,13 +1805,15 @@ const SPEEDS_SLOW_TO_FAST = [...SPEED_STEPS].sort((a, b) => a - b);
 // The speeds slow to fast and where the current one is: what the swipe on the speed button shows
 export function getMainSpeedLadder() {
   if (adaptiveLevelsInUse()) {
+    const levels = getSentenceLevels();
     return {
-      speeds: SENTENCE_LEVELS.map((cfg) => cfg.speed),
-      current: sentenceLevelOf(state.currentPack.items[state.currentIndex]) - 1
+      speeds: levels.map((cfg) => cfg.speed),
+      current: sentenceLevelOf(state.currentPack.items[state.currentIndex]) - 1,
+      levelMode: true
     };
   }
   const pos = SPEEDS_SLOW_TO_FAST.indexOf(SPEED_STEPS[state.speedIndex] || 1.0);
-  return { speeds: SPEEDS_SLOW_TO_FAST, current: pos < 0 ? SPEEDS_SLOW_TO_FAST.indexOf(1.0) : pos };
+  return { speeds: SPEEDS_SLOW_TO_FAST, current: pos < 0 ? SPEEDS_SLOW_TO_FAST.indexOf(1.0) : pos, levelMode: false };
 }
 
 // `steps` steps faster (> 0) or slower (< 0), applied at once. Stops at the fastest and the slowest
@@ -1944,11 +1950,12 @@ function setSentenceLevelAt(index, newLevel, source = '') {
   const pack = state.currentPack;
   const item = pack?.items?.[index];
   if (!item) return;
+  const levels = getSentenceLevels();
   const isCurrent = index === state.currentIndex;
   const who = isCurrent ? '這句' : `上一句 (#${formatIdx(index + 1)}) `;
   const oldLevel = sentenceLevelOf(item);
-  const level = Math.max(1, Math.min(SENTENCE_LEVELS.length, Math.round(Number(newLevel)) || oldLevel));
-  const top = SENTENCE_LEVELS.length;
+  const top = levels.length;
+  const level = Math.max(1, Math.min(top, Math.round(Number(newLevel)) || oldLevel));
   if (level === oldLevel) {
     playCueTone('denied');
     showGiantHud(
@@ -1971,7 +1978,7 @@ function setSentenceLevelAt(index, newLevel, source = '') {
   } else if (isCurrent) {
     // 4/5 at a level of 5 repeats is the last time at a level of 3: shown as 3/3, then the next sentence
     if (state.repeatTarget < 999) {
-      state.repeatCountCurrent = Math.min(state.repeatCountCurrent, SENTENCE_LEVELS[level - 1].repeat);
+      state.repeatCountCurrent = Math.min(state.repeatCountCurrent, levels[level - 1].repeat);
     }
     applySpeedChangeToLiveAudio(prevSpeed);
   }
@@ -2021,7 +2028,7 @@ export function actionShiftSentenceLevel(steps, target = null) {
     showLevelFeedbackOffHint();
     return;
   }
-  primeGapSpeech();
+  if (adaptiveLevelsNeedZhSpeech()) primeGapSpeech();
   let index = levelFeedbackTargetIndex(target);
   if (index < 0) index = levelFeedbackTargetIndex(resolveLevelFeedbackTarget());
   if (index < 0) return;
@@ -2041,7 +2048,7 @@ export function actionToggleAdaptiveLevels() {
   unlockiOSAudioAndSpeechSynchronously();
   const prevSpeed = effectiveSpeed();
   state.adaptiveLevels = !state.adaptiveLevels;
-  if (state.adaptiveLevels) primeGapSpeech();
+  if (adaptiveLevelsNeedZhSpeech()) primeGapSpeech();
   if (state.repeatTarget < 999) {
     state.repeatCountCurrent = Math.min(state.repeatCountCurrent, effectiveRepeatTarget());
   }
@@ -2060,6 +2067,34 @@ export function actionToggleAdaptiveLevels() {
   } else {
     showGiantHud('🎚️', '逐句自動調整：關', '恢復用畫面上選的語速、次數和唸中文', 'border-sky-400/90');
   }
+}
+
+// Synchronizes live audio, repeat counter, speech priming, and UI after the level table changed
+// (either edited in the Level Settings modal or restored from a library backup).
+export function refreshPlaybackForSentenceLevels(prevSpeed = effectiveSpeed()) {
+  if (adaptiveLevelsNeedZhSpeech()) primeGapSpeech();
+  if (state.repeatTarget < 999) {
+    state.repeatCountCurrent = Math.min(state.repeatCountCurrent, effectiveRepeatTarget());
+  }
+  applySpeedChangeToLiveAudio(prevSpeed);
+  playerCallbacks.onRenderMainStage();
+}
+
+export function applySentenceLevelsConfig(rawLevels, rawDefaultLevel, { notify = true } = {}) {
+  unlockiOSAudioAndSpeechSynchronously();
+  const prevSpeed = effectiveSpeed();
+  const cfg = setSentenceLevelsConfig(rawLevels, rawDefaultLevel);
+  refreshPlaybackForSentenceLevels(prevSpeed);
+  if (notify) {
+    showGiantHud(
+      '🎚️',
+      `等級設定已套用（共 ${cfg.levels.length} 級）`,
+      `新句子預設第 ${cfg.defaultLevel} 級｜${describeSentenceLevel(cfg.defaultLevel)}`,
+      'border-emerald-400/90',
+      2200
+    );
+  }
+  return cfg;
 }
 
 export function actionToggleInfiniteLoop() {
@@ -2370,7 +2405,9 @@ export async function mergeSentenceWithNext(index) {
     todoNote: joinText(first.todoNote || '', second.todoNote || '', '\n'),
     todoAt: Number(first.todoAt) || Number(second.todoAt) || 0,
     // The harder of the two levels; unrated when neither half was rated
-    level: (first.level || second.level) ? Math.min(sentenceLevelOf(first), sentenceLevelOf(second)) : 0,
+    level: (storedSentenceLevel(first.level) || storedSentenceLevel(second.level))
+      ? Math.min(sentenceLevelOf(first), sentenceLevelOf(second))
+      : 0,
     wordTimes: timesA && timesB
       ? { v: 1, words: [...timesA.words, ...timesB.words.map((w) => ({ w: w.w, s: w.s + joined.firstDurationSec, e: w.e + joined.firstDurationSec }))] }
       : null,

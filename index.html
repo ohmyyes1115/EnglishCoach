@@ -492,6 +492,7 @@
         <button type="button" data-repeat="2" class="repeat-btn px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-black transition">2次 (推薦)</button>
         <button type="button" data-repeat="3" class="repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">3次</button>
         <button type="button" data-repeat="5" class="repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">5次</button>
+        <span id="adaptiveRepeatCustomBadge" class="hidden px-2.5 py-1 rounded-lg bg-emerald-500/70 text-slate-950 font-black"></span>
         <button id="btnInfiniteToggle" type="button" data-repeat="999" class="repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">♾️ 無限單句</button>
       </div>
 
@@ -510,10 +511,11 @@
         <button type="button" data-zh-speak="every" class="zh-speak-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">每一遍</button>
       </div>
 
-      <!-- Each sentence keeps its own level (speed, repeats, Chinese reading); see SENTENCE_LEVELS in js/state-storage.js -->
+      <!-- Each sentence keeps its own level (speed, repeats, Chinese reading); configurable in modalLevelSettings -->
       <div class="flex items-center gap-1.5 flex-wrap">
         <span class="text-slate-400 font-bold mr-1">🎚️ 逐句自動調整：</span>
-        <button id="btnToggleAdaptive" type="button" aria-pressed="false" title="打開後，每一句用自己的等級播放（第 1 級 0.5x 念 5 次每遍唸中文 → 第 4 級原速念 2 次不唸中文），新句子從第 2 級開始。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）。不想對準句子卡片：在畫面任何地方（按鈕除外）快點兩下，聽到提示音後左右滑，第二下也可以不放手直接滑；或用一根手指按住 1.5 秒（下方大按鈕除外）再滑" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">關</button>
+        <button id="btnToggleAdaptive" type="button" aria-pressed="false" title="打開後，每一句用自己的等級播放。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）。點「等級設定」可自訂級數（2～6 級）、各級語速、播放次數、唸中文與新句子預設等級。" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition">關</button>
+        <button id="btnOpenLevelSettings" type="button" title="自訂等級數量（2～6 級）、各級語速、重複次數、唸中文與新句子預設等級" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold transition">⚙️ 等級設定</button>
         <span id="adaptiveLevelNote" class="text-[11px] text-slate-400">每句各自記住語速、次數和唸中文</span>
       </div>
 
@@ -783,6 +785,7 @@
             </div>
             <div class="space-y-1.5 text-xs text-slate-300">
               <label class="flex items-center gap-2"><input id="chkBackupKeymap" type="checkbox" checked class="accent-emerald-500" /> 一起備份按鍵設定</label>
+              <label class="flex items-center gap-2"><input id="chkBackupLevels" type="checkbox" checked class="accent-emerald-500" /> 一起備份逐句等級設定</label>
               <label class="flex items-center gap-2"><input id="chkBackupKeys" type="checkbox" checked class="accent-emerald-500" /> 一起備份 AI 金鑰（用密碼加密）</label>
               <div id="backupPasswordRow" class="pl-6 space-y-1">
                 <input id="inputBackupPassword" type="password" autocomplete="new-password" placeholder="設一組密碼（至少 6 個字）" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs" />
@@ -953,6 +956,61 @@
         <button id="btnDoneKeymap" type="button" class="px-4 py-1.5 rounded-xl bg-sky-500 text-slate-950 text-xs font-black">
           完成
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3B: SENTENCE LEVEL SETTINGS ("逐句自動調整") -->
+  <div id="modalLevelSettings" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+      <div class="p-3.5 sm:p-4 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0">
+          <h2 class="text-sm sm:text-base font-black text-white">🎚️ 逐句自動調整：等級設定</h2>
+          <p class="text-[11px] text-slate-400">可自訂 2～6 級的語速（由慢到快）、重複次數、唸中文方式，以及新句子的預設起始等級</p>
+        </div>
+        <button id="btnCloseLevelSettings" type="button" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center shrink-0">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+
+      <div class="p-3.5 sm:p-4 overflow-y-auto space-y-3 flex-1 text-xs">
+        <div id="levelSettingsOrderAlert" class="hidden p-2.5 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-amber-200 text-[11px] leading-relaxed flex flex-wrap items-center justify-between gap-2">
+          <span id="levelSettingsOrderAlertText" class="font-bold"></span>
+          <button id="btnSortLevelsInline" type="button" class="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black transition shrink-0">↕️ 依速度由慢到快排序</button>
+        </div>
+
+        <div id="levelSettingsList" class="space-y-2"></div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <button id="btnAddSentenceLevel" type="button" class="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-bold transition disabled:opacity-40 disabled:cursor-not-allowed">
+            ＋ 新增一級
+          </button>
+          <button id="btnSortSentenceLevels" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold transition">
+            ↕️ 依速度排序
+          </button>
+        </div>
+
+        <div id="levelSettingsClampNotice" class="hidden p-2.5 rounded-2xl bg-sky-500/15 border border-sky-400/40 text-sky-200 text-[11px] leading-relaxed"></div>
+
+        <div class="p-2.5 rounded-2xl bg-slate-950/70 border border-slate-800 text-[11px] text-slate-400 leading-relaxed space-y-1">
+          <div>• 第 1 級最慢（吃力）、最後一級最快（輕鬆）；不同等級允許相同語速（例如只改次數或唸中文）。</div>
+          <div>• 若縮減級數，原本高於上限的舊句子播放時會自動套用最高級，且原等級紀錄會保留不會被清除。</div>
+          <div>• 在「匯入 / 備份」備份全部教材時，這份等級設定也會一併備份與還原。</div>
+        </div>
+      </div>
+
+      <div class="p-3.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <button id="btnResetSentenceLevels" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition">
+          恢復預設（4 級）
+        </button>
+        <div class="flex items-center gap-2 ml-auto">
+          <button id="btnCancelLevelSettings" type="button" class="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition">
+            取消
+          </button>
+          <button id="btnSaveLevelSettings" type="button" class="px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black transition disabled:opacity-40 disabled:cursor-not-allowed">
+            💾 儲存套用
+          </button>
+        </div>
       </div>
     </div>
   </div>

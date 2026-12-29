@@ -59,6 +59,20 @@ import {
   countMasteredSentences,
   isReviewActive,
   masteredSentencePosition,
+  SENTENCE_LEVELS_MIN,
+  SENTENCE_LEVELS_MAX,
+  SENTENCE_LEVEL_REPEAT_MIN,
+  SENTENCE_LEVEL_REPEAT_MAX,
+  SENTENCE_LEVEL_SPEED_OPTIONS,
+  DEFAULT_SENTENCE_LEVELS,
+  DEFAULT_SENTENCE_LEVEL,
+  cloneDefaultSentenceLevels,
+  getSentenceLevels,
+  getDefaultSentenceLevel,
+  setSentenceLevelsConfig,
+  findSentenceLevelSpeedOrderIssue,
+  sortSentenceLevelsBySpeed,
+  countSentencesAboveLevel,
   sentenceLevelOf,
   describeSentenceLevel,
   effectiveSpeed,
@@ -143,7 +157,9 @@ import {
   actionSentenceEasier,
   actionSentenceHarder,
   runWithKeyPressLag,
-  actionToggleAdaptiveLevels
+  actionToggleAdaptiveLevels,
+  applySentenceLevelsConfig,
+  refreshPlaybackForSentenceLevels
 } from './player-engine.js';
 
 import {
@@ -326,6 +342,8 @@ function renderRepeatAndGapButtons() {
   const adaptive = Boolean(state.adaptiveLevels);
   const hasSentence = Boolean(state.currentPack?.items?.[state.currentIndex]);
   const levelRuled = adaptive && hasSentence ? ' opacity-50' : '';
+  const levels = getSentenceLevels();
+  const defaultLevel = getDefaultSentenceLevel();
   const adaptiveBtn = document.getElementById('btnToggleAdaptive');
   if (adaptiveBtn) {
     adaptiveBtn.textContent = adaptive ? '開' : '關';
@@ -333,18 +351,24 @@ function renderRepeatAndGapButtons() {
       ? 'px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-black transition shadow'
       : 'px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition';
     adaptiveBtn.setAttribute('aria-pressed', String(adaptive));
+    const firstDesc = describeSentenceLevel(1);
+    const lastDesc = describeSentenceLevel(levels.length);
+    adaptiveBtn.title = `打開後，每一句用自己的等級播放（第 1 級 ${firstDesc} → 第 ${levels.length} 級 ${lastDesc}），新句子從第 ${defaultLevel} 級開始。在句子卡片右滑＝這句輕鬆（升一級），左滑＝這句吃力（降一級）。不想對準句子卡片：在畫面任何地方（按鈕除外）快點兩下，聽到提示音後左右滑，第二下也可以不放手直接滑；或用一根手指按住 1.5 秒（下方大按鈕除外）再滑`;
   }
   const adaptiveNote = document.getElementById('adaptiveLevelNote');
   if (adaptiveNote) {
     const level = hasSentence ? sentenceLevelOf(state.currentPack.items[state.currentIndex]) : 0;
     adaptiveNote.textContent = !adaptive
-      ? '每句各自記住語速、次數和唸中文'
-      : `${level ? `這句第 ${level} 級（${describeSentenceLevel(level)}）｜` : ''}右滑＝輕鬆、左滑＝吃力：在句子卡片上滑，或任何地方快點兩下（第二下可以不放直接滑）、長按 ${LEVEL_HOLD_MS / 1000} 秒後滑`;
+      ? `共 ${levels.length} 級（預設第 ${defaultLevel} 級）・每句各自記住語速、次數和唸中文`
+      : `${level ? `這句第 ${level}/${levels.length} 級（${describeSentenceLevel(level)}）｜` : ''}右滑＝輕鬆、左滑＝吃力：在句子卡片上滑，或任何地方快點兩下（第二下可以不放直接滑）、長按 ${LEVEL_HOLD_MS / 1000} 秒後滑`;
   }
 
+  const effRepeat = effectiveRepeatTarget();
+  let matchedPresetRepeat = false;
   document.querySelectorAll('.repeat-btn').forEach((btn) => {
     const val = Number(btn.getAttribute('data-repeat'));
-    const isActive = val === (val === 999 ? state.repeatTarget : effectiveRepeatTarget());
+    const isActive = val === (val === 999 ? state.repeatTarget : effRepeat);
+    if (val !== 999 && isActive) matchedPresetRepeat = true;
     if (val === 999) {
       btn.textContent = isActive
         ? (levelRuled ? '♾️ 無限單句 (再按回等級次數)' : `♾️ 無限單句 (再按回 ${state.previousFiniteRepeatTarget}次)`)
@@ -358,6 +382,13 @@ function renderRepeatAndGapButtons() {
         : 'repeat-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold transition') + levelRuled;
     }
   });
+
+  const customRepeatBadge = document.getElementById('adaptiveRepeatCustomBadge');
+  if (customRepeatBadge) {
+    const showCustom = Boolean(adaptive && hasSentence && state.repeatTarget < 999 && !matchedPresetRepeat);
+    customRepeatBadge.classList.toggle('hidden', !showCustom);
+    if (showCustom) customRepeatBadge.textContent = `${effRepeat}次 (等級)`;
+  }
 
   document.querySelectorAll('.gap-btn').forEach((btn) => {
     const g = btn.getAttribute('data-gap');
@@ -621,9 +652,14 @@ function renderMainStage() {
   if (dotsEl) {
     dotsEl.innerHTML = '';
     const dotCount = isInf ? 3 : Math.min(5, repeatTarget);
+    const activeCount = isInf
+      ? dotCount
+      : (repeatTarget <= dotCount
+        ? state.repeatCountCurrent
+        : Math.max(1, Math.min(dotCount, Math.round((state.repeatCountCurrent / repeatTarget) * dotCount))));
     for (let i = 1; i <= dotCount; i++) {
       const d = document.createElement('span');
-      const active = isInf || i <= state.repeatCountCurrent;
+      const active = i <= activeCount;
       d.className = `w-2.5 h-2.5 rounded-full ${active ? 'bg-emerald-400' : 'bg-slate-700'}`;
       dotsEl.appendChild(d);
     }
@@ -932,23 +968,26 @@ function createLibraryRestoreSession() {
   };
 }
 
-// Applies the key bindings and AI keys of a library backup. Never throws: returns { text, problem }.
+// Applies the key bindings, sentence level settings and AI keys of a library backup. Never throws: returns { text, problem }.
 // A wrong or missing password leaves the settings alone; typing it and importing the same file again
 // restores them (the packs are skipped the second time).
 async function restoreSettingsFromLibraryBackup(settingsText) {
   if (!settingsText) return { text: '', problem: false };
   const what = describeSettingsBackup(settingsText);
-  if (!what) return { text: '⚠️ 備份裡的按鍵與金鑰設定讀不懂，已略過', problem: true };
+  if (!what) return { text: '⚠️ 備份裡的設定檔讀不懂，已略過', problem: true };
   try {
     const password = document.getElementById('inputRestorePassword')?.value || '';
+    const prevSpeed = effectiveSpeed();
     const done = await applySettingsBackup(settingsText, password);
     if (done.keymapRestored) refreshKeyHints();
+    if (done.levelsRestored) refreshPlaybackForSentenceLevels(prevSpeed);
     const parts = [];
     if (done.keymapRestored) parts.push('按鍵設定');
+    if (done.levelsRestored) parts.push(`逐句等級設定（${getSentenceLevels().length} 級）`);
     if (done.keysRestored.length) parts.push(`AI 金鑰 ${done.keysRestored.length} 把`);
     return { text: parts.length ? `🔑 已還原：${parts.join('、')}` : '', problem: false };
   } catch (err) {
-    return { text: `⚠️ 按鍵與 AI 金鑰沒有還原：${err?.message || err}\n輸入正確的密碼後，再匯入同一個備份檔一次即可（教材會自動略過）`, problem: true };
+    return { text: `⚠️ 設定與 AI 金鑰沒有還原：${err?.message || err}\n輸入正確的密碼後，再匯入同一個備份檔一次即可（教材會自動略過）`, problem: true };
   }
 }
 
@@ -988,6 +1027,7 @@ const DIAG_PANEL_LABELS = [
   ['modalSentenceList', '句子清單'],
   ['modalTodoList', '待辦清單'],
   ['modalKeymap', '按鍵設定'],
+  ['modalLevelSettings', '等級設定'],
   ['modalAiSettings', 'AI設定'],
   ['modalImport', '匯入工作台'],
   ['modalChangelog', '版本資訊'],
@@ -1032,8 +1072,9 @@ function describePlaybackSettingsSnapshot() {
   const zhMode = effectiveZhSpeakMode();
   const zhText = zhMode === 'every' ? '每一遍' : (zhMode === 'first' ? '第一遍' : '關');
   const gapText = state.gapMode === 'auto' ? '等長' : `${state.gapMode}秒`;
+  const levels = getSentenceLevels();
   const levelText = state.adaptiveLevels
-    ? `逐句自動調整：開${item ? `（本句第 ${sentenceLevelOf(item)} 級）` : ''}`
+    ? `逐句自動調整：開（共 ${levels.length} 級・預設第 ${getDefaultSentenceLevel()} 級${item ? `・本句第 ${sentenceLevelOf(item)} 級` : ''}）`
     : '逐句自動調整：關';
   const modeText = isHardOnlyActive() ? '只練難句' : (isReviewActive() ? '總複習' : '全部句子');
   const subText = state.subMode === 'both' ? '英+中' : (state.subMode === 'en' ? '僅英文' : '隱藏');
@@ -1409,6 +1450,11 @@ async function initApplication() {
     state.gapMode = prefs.gapMode || '1';
     state.zhSpeakMode = ['first', 'every'].includes(prefs.zhSpeakMode) ? prefs.zhSpeakMode : 'off';
     state.adaptiveLevels = Boolean(prefs.adaptiveLevels);
+    if (Array.isArray(prefs.sentenceLevels)) {
+      setSentenceLevelsConfig(prefs.sentenceLevels, prefs.defaultSentenceLevel, { persist: false });
+    } else {
+      setSentenceLevelsConfig(DEFAULT_SENTENCE_LEVELS, DEFAULT_SENTENCE_LEVEL, { persist: false });
+    }
     state.hardOnly = Boolean(prefs.hardOnly);
     state.reviewOnly = Boolean(prefs.reviewOnly) && !state.hardOnly;
     state.speedIndex = speedIndexFromPrefs(prefs);
@@ -1504,7 +1550,7 @@ function renderSpeedLadder(btn, ladder, dy, isFlick = false) {
     el.style.width = '10.5rem';
     document.body.appendChild(el);
   }
-  const { speeds, current } = ladder;
+  const { speeds, current, levelMode = false } = ladder;
   const maxIdx = speeds.length - 1;
   const rawSteps = speedStepsForGesture(dy, isFlick);
   const target = Math.max(0, Math.min(maxIdx, current + rawSteps));
@@ -1533,11 +1579,14 @@ function renderSpeedLadder(btn, ladder, dy, isFlick = false) {
     const fill = i === nextIdx && nextIdx !== target
       ? `<span class="absolute inset-y-0 left-0 bg-amber-400/35" style="width:${Math.round(progress * 100)}%"></span>`
       : '';
+    const levelMark = levelMode
+      ? `<span class="absolute inset-y-0 left-2 flex items-center text-[10px] font-bold opacity-75">L${i + 1}</span>`
+      : '';
     // "目前" sits at the right edge on its own, so the speed itself stays put in the middle
     const nowMark = isCurrent && !isTarget
       ? '<span class="absolute inset-y-0 right-2 flex items-center text-[10px] font-bold">目前</span>'
       : '';
-    rows.push(`<div class="relative overflow-hidden rounded-lg border-2 px-3 py-1 text-sm font-black font-mono text-center ${cls}">${fill}<span class="relative">${speeds[i].toFixed(2)}x</span>${nowMark}</div>`);
+    rows.push(`<div class="relative overflow-hidden rounded-lg border-2 px-3 py-1 text-sm font-black font-mono text-center ${cls}">${fill}${levelMark}<span class="relative">${speeds[i].toFixed(2)}x</span>${nowMark}</div>`);
   }
   const hint = target === current
     ? (rawSteps === 0 ? '上滑加速・下滑減速' : (dir > 0 ? '已經是最快' : '已經是最慢'))
@@ -2502,6 +2551,7 @@ function bindAllEvents() {
       return;
     }
     const includeKeymap = Boolean(document.getElementById('chkBackupKeymap')?.checked);
+    const includeLevels = Boolean(document.getElementById('chkBackupLevels')?.checked);
     const includeKeys = Boolean(document.getElementById('chkBackupKeys')?.checked);
     const backupPassword = document.getElementById('inputBackupPassword')?.value || '';
     const hasAnyKey = [state.aiConfig?.geminiKey, state.aiConfig?.groqKey, state.aiConfig?.openaiKey].some(Boolean);
@@ -2515,8 +2565,8 @@ function bindAllEvents() {
     if (btnExportAllPacks) btnExportAllPacks.disabled = true;
     setLibraryBackupStatus(`正在打包 ${own.length} 份教材，一次處理一份…（請不要關閉畫面）`);
     try {
-      const settings = (includeKeymap || (includeKeys && hasAnyKey))
-        ? await buildSettingsBackup({ includeKeymap, includeKeys, password: backupPassword })
+      const settings = (includeKeymap || includeLevels || (includeKeys && hasAnyKey))
+        ? await buildSettingsBackup({ includeKeymap, includeLevels, includeKeys, password: backupPassword })
         : null;
       // The pack being practised saves its position only on certain actions; take the live one
       const progressMap = { ...state.packProgressMap };
@@ -2530,7 +2580,7 @@ function bindAllEvents() {
         window.logDiag('WARN', `備份全部教材時有 ${built.skippedAudioCount} 句的音檔格式無法寫入 ZIP，已略過音檔（文字仍保留）`);
       }
       const summary = `${built.packCount} 份教材、共 ${built.itemCount} 句，${formatBytes(built.sizeBytes)}`
-        + (settings ? `\n另含：${[settings.hasKeymap ? '按鍵設定' : '', settings.hasKeys ? 'AI 金鑰（已加密）' : ''].filter(Boolean).join('、')}` : '')
+        + (settings ? `\n另含：${[settings.hasKeymap ? '按鍵設定' : '', settings.hasLevels ? '逐句等級設定' : '', settings.hasKeys ? 'AI 金鑰（已加密）' : ''].filter(Boolean).join('、')}` : '')
         + (includeKeys && !hasAnyKey ? '\n（這台裝置沒有填 AI 金鑰，所以沒有金鑰可備份）' : '')
         + (built.skippedAudioCount > 0 ? `\n⚠️ 有 ${built.skippedAudioCount} 句的音檔無法寫入，只備份了文字` : '');
       const outcome = await deliverBackup(
@@ -3759,6 +3809,272 @@ function bindAllEvents() {
     focusBtKeyCatcher();
   });
 
+  // Modal: Sentence Level Settings ("逐句自動調整：等級設定")
+  const modalLevelSettings = document.getElementById('modalLevelSettings');
+  let draftLevels = [];
+  let draftDefaultLevel = DEFAULT_SENTENCE_LEVEL;
+
+  const speedOptionsIncluding = (currentSpeed) => {
+    const opts = [...SENTENCE_LEVEL_SPEED_OPTIONS];
+    const sp = Number(currentSpeed);
+    if (Number.isFinite(sp) && !opts.some((v) => Math.abs(v - sp) < 0.001)) {
+      opts.push(Math.round(sp * 100) / 100);
+      opts.sort((a, b) => a - b);
+    }
+    return opts;
+  };
+
+  const pickNextAddedLevel = () => {
+    const last = draftLevels[draftLevels.length - 1] || { speed: 1.0, repeat: 2, zh: 'off' };
+    const preferred = Math.round(Math.min(1.5, last.speed + 0.15) * 100) / 100;
+    const nextSpeed = SENTENCE_LEVEL_SPEED_OPTIONS.find((v) => v >= preferred - 0.001)
+      || SENTENCE_LEVEL_SPEED_OPTIONS.find((v) => v > last.speed + 0.001)
+      || last.speed;
+    return {
+      speed: nextSpeed,
+      repeat: Math.max(SENTENCE_LEVEL_REPEAT_MIN, Math.min(last.repeat, 2)),
+      zh: 'off'
+    };
+  };
+
+  const renderLevelSettingsModal = () => {
+    const listEl = document.getElementById('levelSettingsList');
+    const orderAlert = document.getElementById('levelSettingsOrderAlert');
+    const orderAlertText = document.getElementById('levelSettingsOrderAlertText');
+    const clampNotice = document.getElementById('levelSettingsClampNotice');
+    const addBtn = document.getElementById('btnAddSentenceLevel');
+    const sortBtn = document.getElementById('btnSortSentenceLevels');
+    const saveBtn = document.getElementById('btnSaveLevelSettings');
+    if (!listEl) return;
+
+    const orderIssue = findSentenceLevelSpeedOrderIssue(draftLevels);
+    if (orderAlert && orderAlertText) {
+      if (orderIssue) {
+        orderAlertText.textContent = `⚠️ 語速需由慢到快：第 ${orderIssue.index + 1} 級 (${orderIssue.speed.toFixed(2)}x) 比第 ${orderIssue.nextIndex + 1} 級 (${orderIssue.nextSpeed.toFixed(2)}x) 快。請調整語速或按右側排序。`;
+        orderAlert.classList.remove('hidden');
+      } else {
+        orderAlert.classList.add('hidden');
+      }
+    }
+
+    const canDelete = draftLevels.length > SENTENCE_LEVELS_MIN;
+    const zhLabels = { off: '不唸中文', first: '第一遍唸中文', every: '每遍唸中文' };
+
+    listEl.innerHTML = '';
+    draftLevels.forEach((cfg, idx) => {
+      const levelNum = idx + 1;
+      const isDefault = levelNum === draftDefaultLevel;
+      const isReversed = Boolean(
+        (idx > 0 && draftLevels[idx - 1].speed > cfg.speed)
+        || (idx < draftLevels.length - 1 && cfg.speed > draftLevels[idx + 1].speed)
+      );
+      const roleHint = idx === 0
+        ? '最吃力'
+        : (idx === draftLevels.length - 1 ? '最輕鬆' : '');
+
+      const card = document.createElement('div');
+      card.className = `p-2.5 sm:p-3 rounded-2xl bg-slate-950/90 border ${isReversed ? 'border-amber-400/70' : (isDefault ? 'border-emerald-500/50' : 'border-slate-800')} space-y-2`;
+
+      const topRow = document.createElement('div');
+      topRow.className = 'flex flex-wrap items-center justify-between gap-2';
+
+      const leftGroup = document.createElement('div');
+      leftGroup.className = 'flex items-center gap-2 flex-wrap';
+
+      const badge = document.createElement('span');
+      badge.className = 'px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 font-black text-white';
+      badge.textContent = `第 ${levelNum} 級${roleHint ? `・${roleHint}` : ''}`;
+      leftGroup.appendChild(badge);
+
+      const defLabel = document.createElement('label');
+      defLabel.className = `inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg cursor-pointer transition ${isDefault ? 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-black' : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 font-bold'}`;
+      const defRadio = document.createElement('input');
+      defRadio.type = 'radio';
+      defRadio.name = 'defaultSentenceLevel';
+      defRadio.value = String(levelNum);
+      defRadio.checked = isDefault;
+      defRadio.className = 'accent-emerald-400';
+      defRadio.addEventListener('change', () => {
+        draftDefaultLevel = levelNum;
+        renderLevelSettingsModal();
+      });
+      const defText = document.createElement('span');
+      defText.textContent = '新句預設';
+      defLabel.appendChild(defRadio);
+      defLabel.appendChild(defText);
+      leftGroup.appendChild(defLabel);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.disabled = !canDelete;
+      delBtn.title = canDelete ? `刪除第 ${levelNum} 級` : `至少需保留 ${SENTENCE_LEVELS_MIN} 級`;
+      delBtn.className = 'px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-rose-500/25 border border-slate-700 hover:border-rose-400/50 text-slate-400 hover:text-rose-200 text-[11px] font-bold transition disabled:opacity-30 disabled:cursor-not-allowed';
+      delBtn.textContent = '刪除';
+      delBtn.addEventListener('click', () => {
+        if (draftLevels.length <= SENTENCE_LEVELS_MIN) return;
+        draftLevels.splice(idx, 1);
+        if (draftDefaultLevel > levelNum) draftDefaultLevel -= 1;
+        else if (draftDefaultLevel > draftLevels.length) draftDefaultLevel = draftLevels.length;
+        renderLevelSettingsModal();
+      });
+
+      topRow.appendChild(leftGroup);
+      topRow.appendChild(delBtn);
+      card.appendChild(topRow);
+
+      const controls = document.createElement('div');
+      controls.className = 'grid grid-cols-3 gap-2';
+
+      const speedWrap = document.createElement('label');
+      speedWrap.className = 'flex flex-col gap-1';
+      const speedCap = document.createElement('span');
+      speedCap.className = 'text-[10px] font-bold text-slate-400';
+      speedCap.textContent = '播放速度';
+      const speedSel = document.createElement('select');
+      speedSel.setAttribute('data-level-field', 'speed');
+      speedSel.setAttribute('data-level-index', String(idx));
+      speedSel.className = `w-full bg-slate-900 border ${isReversed ? 'border-amber-400 text-amber-200' : 'border-slate-700 text-amber-300'} rounded-xl px-2 py-1.5 text-xs font-mono font-bold`;
+      speedOptionsIncluding(cfg.speed).forEach((sp) => {
+        const opt = document.createElement('option');
+        opt.value = String(sp);
+        opt.textContent = `${sp.toFixed(2)}x${sp === 1 ? ' (原速)' : ''}`;
+        if (Math.abs(sp - cfg.speed) < 0.001) opt.selected = true;
+        speedSel.appendChild(opt);
+      });
+      speedSel.addEventListener('change', () => {
+        cfg.speed = Math.round(Number(speedSel.value) * 100) / 100;
+        renderLevelSettingsModal();
+      });
+      speedWrap.appendChild(speedCap);
+      speedWrap.appendChild(speedSel);
+
+      const repWrap = document.createElement('label');
+      repWrap.className = 'flex flex-col gap-1';
+      const repCap = document.createElement('span');
+      repCap.className = 'text-[10px] font-bold text-slate-400';
+      repCap.textContent = '播放次數';
+      const repSel = document.createElement('select');
+      repSel.setAttribute('data-level-field', 'repeat');
+      repSel.setAttribute('data-level-index', String(idx));
+      repSel.className = 'w-full bg-slate-900 border border-slate-700 rounded-xl px-2 py-1.5 text-xs font-bold text-emerald-300';
+      for (let r = SENTENCE_LEVEL_REPEAT_MIN; r <= SENTENCE_LEVEL_REPEAT_MAX; r++) {
+        const opt = document.createElement('option');
+        opt.value = String(r);
+        opt.textContent = `${r} 次`;
+        if (r === cfg.repeat) opt.selected = true;
+        repSel.appendChild(opt);
+      }
+      repSel.addEventListener('change', () => {
+        cfg.repeat = Number(repSel.value);
+      });
+      repWrap.appendChild(repCap);
+      repWrap.appendChild(repSel);
+
+      const zhWrap = document.createElement('label');
+      zhWrap.className = 'flex flex-col gap-1';
+      const zhCap = document.createElement('span');
+      zhCap.className = 'text-[10px] font-bold text-slate-400';
+      zhCap.textContent = '留白後唸中文';
+      const zhSel = document.createElement('select');
+      zhSel.setAttribute('data-level-field', 'zh');
+      zhSel.setAttribute('data-level-index', String(idx));
+      zhSel.className = 'w-full bg-slate-900 border border-slate-700 rounded-xl px-2 py-1.5 text-xs font-bold text-violet-300';
+      Object.entries(zhLabels).forEach(([val, label]) => {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = label;
+        if (val === cfg.zh) opt.selected = true;
+        zhSel.appendChild(opt);
+      });
+      zhSel.addEventListener('change', () => {
+        cfg.zh = zhSel.value;
+      });
+      zhWrap.appendChild(zhCap);
+      zhWrap.appendChild(zhSel);
+
+      controls.appendChild(speedWrap);
+      controls.appendChild(repWrap);
+      controls.appendChild(zhWrap);
+      card.appendChild(controls);
+
+      listEl.appendChild(card);
+    });
+
+    if (addBtn) {
+      const atMax = draftLevels.length >= SENTENCE_LEVELS_MAX;
+      addBtn.disabled = atMax;
+      addBtn.textContent = atMax
+        ? `已達上限（${SENTENCE_LEVELS_MAX} 級）`
+        : `＋ 新增一級（目前 ${draftLevels.length} / ${SENTENCE_LEVELS_MAX} 級）`;
+    }
+    if (sortBtn) {
+      sortBtn.className = orderIssue
+        ? 'px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 border border-amber-200 text-slate-950 font-black transition'
+        : 'px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold transition';
+    }
+    if (saveBtn) {
+      saveBtn.disabled = Boolean(orderIssue);
+      saveBtn.title = orderIssue ? '請先讓語速由慢到快排列再儲存' : '';
+    }
+    if (clampNotice) {
+      const aboveCount = countSentencesAboveLevel(draftLevels.length);
+      if (aboveCount > 0) {
+        clampNotice.textContent = `ℹ️ 目前教材庫有 ${aboveCount} 句原本標在第 ${draftLevels.length + 1} 級以上；套用後播放時會自動套用最高級（第 ${draftLevels.length} 級），原有紀錄會保留不會遺失。`;
+        clampNotice.classList.remove('hidden');
+      } else {
+        clampNotice.classList.add('hidden');
+      }
+    }
+  };
+
+  const openLevelSettingsModal = () => {
+    draftLevels = getSentenceLevels().map((cfg) => ({ ...cfg }));
+    draftDefaultLevel = getDefaultSentenceLevel();
+    renderLevelSettingsModal();
+    modalLevelSettings?.classList.remove('hidden');
+  };
+
+  const closeLevelSettingsModal = () => {
+    modalLevelSettings?.classList.add('hidden');
+    focusBtKeyCatcher();
+  };
+
+  const sortDraftLevels = () => {
+    const sorted = sortSentenceLevelsBySpeed(draftLevels, draftDefaultLevel);
+    draftLevels = sorted.levels;
+    draftDefaultLevel = sorted.defaultLevel;
+    renderLevelSettingsModal();
+  };
+
+  safeOn('btnOpenLevelSettings', 'click', openLevelSettingsModal);
+  safeOn('btnCloseLevelSettings', 'click', closeLevelSettingsModal);
+  safeOn('btnCancelLevelSettings', 'click', closeLevelSettingsModal);
+  modalLevelSettings?.addEventListener('click', (e) => {
+    if (e.target === modalLevelSettings) closeLevelSettingsModal();
+  });
+  safeOn('btnAddSentenceLevel', 'click', () => {
+    if (draftLevels.length >= SENTENCE_LEVELS_MAX) return;
+    draftLevels.push(pickNextAddedLevel());
+    renderLevelSettingsModal();
+  });
+  safeOn('btnSortSentenceLevels', 'click', sortDraftLevels);
+  safeOn('btnSortLevelsInline', 'click', sortDraftLevels);
+  safeOn('btnResetSentenceLevels', 'click', () => {
+    draftLevels = cloneDefaultSentenceLevels();
+    draftDefaultLevel = DEFAULT_SENTENCE_LEVEL;
+    renderLevelSettingsModal();
+  });
+  safeOn('btnSaveLevelSettings', 'click', () => {
+    if (findSentenceLevelSpeedOrderIssue(draftLevels)) return;
+    applySentenceLevelsConfig(draftLevels, draftDefaultLevel);
+    closeLevelSettingsModal();
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modalLevelSettings && !modalLevelSettings.classList.contains('hidden')) {
+      closeLevelSettingsModal();
+    }
+  });
+
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
   const keyActionHandlers = {
     prev: actionPrevSentence,
@@ -4244,7 +4560,7 @@ function bindAllEvents() {
   // Keep Bluetooth HID focus on #btKeyCatcher after any button tap on iOS PWA (e.g. 難句, 待辦, 複製,
   // 字幕, 重複次數, closing a modal…) instead of maintaining a fragile allowlist of button IDs.
   // Modals containing real form inputs are excluded while open so taps there never steal focus.
-  const INPUT_MODAL_IDS = ['modalImport', 'modalAiSettings', 'modalGptLive', 'modalTodoList', 'modalPackTranslate'];
+  const INPUT_MODAL_IDS = ['modalImport', 'modalAiSettings', 'modalGptLive', 'modalTodoList', 'modalPackTranslate', 'modalLevelSettings'];
   const isAnyInputModalOpen = () =>
     INPUT_MODAL_IDS.some((id) => {
       const el = document.getElementById(id);

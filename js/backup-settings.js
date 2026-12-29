@@ -1,5 +1,5 @@
-// Layer 1: key bindings and AI keys inside a library backup.
-// The key bindings are stored as they are. The AI keys are encrypted with a password the user types
+// Layer 1: key bindings, sentence level settings and AI keys inside a library backup.
+// The key bindings and sentence level settings are stored as they are. The AI keys are encrypted with a password the user types
 // (PBKDF2 -> AES-GCM through WebCrypto), so a backup file that gets passed around cannot be used to
 // spend the user's money. The password itself is never stored anywhere.
 
@@ -10,7 +10,12 @@ import {
   loadKeymapSync,
   saveKeymapSync,
   safeStorage,
-  KEYMAP_LS_KEY
+  KEYMAP_LS_KEY,
+  SENTENCE_LEVELS_MIN,
+  getSentenceLevels,
+  getDefaultSentenceLevel,
+  sanitizeSentenceLevelItem,
+  setSentenceLevelsConfig
 } from './state-storage.js';
 
 export const SETTINGS_BACKUP_FILE_NAME = 'settings.json';
@@ -59,14 +64,20 @@ async function decryptJson(box, password) {
   }
 }
 
-// What goes into the backup. Returns { text, hasKeymap, hasKeys } where text is the settings file's content.
-export async function buildSettingsBackup({ includeKeymap, includeKeys, password }) {
-  const out = { format: SETTINGS_FORMAT, formatVersion: SETTINGS_FORMAT_VERSION, keymap: null, keys: null };
+// What goes into the backup. Returns { text, hasKeymap, hasLevels, hasKeys } where text is the settings file's content.
+export async function buildSettingsBackup({ includeKeymap, includeLevels = false, includeKeys, password }) {
+  const out = { format: SETTINGS_FORMAT, formatVersion: SETTINGS_FORMAT_VERSION, keymap: null, sentenceLevels: null, keys: null };
   if (includeKeymap) {
     out.keymap = {};
     Object.entries(state.keymap || {}).forEach(([action, info]) => {
       out.keymap[action] = { codes: Array.isArray(info?.codes) ? [...info.codes] : [] };
     });
+  }
+  if (includeLevels) {
+    out.sentenceLevels = {
+      levels: getSentenceLevels().map((cfg) => ({ speed: cfg.speed, repeat: cfg.repeat, zh: cfg.zh })),
+      defaultLevel: getDefaultSentenceLevel()
+    };
   }
   let hasKeys = false;
   if (includeKeys) {
@@ -81,15 +92,19 @@ export async function buildSettingsBackup({ includeKeymap, includeKeys, password
       out.keys = await encryptJson(keys, password);
     }
   }
-  return { text: JSON.stringify(out), hasKeymap: Boolean(includeKeymap), hasKeys };
+  return { text: JSON.stringify(out), hasKeymap: Boolean(includeKeymap), hasLevels: Boolean(includeLevels), hasKeys };
 }
 
-// What a settings file holds, without needing the password: { hasKeymap, hasKeys } or null when unreadable
+// What a settings file holds, without needing the password: { hasKeymap, hasLevels, hasKeys } or null when unreadable
 export function describeSettingsBackup(text) {
   try {
     const p = JSON.parse(text);
     if (p?.format !== SETTINGS_FORMAT) return null;
-    return { hasKeymap: Boolean(p.keymap), hasKeys: Boolean(p.keys) };
+    return {
+      hasKeymap: Boolean(p.keymap),
+      hasLevels: Boolean(p.sentenceLevels && Array.isArray(p.sentenceLevels.levels)),
+      hasKeys: Boolean(p.keys)
+    };
   } catch (e) {
     return null;
   }
@@ -97,9 +112,10 @@ export function describeSettingsBackup(text) {
 
 // Puts the backup's settings on this device.
 //  - key bindings replace the current ones;
+//  - sentence level settings replace the current ones when valid;
 //  - AI keys only fill in or replace the keys the backup has; a key the backup lacks stays as it is.
-// Returns { keymapRestored, keysRestored: [field names] }. Throws with a readable reason; a wrong password
-// leaves everything, key bindings included, untouched.
+// Returns { keymapRestored, levelsRestored, keysRestored: [field names] }. Throws with a readable reason; a wrong password
+// leaves everything, key bindings and sentence levels included, untouched.
 export async function applySettingsBackup(text, password) {
   const p = JSON.parse(text);
   if (p?.format !== SETTINGS_FORMAT) throw new Error('備份裡的設定檔格式不認得');
@@ -109,12 +125,19 @@ export async function applySettingsBackup(text, password) {
     if (!String(password || '')) throw new Error('這個備份帶有 AI 金鑰，需要輸入備份時設的密碼');
     keys = await decryptJson(p.keys, password);
   }
-  const result = { keymapRestored: false, keysRestored: [] };
+  const result = { keymapRestored: false, levelsRestored: false, keysRestored: [] };
   if (p.keymap && typeof p.keymap === 'object') {
     // Written in the stored shape, then read back through the normal loader so it is sanitized the same way
     try { safeStorage.setItem(KEYMAP_LS_KEY, JSON.stringify(p.keymap)); } catch (e) {}
     saveKeymapSync(loadKeymapSync());
     result.keymapRestored = true;
+  }
+  if (p.sentenceLevels && typeof p.sentenceLevels === 'object' && Array.isArray(p.sentenceLevels.levels)) {
+    const validCount = p.sentenceLevels.levels.map(sanitizeSentenceLevelItem).filter(Boolean).length;
+    if (validCount >= SENTENCE_LEVELS_MIN) {
+      setSentenceLevelsConfig(p.sentenceLevels.levels, p.sentenceLevels.defaultLevel);
+      result.levelsRestored = true;
+    }
   }
   if (keys) {
     const cfg = { ...loadAiConfigSync() };

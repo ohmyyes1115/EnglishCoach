@@ -177,6 +177,31 @@ export function cloneDefaultKeymap() {
   return JSON.parse(JSON.stringify(DEFAULT_KEYMAP));
 }
 
+// Configurable bounds and defaults for "逐句自動調整" (see SENTENCE LEVELS section below)
+export const SENTENCE_LEVELS_MIN = 2;
+export const SENTENCE_LEVELS_MAX = 6;
+export const SENTENCE_LEVEL_SPEED_MIN = 0.3;
+export const SENTENCE_LEVEL_SPEED_MAX = 1.5;
+export const SENTENCE_LEVEL_REPEAT_MIN = 1;
+export const SENTENCE_LEVEL_REPEAT_MAX = 10;
+export const SENTENCE_LEVEL_ZH_MODES = ['off', 'first', 'every'];
+export const SENTENCE_LEVEL_SPEED_OPTIONS = [
+  0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95,
+  1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5
+];
+export const DEFAULT_SENTENCE_LEVELS = [
+  { speed: 0.5, repeat: 5, zh: 'every' },
+  { speed: 0.75, repeat: 5, zh: 'first' },
+  { speed: 0.85, repeat: 3, zh: 'off' },
+  { speed: 1.0, repeat: 2, zh: 'off' }
+];
+export const SENTENCE_LEVELS = DEFAULT_SENTENCE_LEVELS;
+export const DEFAULT_SENTENCE_LEVEL = 2;
+
+export function cloneDefaultSentenceLevels() {
+  return DEFAULT_SENTENCE_LEVELS.map((cfg) => ({ ...cfg }));
+}
+
 export const state = {
   packs: [],
   currentPack: null,
@@ -189,8 +214,11 @@ export const state = {
   // 'off' | 'first' (first repetition of each sentence) | 'every'
   zhSpeakMode: 'off',
   // "逐句自動調整": speed, repeats and the Chinese reading come from each sentence's own level
-  // (item.level, see SENTENCE_LEVELS) instead of the settings chosen on screen
+  // (item.level, see SENTENCE LEVELS) instead of the settings chosen on screen
   adaptiveLevels: false,
+  // User-customizable level ladder (2..6 levels, slow to fast) and starting level for unrated sentences
+  sentenceLevels: cloneDefaultSentenceLevels(),
+  defaultSentenceLevel: DEFAULT_SENTENCE_LEVEL,
   // Practise only the sentences marked as hard (item.hard). Takes effect while the pack has at least one.
   hardOnly: false,
   // Review: play only the sentences marked as mastered (item.mastered), with the same condition.
@@ -580,31 +608,116 @@ export function sanitizePackForIndexedDB(pack) {
 // ==========================================
 // SENTENCE LEVELS ("逐句自動調整")
 // ==========================================
-// Every sentence has its own level, 1 (hardest for the listener) to 4 (easiest), kept in item.level.
+// Every sentence has its own level, 1 (hardest for the listener) to N (easiest, 2..6), kept in item.level.
 // While state.adaptiveLevels is on, the level decides how the sentence is played: speed, number of
 // repeats, and whether the Chinese is read aloud after the gap. The listener moves a sentence one level
 // up ("這句輕鬆") or down ("這句吃力") while it plays; a sentence nobody has rated is at the default level.
-export const SENTENCE_LEVELS = [
-  { speed: 0.5, repeat: 5, zh: 'every' },
-  { speed: 0.75, repeat: 5, zh: 'first' },
-  { speed: 0.85, repeat: 3, zh: 'off' },
-  { speed: 1.0, repeat: 2, zh: 'off' }
-];
-export const DEFAULT_SENTENCE_LEVEL = 2;
+// The level table itself (count, speed, repeat, Chinese reading, default level) is user-configurable.
+export function sanitizeSentenceLevelItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const sp = Number(raw.speed);
+  if (!Number.isFinite(sp) || sp <= 0) return null;
+  const speed = Math.round(Math.max(SENTENCE_LEVEL_SPEED_MIN, Math.min(SENTENCE_LEVEL_SPEED_MAX, sp)) * 100) / 100;
+  const rp = Math.round(Number(raw.repeat));
+  if (!Number.isFinite(rp)) return null;
+  const repeat = Math.max(SENTENCE_LEVEL_REPEAT_MIN, Math.min(SENTENCE_LEVEL_REPEAT_MAX, rp));
+  const zh = SENTENCE_LEVEL_ZH_MODES.includes(raw.zh) ? raw.zh : 'off';
+  return { speed, repeat, zh };
+}
 
-// The level as it is stored: 1..SENTENCE_LEVELS.length, or 0 for a sentence that was never rated
+// Non-decreasing speed invariant: equal speeds are allowed (e.g. differing in repeats/Chinese),
+// strictly slower speed at an easier level is flagged so swipe/speed-ladder direction stays intuitive.
+export function findSentenceLevelSpeedOrderIssue(levels) {
+  if (!Array.isArray(levels)) return null;
+  for (let i = 0; i < levels.length - 1; i++) {
+    if (levels[i].speed > levels[i + 1].speed) {
+      return { index: i, nextIndex: i + 1, speed: levels[i].speed, nextSpeed: levels[i + 1].speed };
+    }
+  }
+  return null;
+}
+
+export function sortSentenceLevelsBySpeed(levels, defaultLevel = DEFAULT_SENTENCE_LEVEL) {
+  const safeList = Array.isArray(levels) ? levels : [];
+  const defIdx = Math.max(0, Math.min(safeList.length - 1, (Math.round(Number(defaultLevel)) || DEFAULT_SENTENCE_LEVEL) - 1));
+  const tagged = safeList.map((cfg, origIdx) => ({ item: { ...cfg }, origIdx }));
+  tagged.sort((a, b) => (a.item.speed - b.item.speed) || (a.origIdx - b.origIdx));
+  const newDefIdx = tagged.findIndex((entry) => entry.origIdx === defIdx);
+  return {
+    levels: tagged.map((entry) => entry.item),
+    defaultLevel: newDefIdx >= 0 ? newDefIdx + 1 : 1
+  };
+}
+
+export function sanitizeSentenceLevelsConfig(rawLevels, rawDefaultLevel = DEFAULT_SENTENCE_LEVEL) {
+  const cleaned = Array.isArray(rawLevels)
+    ? rawLevels.map(sanitizeSentenceLevelItem).filter(Boolean).slice(0, SENTENCE_LEVELS_MAX)
+    : [];
+  if (cleaned.length < SENTENCE_LEVELS_MIN) {
+    return { levels: cloneDefaultSentenceLevels(), defaultLevel: DEFAULT_SENTENCE_LEVEL };
+  }
+  const rawDef = Math.round(Number(rawDefaultLevel));
+  const def = Number.isFinite(rawDef) && rawDef >= 1
+    ? Math.min(rawDef, cleaned.length)
+    : Math.min(DEFAULT_SENTENCE_LEVEL, cleaned.length);
+  if (findSentenceLevelSpeedOrderIssue(cleaned)) {
+    return sortSentenceLevelsBySpeed(cleaned, def);
+  }
+  return { levels: cleaned, defaultLevel: def };
+}
+
+export function getSentenceLevels() {
+  return Array.isArray(state.sentenceLevels) && state.sentenceLevels.length >= SENTENCE_LEVELS_MIN
+    ? state.sentenceLevels
+    : DEFAULT_SENTENCE_LEVELS;
+}
+
+export function getDefaultSentenceLevel() {
+  const levels = getSentenceLevels();
+  const n = Math.round(Number(state.defaultSentenceLevel));
+  return Number.isFinite(n) && n >= 1
+    ? Math.min(n, levels.length)
+    : Math.min(DEFAULT_SENTENCE_LEVEL, levels.length);
+}
+
+export function setSentenceLevelsConfig(rawLevels, rawDefaultLevel = DEFAULT_SENTENCE_LEVEL, { persist = true } = {}) {
+  const cfg = sanitizeSentenceLevelsConfig(rawLevels, rawDefaultLevel);
+  state.sentenceLevels = cfg.levels;
+  state.defaultSentenceLevel = cfg.defaultLevel;
+  if (persist) savePrefsSync();
+  return cfg;
+}
+
+// The level as it is stored in IndexedDB and backups: 1..SENTENCE_LEVELS_MAX, or 0 for unrated.
+// Keeping up to SENTENCE_LEVELS_MAX (instead of truncating to the current active count) ensures that
+// shrinking the level table never wipes higher ratings; runtime reads clamp cleanly to the top active level.
 export function storedSentenceLevel(raw) {
   const n = Math.round(Number(raw));
-  return n >= 1 && n <= SENTENCE_LEVELS.length ? n : 0;
+  return Number.isFinite(n) && n >= 1 && n <= SENTENCE_LEVELS_MAX ? n : 0;
 }
 
 export function sentenceLevelOf(item) {
-  return storedSentenceLevel(item?.level) || DEFAULT_SENTENCE_LEVEL;
+  const levels = getSentenceLevels();
+  const stored = storedSentenceLevel(item?.level);
+  if (stored > 0) return Math.min(stored, levels.length);
+  return getDefaultSentenceLevel();
+}
+
+export function countSentencesAboveLevel(maxLevel) {
+  const cap = Math.max(0, Math.round(Number(maxLevel)) || 0);
+  return allPacksForMarks().reduce(
+    (sum, pack) => sum + (pack?.items || []).filter((it) => storedSentenceLevel(it?.level) > cap).length,
+    0
+  );
+}
+
+export function adaptiveLevelsNeedZhSpeech() {
+  return Boolean(state.adaptiveLevels && getSentenceLevels().some((cfg) => cfg.zh !== 'off'));
 }
 
 // "0.85x・3 次・不唸中文"
 export function describeSentenceLevel(level) {
-  const cfg = SENTENCE_LEVELS[level - 1];
+  const cfg = getSentenceLevels()[level - 1];
   if (!cfg) return '';
   const zh = cfg.zh === 'every' ? '每遍唸中文' : (cfg.zh === 'first' ? '第一遍唸中文' : '不唸中文');
   return `${cfg.speed.toFixed(2)}x・${cfg.repeat} 次・${zh}`;
@@ -614,7 +727,7 @@ export function describeSentenceLevel(level) {
 function currentLevelSettings() {
   if (!state.adaptiveLevels) return null;
   const item = state.currentPack?.items?.[state.currentIndex];
-  return item ? SENTENCE_LEVELS[sentenceLevelOf(item) - 1] : null;
+  return item ? (getSentenceLevels()[sentenceLevelOf(item) - 1] || null) : null;
 }
 
 // What the player uses for the current sentence: the sentence's level while "逐句自動調整" is on,
@@ -864,6 +977,8 @@ export function savePrefsSync() {
       gapMode: state.gapMode,
       zhSpeakMode: state.zhSpeakMode,
       adaptiveLevels: Boolean(state.adaptiveLevels),
+      sentenceLevels: getSentenceLevels().map((cfg) => ({ speed: cfg.speed, repeat: cfg.repeat, zh: cfg.zh })),
+      defaultSentenceLevel: getDefaultSentenceLevel(),
       hardOnly: Boolean(state.hardOnly),
       reviewOnly: Boolean(state.reviewOnly),
       speedIndex: state.speedIndex,
