@@ -69,10 +69,19 @@ export const DEFAULT_KEYMAP = {
   liveExplain: { label: 'Live 問這句（播放中講解本句，開頭 4 秒內改問上一句 / 暫停時直接回報；通話中再按掛斷）', codes: ['KeyQ'] },
   // Silent one-tap bug snapshot: freezes current screen state, settings and recent events without pausing
   bugSnap: { label: '🐞 抓現場（凍結當下狀態供查 bug，不暫停）', codes: ['KeyB'] },
-  // The only way the keys change the volume (see js/volume.js): this key opens the volume mode, and
-  // while it is open this key and 重聽這句 turn it down one step, 下一句 turns it up one step.
-  volMode: { label: '🔊 音量模式（開啟後 3 秒內：本鍵或「重聽這句」鍵＝小聲一格，「下一句」鍵＝大聲一格）', codes: ['KeyM'] }
+  // The only way the keys change the volume (see js/volume.js): volMode opens the volume mode;
+  // while it is open volDown / volUp step the volume (when left empty, prev / next serve as defaults).
+  // volDown and volUp live in their own scope so they can reuse normal playback keys without stealing them.
+  volMode: { label: '音量模式：進入', codes: ['KeyM'] },
+  volDown: { label: '音量模式：小聲一格', codes: [] },
+  volUp:   { label: '音量模式：大聲一格', codes: [] }
 };
+
+export const VOLUME_MODE_INNER_ACTIONS = ['volDown', 'volUp'];
+
+export function isVolumeModeInnerAction(action) {
+  return VOLUME_MODE_INNER_ACTIONS.includes(action);
+}
 
 // ==========================================
 // APP VOLUME
@@ -910,38 +919,58 @@ export function saveAiConfigSync(cfg) {
   } catch (e) {}
 }
 
-export function loadKeymapSync() {
+export function sanitizeKeymap(parsed) {
   const base = cloneDefaultKeymap();
+  if (!parsed || typeof parsed !== 'object') return base;
+  // Only the bound keys are user data; labels and the set of actions always come from the current defaults.
+  // Normal actions share one scope (one key drives one action). Volume-mode inner actions (volDown / volUp)
+  // live in their own scope so they can reuse normal playback keys without stealing them, and volUp may
+  // never share the same gesture as volMode (hearing safety: mashing the entry key can only turn down).
+  // A sequence learned twice with a different wait is the same gesture (see keyBindingIdentity).
+  const actions = Object.keys(base);
+  const hasSaved = (action) => Array.isArray(parsed?.[action]?.codes);
+
+  const loadScope = (scopeActions, forbiddenFor = null) => {
+    const taken = new Set();
+    scopeActions.filter(hasSaved).forEach((action) => {
+      const forbidden = forbiddenFor ? forbiddenFor(action) : null;
+      base[action].codes = parsed[action].codes.filter((c) => {
+        if (typeof c !== 'string' || !c) return false;
+        const id = keyBindingIdentity(c);
+        if (taken.has(id) || (forbidden && forbidden.has(id))) return false;
+        taken.add(id);
+        return true;
+      });
+    });
+    // Actions added in a later version keep their default keys, minus any already assigned in this scope
+    scopeActions.filter((action) => !hasSaved(action)).forEach((action) => {
+      const forbidden = forbiddenFor ? forbiddenFor(action) : null;
+      base[action].codes = base[action].codes.filter((c) => {
+        const id = keyBindingIdentity(c);
+        if (taken.has(id) || (forbidden && forbidden.has(id))) return false;
+        taken.add(id);
+        return true;
+      });
+    });
+  };
+
+  loadScope(actions.filter((a) => !isVolumeModeInnerAction(a)));
+  const volModeIds = new Set((base.volMode?.codes || []).map(keyBindingIdentity));
+  loadScope(
+    actions.filter((a) => isVolumeModeInnerAction(a)),
+    (action) => (action === 'volUp' ? volModeIds : null)
+  );
+  return base;
+}
+
+export function loadKeymapSync() {
   try {
     const raw = safeStorage.getItem(KEYMAP_LS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      // Only the bound keys are user data; labels and the set of actions always come from the current defaults.
-      // One key may drive one action only (the first match wins at runtime), so drop duplicates while loading.
-      // A sequence learned twice with a different wait is the same gesture (see keyBindingIdentity).
-      const taken = new Set();
-      const actions = Object.keys(base);
-      const hasSaved = (action) => Array.isArray(parsed?.[action]?.codes);
-      actions.filter(hasSaved).forEach((action) => {
-        base[action].codes = parsed[action].codes.filter((c) => {
-          if (typeof c !== 'string' || !c || taken.has(keyBindingIdentity(c))) return false;
-          taken.add(keyBindingIdentity(c));
-          return true;
-        });
-      });
-      // Actions added in a later version keep their default keys, minus any the user already assigned elsewhere
-      actions.filter((action) => !hasSaved(action)).forEach((action) => {
-        base[action].codes = base[action].codes.filter((c) => {
-          if (taken.has(keyBindingIdentity(c))) return false;
-          taken.add(keyBindingIdentity(c));
-          return true;
-        });
-      });
-    }
+    if (raw) return sanitizeKeymap(JSON.parse(raw));
   } catch (e) {
     return cloneDefaultKeymap();
   }
-  return base;
+  return cloneDefaultKeymap();
 }
 
 export function saveKeymapSync(keymapObj) {

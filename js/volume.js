@@ -9,8 +9,9 @@
 //  2. One press is one small step (VOLUME_STEP_DB), up and down alike. Louder is also slow: after a
 //     press on "louder", further presses within VOLUME_UP_MIN_INTERVAL_MS do nothing and start that
 //     wait again, so a key that is held down or hammered raises the volume by one step in total.
-//  3. The keys change the volume only inside the volume mode. The key bound to "音量模式" opens it;
-//     while it is open that key and the "重聽這句" key mean quieter and the "下一句" key means louder.
+//  3. The keys change the volume only inside the volume mode. The key bound to "音量模式：進入" opens
+//     it; while it is open that key and the "小聲一格" key (defaulting to the "重聽這句" key when unset)
+//     mean quieter, and the "大聲一格" key (defaulting to the "下一句" key when unset) means louder.
 //     It closes by itself VOLUME_MODE_IDLE_MS after the last press, and at once when any other key is
 //     pressed (that key then does its normal job). Pressing the opening key over and over can only
 //     make it quieter: getting louder by accident takes the opening key followed by another key.
@@ -43,7 +44,7 @@ const VOLUME_APPLY_DELAY_MS = 120;
 // ==========================================
 // THE MODE'S RULES (no DOM, no audio, no timers: the time is passed in)
 // ==========================================
-// press(action, nowMs) says what a key press means:
+// press(action, nowMs, { customDown, customUp }) says what a key press means:
 //   'pass'         the mode is closed and the key is not the opening key: nothing to do with the volume
 //   'open'         the opening key while the mode is closed: the mode opens, the volume stays
 //   'down'         one step quieter
@@ -65,17 +66,17 @@ export function createVolumeModeGate({ idleMs = VOLUME_MODE_IDLE_MS, upMinInterv
     close() {
       openUntilMs = 0;
     },
-    press(action, nowMs) {
+    press(action, nowMs, { customDown = false, customUp = false } = {}) {
       if (!isOpen(nowMs)) {
         if (action !== 'volMode') return 'pass';
         openUntilMs = nowMs + idleMs;
         return 'open';
       }
-      if (action === 'volMode' || action === 'prev') {
+      if (action === 'volMode' || action === 'volDown' || (!customDown && action === 'prev')) {
         openUntilMs = nowMs + idleMs;
         return 'down';
       }
-      if (action === 'next') {
+      if (action === 'volUp' || (!customUp && action === 'next')) {
         openUntilMs = nowMs + idleMs;
         const tooSoon = nowMs - lastUpPressMs < upMinIntervalMs;
         // Every press counts for the wait, also one that was refused
@@ -92,10 +93,12 @@ export function createVolumeModeGate({ idleMs = VOLUME_MODE_IDLE_MS, upMinInterv
 // THE VOLUME ITSELF
 // ==========================================
 let onVolumeChanged = () => {};
+let getModeKeysHint = () => DEFAULT_MODE_KEYS_HINT;
 let applyTimerId = null;
 
 export function registerVolumeCallbacks(cbs = {}) {
   if (typeof cbs.onChange === 'function') onVolumeChanged = cbs.onChange;
+  if (typeof cbs.getModeKeysHint === 'function') getModeKeysHint = cbs.getModeKeysHint;
 }
 
 // "▮▮▮▮▮▮▮▯▯▯"
@@ -190,7 +193,7 @@ export function stepVolume(direction, { source = '', hint = '', hudMs = 1500 } =
 // ==========================================
 // THE VOLUME MODE OF THE KEYS
 // ==========================================
-const MODE_KEYS_HINT = '重聽鍵＝小聲・下一句鍵＝大聲';
+const DEFAULT_MODE_KEYS_HINT = '重聽鍵＝小聲・下一句鍵＝大聲';
 const gate = createVolumeModeGate();
 let modeTimerId = null;
 
@@ -229,7 +232,9 @@ export function noteVolumeModeKeyPress() {
 // Called with every action a key press resolved to, before the action runs.
 // Returns true when the volume mode took the press (the action must then not run).
 export function handleVolumeKeyAction(action, trigger = '') {
-  const result = gate.press(action, Date.now());
+  const customDown = Array.isArray(state.keymap?.volDown?.codes) && state.keymap.volDown.codes.length > 0;
+  const customUp = Array.isArray(state.keymap?.volUp?.codes) && state.keymap.volUp.codes.length > 0;
+  const result = gate.press(action, Date.now(), { customDown, customUp });
   if (result === 'pass') return false;
   if (result === 'leave') {
     if (modeTimerId) clearTimeout(modeTimerId);
@@ -238,13 +243,14 @@ export function handleVolumeKeyAction(action, trigger = '') {
     return false;
   }
   armModeTimer();
+  const keysHint = getModeKeysHint() || DEFAULT_MODE_KEYS_HINT;
   if (result === 'open') {
     logKeyEvent(`音量模式：開啟（${describeVolumeLevel()}）`);
     playCueTone('volModeOn');
     showGiantHud(
       '🔊',
       '音量模式',
-      `${describeVolumeLevel()}｜${MODE_KEYS_HINT}`,
+      `${describeVolumeLevel()}｜${keysHint}`,
       'border-sky-400/90',
       VOLUME_MODE_IDLE_MS
     );
@@ -264,7 +270,7 @@ export function handleVolumeKeyAction(action, trigger = '') {
   }
   stepVolume(result === 'up' ? 1 : -1, {
     source: `音量模式${trigger ? `，${trigger}` : ''}`,
-    hint: MODE_KEYS_HINT,
+    hint: keysHint,
     hudMs: VOLUME_MODE_IDLE_MS
   });
   return true;

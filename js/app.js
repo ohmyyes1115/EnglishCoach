@@ -6,6 +6,8 @@ import {
   speedIndexFromPrefs,
   state,
   DEFAULT_KEYMAP,
+  VOLUME_MODE_INNER_ACTIONS,
+  isVolumeModeInnerAction,
   cloneDefaultKeymap,
   safeOn,
   escapeHtml,
@@ -71,6 +73,7 @@ import {
   initVolume,
   registerVolumeCallbacks,
   stepVolume,
+  isVolumeModeOpen,
   handleVolumeKeyAction,
   noteVolumeModeKeyPress
 } from './volume.js';
@@ -765,13 +768,31 @@ function describeKeyBindingWithWait(binding) {
   return seq ? `${describeKeyBinding(binding)}（最多等 ${formatSecondsShort(seq.waitMs)} 秒）` : describeKeyBinding(binding);
 }
 
-// Highest click count bound to this key across all actions, the steps of sequences included:
+const GLOBAL_KEY_ACTIONS = Object.keys(DEFAULT_KEYMAP).filter((act) => !isVolumeModeInnerAction(act));
+const VOLUME_MODE_GROUP_ACTIONS = ['volMode', ...VOLUME_MODE_INNER_ACTIONS];
+
+// Which actions can be triggered right now: the volume-mode inner keys only exist while the volume
+// mode is open, and take precedence over any normal action that shares the same key
+function activeKeyActions() {
+  return isVolumeModeOpen() ? [...VOLUME_MODE_INNER_ACTIONS, ...GLOBAL_KEY_ACTIONS] : GLOBAL_KEY_ACTIONS;
+}
+
+// Short description of the keys active inside volume mode, for the HUD and the volume row
+function describeVolumeModeKeysHint() {
+  const downCodes = state.keymap?.volDown?.codes || [];
+  const upCodes = state.keymap?.volUp?.codes || [];
+  const downPart = downCodes.length > 0 ? `${formatKeyCodeLabel(downCodes[0])}＝小聲` : '重聽鍵＝小聲';
+  const upPart = upCodes.length > 0 ? `${formatKeyCodeLabel(upCodes[0])}＝大聲` : '下一句鍵＝大聲';
+  return `${downPart}・${upPart}`;
+}
+
+// Highest click count bound to this key across currently active actions, the steps of sequences included:
 // 0 = key unused, 1 = single click only, 2 or 3 = the key has a multi-click binding, so each press
 // must wait to see whether another follows
 function maxClicksBoundToKey(code) {
   let max = 0;
-  Object.values(state.keymap).forEach((info) => {
-    (info.codes || []).forEach((binding) => {
+  activeKeyActions().forEach((action) => {
+    (state.keymap[action]?.codes || []).forEach((binding) => {
       const seq = parseKeySequence(binding);
       (seq ? [seq.first, seq.second] : [binding]).forEach((step) => {
         const parsed = parseKeyBinding(step);
@@ -815,6 +836,13 @@ function refreshKeyHints() {
     const labels = (state.keymap[action]?.codes || []).map(formatKeyCodeLabel);
     el.title = labels.length > 0 ? `${text} (快捷鍵 ${labels.join(' / ')})` : text;
   });
+
+  const volHintEl = document.getElementById('volumeRemoteHint');
+  if (volHintEl) {
+    const entryLabels = (state.keymap?.volMode?.codes || []).map(formatKeyCodeLabel);
+    const entryText = entryLabels.length > 0 ? `「${entryLabels[0]}」` : '「音量模式」鍵';
+    volHintEl.textContent = `最大＝手機本身的音量，App 只會往下調｜遙控器：先按 ${entryText}，3 秒內 ${describeVolumeModeKeysHint()}（可在「按鍵」自訂）`;
+  }
 }
 
 // ==========================================
@@ -965,7 +993,9 @@ const KEYMAP_SHORT_LABELS = {
   harder: '吃力',
   liveExplain: 'Live問這句',
   bugSnap: '抓現場',
-  volMode: '音量模式'
+  volMode: '音量模式',
+  volDown: '音量小聲',
+  volUp: '音量大聲'
 };
 
 function describeBuildTag() {
@@ -2140,7 +2170,7 @@ function bindAllEvents() {
 
   // Volume: the on-screen buttons step it directly (a tap is deliberate); the remote goes through
   // the volume mode instead
-  registerVolumeCallbacks({ onChange: renderVolumeRow });
+  registerVolumeCallbacks({ onChange: renderVolumeRow, getModeKeysHint: describeVolumeModeKeysHint });
   safeOn('btnVolumeDown', 'click', () => stepVolume(-1, { source: '螢幕按鈕' }));
   safeOn('btnVolumeUp', 'click', () => stepVolume(1, { source: '螢幕按鈕' }));
 
@@ -3523,6 +3553,8 @@ function bindAllEvents() {
   const modalKeymap = document.getElementById('modalKeymap');
   const btCatcher = document.getElementById('btKeyCatcher');
   let keymapNotice = '';
+  // When true, the notice is shown inside the volume-mode card so it stays visible near those rows
+  let keymapNoticeInVolumeGroup = false;
   // Goes up whenever learning is started or cancelled in the keymap window
   let learnSession = 0;
   // While learning, a signal is not bound at once: a second signal that follows within
@@ -3560,27 +3592,51 @@ function bindAllEvents() {
     return k;
   };
 
+  const VOLUME_GROUP_ROW_META = {
+    volMode: {
+      displayLabel: '進入音量模式',
+      subBadge: '全域鍵・模式內再按＝小聲',
+      emptyText: '尚未綁定按鍵'
+    },
+    volDown: {
+      displayLabel: '模式內：小聲一格',
+      emptyText: '預設沿用「重聽這句」鍵（可自行學習，不影響原功能）'
+    },
+    volUp: {
+      displayLabel: '模式內：大聲一格',
+      emptyText: '預設沿用「下一句」鍵（可自行學習，不影響原功能）'
+    }
+  };
+
   const renderKeymapRows = () => {
     const box = document.getElementById('keymapListContainer');
     if (!box) return;
+    const prevScrollTop = box.scrollTop;
     box.innerHTML = '';
-    if (keymapNotice) {
+
+    const createNoticeEl = () => {
       const note = document.createElement('div');
       note.className = 'p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-[11px] text-amber-200 font-bold';
       note.textContent = keymapNotice;
-      box.appendChild(note);
-    }
-    Object.entries(state.keymap).forEach(([k, info]) => {
+      return note;
+    };
+
+    const buildKeymapRow = (k, info, { displayLabel = info.label, subBadge = '', emptyText = '尚未綁定按鍵', nested = false } = {}) => {
       const codes = info.codes || [];
       const isListening = state.listeningKeyAction === k;
       const chipsHtml = codes.length > 0
         ? codes.map((code, i) => `<button type="button" data-remove-idx="${i}" title="移除這個按鍵" class="px-1.5 py-0.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-500/60 font-mono text-[11px] text-amber-300 hover:text-rose-200 transition">${escapeHtml(describeKeyBindingWithWait(code))} <span class="text-slate-500">✕</span></button>`).join('')
-        : '<span class="text-[11px] text-slate-500">尚未綁定按鍵</span>';
+        : `<span class="text-[11px] text-slate-500">${escapeHtml(emptyText)}</span>`;
+      const badgeHtml = subBadge
+        ? `<span class="text-[10px] font-bold text-slate-400 font-normal">${escapeHtml(subBadge)}</span>`
+        : '';
       const row = document.createElement('div');
-      row.className = `p-3 rounded-2xl bg-slate-950 border ${isListening ? 'border-sky-400' : 'border-slate-800'} flex items-center justify-between gap-2`;
+      row.className = nested
+        ? `p-2.5 rounded-xl bg-slate-900/90 border ${isListening ? 'border-sky-400' : 'border-slate-800'} flex items-center justify-between gap-2`
+        : `p-3 rounded-2xl bg-slate-950 border ${isListening ? 'border-sky-400' : 'border-slate-800'} flex items-center justify-between gap-2`;
       row.innerHTML = `
         <div class="min-w-0">
-          <div class="font-bold text-white">${escapeHtml(info.label)}</div>
+          <div class="font-bold text-white flex flex-wrap items-center gap-x-1.5 gap-y-0.5">${escapeHtml(displayLabel)}${badgeHtml}</div>
           <div class="flex flex-wrap gap-1 mt-1">${chipsHtml}</div>
         </div>
         <button type="button" data-k="${k}" class="px-3 py-1.5 rounded-xl ${isListening ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 hover:bg-sky-500 hover:text-slate-950'} font-bold text-xs transition shrink-0">
@@ -3593,6 +3649,7 @@ function bindAllEvents() {
         // A signal still waiting for a possible second one belongs to the learning that just ended
         learnSession += 1;
         keymapNotice = '';
+        keymapNoticeInVolumeGroup = false;
         renderKeymapRows();
         // Must focus synchronously inside user click so iOS PWA grants hardware keyboard focus
         focusBtKeyCatcher();
@@ -3601,7 +3658,11 @@ function bindAllEvents() {
         chip.addEventListener('click', () => {
           const removed = codes.splice(Number(chip.dataset.removeIdx), 1)[0];
           state.listeningKeyAction = null;
-          keymapNotice = `已移除「${info.label}」的按鍵 ${describeKeyBinding(removed)}`;
+          const fallbackNote = codes.length === 0
+            ? (k === 'volDown' ? '（改回預設沿用「重聽這句」鍵）' : k === 'volUp' ? '（改回預設沿用「下一句」鍵）' : '')
+            : '';
+          keymapNotice = `已移除「${info.label}」的按鍵 ${describeKeyBinding(removed)}${fallbackNote}`;
+          keymapNoticeInVolumeGroup = VOLUME_MODE_GROUP_ACTIONS.includes(k);
           learnSession += 1;
           saveKeymapSync(state.keymap);
           refreshKeyHints();
@@ -3610,14 +3671,58 @@ function bindAllEvents() {
           focusBtKeyCatcher();
         });
       });
-      box.appendChild(row);
+      return row;
+    };
+
+    if (keymapNotice && !keymapNoticeInVolumeGroup) {
+      box.appendChild(createNoticeEl());
+    }
+
+    Object.entries(state.keymap).forEach(([k, info]) => {
+      if (VOLUME_MODE_GROUP_ACTIONS.includes(k)) return;
+      box.appendChild(buildKeymapRow(k, info));
     });
+
+    // Dedicated volume-mode section: groups the entry key with its inner down/up keys so the
+    // different conflict rules (inner keys can reuse normal playback keys) are clear at a glance
+    const volGroup = document.createElement('div');
+    volGroup.id = 'keymapVolumeGroup';
+    volGroup.className = 'p-3 rounded-2xl bg-slate-950 border border-sky-500/35 space-y-2.5';
+    const volHead = document.createElement('div');
+    volHead.className = 'space-y-1';
+    volHead.innerHTML = `
+      <div class="font-black text-sky-300 text-xs flex flex-wrap items-center gap-1.5">
+        <span>🔊 音量模式</span>
+        <span class="px-1.5 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-[10px] font-bold text-sky-300">專屬子模式</span>
+      </div>
+      <p class="text-[11px] text-slate-400 leading-snug">
+        先按「進入」鍵開啟（3 秒內有效），再按小聲／大聲鍵調音量；按其他鍵離開並照原本功能執行。小聲／大聲鍵可直接共用一般按鍵、不會搶走原本功能；大聲鍵不可與進入鍵相同。
+      </p>
+    `;
+    volGroup.appendChild(volHead);
+    if (keymapNotice && keymapNoticeInVolumeGroup) {
+      volGroup.appendChild(createNoticeEl());
+    }
+    const volList = document.createElement('div');
+    volList.className = 'space-y-2';
+    VOLUME_MODE_GROUP_ACTIONS.forEach((k) => {
+      const info = state.keymap[k];
+      if (!info) return;
+      volList.appendChild(buildKeymapRow(k, info, { ...VOLUME_GROUP_ROW_META[k], nested: true }));
+    });
+    volGroup.appendChild(volList);
+    box.appendChild(volGroup);
+
+    box.scrollTop = prevScrollTop;
   };
 
   safeOn('btnOpenKeymapModal', 'click', () => {
     state.listeningKeyAction = null;
     keymapNotice = '';
+    keymapNoticeInVolumeGroup = false;
     renderKeymapRows();
+    const box = document.getElementById('keymapListContainer');
+    if (box) box.scrollTop = 0;
     modalKeymap?.classList.remove('hidden');
     focusBtKeyCatcher();
   });
@@ -3634,14 +3739,16 @@ function bindAllEvents() {
   safeOn('btnResetDefaultKeys', 'click', () => {
     state.listeningKeyAction = null;
     keymapNotice = '已恢復預設按鍵';
+    keymapNoticeInVolumeGroup = false;
     saveKeymapSync(cloneDefaultKeymap());
     refreshKeyHints();
     renderKeymapRows();
+    const box = document.getElementById('keymapListContainer');
+    if (box) box.scrollTop = 0;
     focusBtKeyCatcher();
   });
 
   // Global Keyboard / Bluetooth Page Turner Interceptor (Desktop + iOS PWA)
-  const KEY_ACTION_ORDER = Object.keys(DEFAULT_KEYMAP);
   const keyActionHandlers = {
     prev: actionPrevSentence,
     restart: actionRestartCurrentSentence,
@@ -3678,43 +3785,87 @@ function bindAllEvents() {
     const act = state.listeningKeyAction;
     const target = state.keymap[act];
     if (!act || !target) return;
-    // One key drives one action: binding it here takes it away from wherever it was bound before,
-    // otherwise the action later in the list would silently never fire
     const identity = keyBindingIdentity(code);
+    const name = describeKeyBinding(code);
+    const isInnerVol = isVolumeModeInnerAction(act);
+    keymapNoticeInVolumeGroup = VOLUME_MODE_GROUP_ACTIONS.includes(act);
+
+    // Hearing safety: volUp may never share the same gesture as volMode, so mashing the entry key
+    // can never turn the volume up by accident
+    const volModeHasKey = (state.keymap.volMode?.codes || []).some((c) => keyBindingIdentity(c) === identity);
+    if (act === 'volUp' && volModeHasKey) {
+      keymapNotice = `按鍵 ${name} 是「${state.keymap.volMode.label}」鍵，為避免連按誤觸變大聲，「${target.label}」不能綁成同一顆鍵`;
+      state.listeningKeyAction = null;
+      logKeyEvent(`${name} → 拒絕綁定到「${target.label}」（不可與「${state.keymap.volMode.label}」同鍵）`);
+      renderKeymapRows();
+      showGiantHud('⚠️', '不能綁成同一個鍵', '大聲一格不可與「進入音量模式」同鍵（防誤觸變大聲）', 'border-amber-400/90', 2600);
+      return;
+    }
+
+    // Normal actions share one scope (one key drives one action). Volume-mode inner actions
+    // (volDown / volUp) only deduplicate against each other so they can reuse normal playback keys.
+    const scopeActions = isInnerVol ? VOLUME_MODE_INNER_ACTIONS : GLOBAL_KEY_ACTIONS;
     const takenFrom = [];
-    Object.entries(state.keymap).forEach(([other, info]) => {
-      if (other === act || !Array.isArray(info.codes)) return;
+    scopeActions.forEach((other) => {
+      const info = state.keymap[other];
+      if (other === act || !Array.isArray(info?.codes)) return;
       const at = info.codes.findIndex((c) => keyBindingIdentity(c) === identity);
       if (at >= 0) {
         info.codes.splice(at, 1);
         takenFrom.push(info.label);
       }
     });
+    // Binding volMode to a key that volUp already used clears it from volUp to preserve the safety rule
+    let clearedVolUp = false;
+    if (act === 'volMode' && Array.isArray(state.keymap.volUp?.codes)) {
+      const at = state.keymap.volUp.codes.findIndex((c) => keyBindingIdentity(c) === identity);
+      if (at >= 0) {
+        state.keymap.volUp.codes.splice(at, 1);
+        clearedVolUp = true;
+      }
+    }
+
     // Newest binding goes first so the on-screen hint shows the key the user actually uses.
     // A sequence learned again replaces the earlier one: the newly measured wait is the one that counts.
     target.codes = [code, ...(target.codes || []).filter((c) => keyBindingIdentity(c) !== identity)];
-    const name = describeKeyBinding(code);
     keymapNotice = takenFrom.length > 0
       ? `按鍵 ${name} 原本綁在「${takenFrom.join('、')}」，已改綁到「${target.label}」`
       : `已將按鍵 ${name} 綁定到「${target.label}」`;
+    const sharedGlobal = isInnerVol
+      ? GLOBAL_KEY_ACTIONS
+        .filter((other) => (state.keymap[other]?.codes || []).some((c) => keyBindingIdentity(c) === identity))
+        .map((other) => state.keymap[other].label)
+      : [];
+    if (sharedGlobal.length > 0) {
+      keymapNotice += `（只在音量模式內生效，不影響它原本的「${sharedGlobal.join('、')}」功能）`;
+    }
+    if (clearedVolUp) {
+      keymapNotice += `；同時已從「${state.keymap.volUp.label}」移除（大聲鍵不可與進入音量模式同鍵）`;
+    }
     const seq = parseKeySequence(code);
     if (seq) {
       const waitText = formatSecondsShort(seq.waitMs);
       const measured = gapMs === null ? '' : `兩個訊號隔了 ${formatSecondsShort(gapMs)} 秒，`;
-      keymapNotice += `。這是連續訊號：${measured}之後最多等 ${waitText} 秒。${describeKeyBinding(seq.first)} 單獨來的時候，它自己的功能會晚約 ${waitText} 秒才反應`;
+      keymapNotice += isInnerVol
+        ? `。這是連續訊號：${measured}之後最多等 ${waitText} 秒（只在音量模式內生效，平時不影響其他按鍵）`
+        : `。這是連續訊號：${measured}之後最多等 ${waitText} 秒。${describeKeyBinding(seq.first)} 單獨來的時候，它自己的功能會晚約 ${waitText} 秒才反應`;
     }
     if ((seq ? [seq.first, seq.second] : [code]).some((step) => parseKeyBinding(step).clicks > 1)) {
-      keymapNotice += `。這顆鍵現在有連擊，它的單擊會晚約 ${MULTI_CLICK_WINDOW_MS / 1000} 秒才反應`;
+      keymapNotice += isInnerVol
+        ? '。這顆鍵在音量模式內有連擊（平時不影響反應速度）'
+        : `。這顆鍵現在有連擊，它的單擊會晚約 ${MULTI_CLICK_WINDOW_MS / 1000} 秒才反應`;
     }
     state.listeningKeyAction = null;
     saveKeymapSync(state.keymap);
     refreshKeyHints();
     renderKeymapRows();
-    // The notice sits at the top of the list and may be scrolled out of view: what was measured for a
+    // The notice sits inside the modal and may be scrolled out of view: what was measured for a
     // sequence is shown here too
     const hudSub = seq
-      ? `${gapMs === null ? '' : `兩個訊號隔了 ${formatSecondsShort(gapMs)} 秒，`}之後最多等 ${formatSecondsShort(seq.waitMs)} 秒｜${describeKeyBinding(seq.first)} 單獨來時也晚這麼久才反應`
-      : target.label;
+      ? (isInnerVol
+        ? `${gapMs === null ? '' : `兩個訊號隔了 ${formatSecondsShort(gapMs)} 秒，`}之後最多等 ${formatSecondsShort(seq.waitMs)} 秒｜只在音量模式內生效`
+        : `${gapMs === null ? '' : `兩個訊號隔了 ${formatSecondsShort(gapMs)} 秒，`}之後最多等 ${formatSecondsShort(seq.waitMs)} 秒｜${describeKeyBinding(seq.first)} 單獨來時也晚這麼久才反應`)
+      : (sharedGlobal.length > 0 ? `${target.label}｜不影響原本的「${sharedGlobal.join('、')}」` : target.label);
     showGiantHud('⌨️', `已綁定 ${name}`, hudSub, 'border-emerald-400/90', seq ? 3500 : undefined);
   };
 
@@ -3734,13 +3885,13 @@ function bindAllEvents() {
   let pendingClickSession = 0;
 
   const findActionForBinding = (binding) =>
-    KEY_ACTION_ORDER.find((act) => (state.keymap[act]?.codes || []).includes(binding));
+    activeKeyActions().find((act) => (state.keymap[act]?.codes || []).includes(binding));
 
   // `pressedAt`: when the key was pressed, for an action that runs later than that (a press that was
   // counted or held first). The action is then judged by that moment (see runWithKeyPressLag).
   const runKeyAction = (action, trigger = '', pressedAt = 0) => {
-    // The volume mode comes first: while it is open, the keys of three actions change the volume
-    // instead, and "音量模式" itself never has another meaning (see js/volume.js)
+    // The volume mode comes first: while it is open, volDown / volUp (or prev / next when unset)
+    // and volMode itself change the volume instead, and volume-mode actions never have another meaning (see js/volume.js)
     if (handleVolumeKeyAction(action, trigger)) return;
     runWithKeyPressLag(pressedAt ? Date.now() - pressedAt : 0, () => {
       if (action === 'play') {
@@ -3762,7 +3913,7 @@ function bindAllEvents() {
 
   const sequencesStartingWith = (binding) => {
     const found = [];
-    KEY_ACTION_ORDER.forEach((action) => {
+    activeKeyActions().forEach((action) => {
       (state.keymap[action]?.codes || []).forEach((bound) => {
         const seq = parseKeySequence(bound);
         if (seq && seq.first === binding) found.push({ action, bound, second: seq.second, waitMs: seq.waitMs });
@@ -3899,6 +4050,7 @@ function bindAllEvents() {
     };
     logKeyEvent(`${name} → 學習中：收到了，再等 ${KEY_SEQUENCE_LEARN_GAP_MS / 1000} 秒看有沒有接著來的訊號`);
     keymapNotice = `收到 ${name}。再等 ${KEY_SEQUENCE_LEARN_GAP_MS / 1000} 秒：有另一個訊號接著來，就把兩個一起綁成連續訊號；沒有就只綁這一個`;
+    keymapNoticeInVolumeGroup = VOLUME_MODE_GROUP_ACTIONS.includes(state.listeningKeyAction);
     renderKeymapRows();
   };
 
