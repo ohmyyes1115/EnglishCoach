@@ -226,6 +226,26 @@ function describeUiEvent(label, e) {
   return `${label} (${parts.join(' ')})`;
 }
 
+// Keeps iOS PWA hardware-keyboard / Bluetooth HID focus on the hidden catcher input.
+// Must be called synchronously inside a user tap/click so iOS grants keyboard focus.
+function focusBtKeyCatcher() {
+  const catcher = document.getElementById('btKeyCatcher');
+  if (!catcher) return;
+  try {
+    catcher.value = '';
+    catcher.focus({ preventScroll: true });
+  } catch (e) {
+    try { catcher.focus(); } catch (err) {}
+  }
+}
+
+function blurBtKeyCatcher() {
+  const catcher = document.getElementById('btKeyCatcher');
+  if (catcher && document.activeElement === catcher) {
+    try { catcher.blur(); } catch (e) {}
+  }
+}
+
 // ==========================================
 // UI RENDERING & INTERACTIVE WORD TOKENS
 // ==========================================
@@ -262,6 +282,7 @@ function renderInteractiveEnglishTokens(enText) {
     span.textContent = tok;
     span.addEventListener('click', (e) => {
       e.stopPropagation();
+      focusBtKeyCatcher();
       const trigger = describeUiEvent(`點字「${cleanAlpha}」`, e);
       // The tap may be the first of a double tap (see bindLevelGestureMode): then no word is looked up
       const pack = state.currentPack;
@@ -497,6 +518,7 @@ function renderWordPracticeWords(view) {
     chip.textContent = word;
     chip.addEventListener('click', (e) => {
       e.stopPropagation();
+      focusBtKeyCatcher();
       wordPracticeSelectWord(i);
     });
     container.appendChild(chip);
@@ -2259,6 +2281,7 @@ function bindAllEvents() {
       savePrefsSync();
       renderMainStage();
     }
+    focusBtKeyCatcher();
   });
 
   // Deleting is irreversible, so it takes two taps: the first arms the button, the second (within 4s) deletes
@@ -2774,6 +2797,7 @@ function bindAllEvents() {
       const mergeBtn = div.querySelector('[data-merge-next]');
       mergeBtn?.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (!editingZhItem) focusBtKeyCatcher();
         if (sentenceMergeBusy) return;
         if (!armSentenceAction(it, 'merge', mergeBtn)) {
           showGiantHud('🔗', `再按一次合併 #${formatIdx(idx + 1)} 和 #${formatIdx(idx + 2)}`, '聲音和字幕接成一句，AI 解說要重新產生', 'border-sky-400/90');
@@ -2814,6 +2838,7 @@ function bindAllEvents() {
       const deleteBtn = div.querySelector('[data-delete-sentence]');
       deleteBtn?.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (!editingZhItem) focusBtKeyCatcher();
         if (pack.items.length <= 1) {
           playCueTone('denied');
           showGiantHud('ℹ️', '這是最後一句', '要整份刪除請用上方的教材包刪除鈕', 'border-sky-400/90');
@@ -2851,6 +2876,7 @@ function bindAllEvents() {
       starBtn?.addEventListener('click', (e) => {
         // Marking from the list must not jump to that sentence
         e.stopPropagation();
+        if (!editingZhItem) focusBtKeyCatcher();
         toggleHardMarkAt(idx, false);
         paintStar();
       });
@@ -2863,6 +2889,7 @@ function bindAllEvents() {
       paintMastered();
       masteredBtn?.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (!editingZhItem) focusBtKeyCatcher();
         setMasteredMarkAt(idx, !it.mastered, false);
         paintMastered();
       });
@@ -3564,22 +3591,6 @@ function bindAllEvents() {
   let learnHeld = null;
   const isLearnHeldCurrent = (held) => Boolean(held && state.listeningKeyAction && held.session === learnSession);
 
-  const focusBtKeyCatcher = () => {
-    if (!btCatcher) return;
-    try {
-      btCatcher.value = '';
-      btCatcher.focus({ preventScroll: true });
-    } catch (e) {
-      try { btCatcher.focus(); } catch (err) {}
-    }
-  };
-
-  const blurBtKeyCatcher = () => {
-    if (btCatcher && document.activeElement === btCatcher) {
-      try { btCatcher.blur(); } catch (e) {}
-    }
-  };
-
   const normalizeKeyCode = (rawCode, rawKey) => {
     if (rawCode && rawCode !== 'Unidentified' && rawCode !== 'Process') {
       return rawCode;
@@ -4144,7 +4155,9 @@ function bindAllEvents() {
   // Typing in a real text field (API keys, subtitles) is never traced: those keystrokes are private.
   const isTypingInRealField = () => {
     const el = document.activeElement;
-    return el?.id !== 'btKeyCatcher' && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el?.tagName);
+    if (!el || el.id === 'btKeyCatcher') return false;
+    if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return false;
+    return !el.closest('.hidden');
   };
   const describeFocus = () => {
     const el = document.activeElement;
@@ -4158,7 +4171,7 @@ function bindAllEvents() {
   window.addEventListener('keydown', (e) => {
     const activeEl = document.activeElement;
     const isCatcher = activeEl?.id === 'btKeyCatcher';
-    if (!isCatcher && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl?.tagName)) return;
+    if (!isCatcher && isTypingInRealField()) return;
 
     // A held key auto-repeats; trace only the first keydown of each press
     const trace = (result) => {
@@ -4228,9 +4241,32 @@ function bindAllEvents() {
     });
   }
 
-  // Keep Bluetooth HID focus active on iOS PWA after tapping main playback controls
-  ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed', 'btnWordPractice', 'btnWordSetStart', 'btnWordSetEnd', 'btnWordReturn', 'btnWordClear', 'btnWordExit', 'wordSpeedChips', 'displayEnglish', 'btnCaptureBugSnapshot', 'btnVolumeDown', 'btnVolumeUp'].forEach((id) => {
-    safeOn(id, 'click', focusBtKeyCatcher);
+  // Keep Bluetooth HID focus on #btKeyCatcher after any button tap on iOS PWA (e.g. 難句, 待辦, 複製,
+  // 字幕, 重複次數, closing a modal…) instead of maintaining a fragile allowlist of button IDs.
+  // Modals containing real form inputs are excluded while open so taps there never steal focus.
+  const INPUT_MODAL_IDS = ['modalImport', 'modalAiSettings', 'modalGptLive', 'modalTodoList', 'modalPackTranslate'];
+  const isAnyInputModalOpen = () =>
+    INPUT_MODAL_IDS.some((id) => {
+      const el = document.getElementById(id);
+      return Boolean(el && !el.classList.contains('hidden'));
+    });
+
+  const shouldRestoreBtCatcherOnClick = (target) => {
+    if (!btCatcher || isAnyInputModalOpen()) return false;
+    if (isTypingInRealField()) return false;
+    if (target instanceof Element && target.closest('input, textarea, select, label, [contenteditable="true"], a')) {
+      return false;
+    }
+    if (!(target instanceof Element && target.closest('button'))) {
+      try {
+        if (window.getSelection && window.getSelection().toString()) return false;
+      } catch (e) {}
+    }
+    return true;
+  };
+
+  document.addEventListener('click', (e) => {
+    if (shouldRestoreBtCatcherOnClick(e.target)) focusBtKeyCatcher();
   });
   // The control buttons also act on a press that slid a little, and then no click follows
   ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed'].forEach((id) => {
@@ -4241,6 +4277,7 @@ function bindAllEvents() {
   safeOn('btnOpenImportModal', 'click', blurBtKeyCatcher);
   safeOn('btnOpenAiSettings', 'click', blurBtKeyCatcher);
   safeOn('btnDrawerOpenAiKey', 'click', blurBtKeyCatcher);
+  safeOn('btnOpenTodoList', 'click', blurBtKeyCatcher);
 
   // Modal: GPT-Live Real-Time Voice Conversation
   initGptLiveModule({
