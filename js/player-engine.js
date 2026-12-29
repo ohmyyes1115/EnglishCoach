@@ -1585,6 +1585,30 @@ let heardSentence = { pack: null, index: -1 };
 let lastAutoAdvance = null; // { pack, fromIndex, toIndex, atMs }
 let manualJumpTarget = null; // { pack, index }
 
+// A key action can run later than its key was pressed: the press was first counted for a double /
+// triple click, or held back as the first signal of a sequence (see js/app.js). The rules here that
+// depend on how long the sentence has been playing ("in its first 4 seconds it is about the sentence
+// before") must go by the moment of the press, like the gestures that take a while do. While such an
+// action runs, this is how long ago the key was pressed.
+const KEY_PRESS_LAG_MAX_MS = 3000;
+let keyPressLagMs = 0;
+
+export function runWithKeyPressLag(lagMs, fn) {
+  const before = keyPressLagMs;
+  keyPressLagMs = Math.max(0, Math.min(KEY_PRESS_LAG_MAX_MS, Number(lagMs) || 0));
+  try {
+    return fn();
+  } finally {
+    keyPressLagMs = before;
+  }
+}
+
+// How long (real time) the sentence had been playing when the key was pressed. Below zero: the press
+// came before playback moved on to this sentence.
+function playedRealSecAtKeyPress(playedRealSec) {
+  return playedRealSec - keyPressLagMs / 1000;
+}
+
 export function markManualSentenceJump() {
   lastAutoAdvance = null;
   manualJumpTarget = state.currentPack
@@ -1612,7 +1636,7 @@ export function resolveLiveExplainTarget() {
   if (manualJumpTarget && manualJumpTarget.pack === pack && manualJumpTarget.index === curIdx) return current;
 
   const speed = effectiveSpeed();
-  const playedSec = (primeQuietStart ? primeQuietStart.offsetSec : getLivePlaybackTimeSec()) / speed;
+  const playedSec = playedRealSecAtKeyPress((primeQuietStart ? primeQuietStart.offsetSec : getLivePlaybackTimeSec()) / speed);
   if (playedSec > PREV_RESTART_AFTER_SEC) return current;
 
   const adv = lastAutoAdvance;
@@ -1637,7 +1661,7 @@ function prevShouldRestartCurrentSentence() {
   if (state.isPlaying && state.isInGap) return true;
   if (state.repeatCountCurrent > 1) return true;
   const speed = effectiveSpeed();
-  if (state.isPlaying) return getLivePlaybackTimeSec() / speed > PREV_RESTART_AFTER_SEC;
+  if (state.isPlaying) return playedRealSecAtKeyPress(getLivePlaybackTimeSec() / speed) > PREV_RESTART_AFTER_SEC;
   // Paused within the clip: by how far it had played
   const pausedAtSec = Number(state.pausedOffsetSec) || 0;
   if (pausedAtSec > 0.08) return pausedAtSec / speed > PREV_RESTART_AFTER_SEC;
@@ -1870,7 +1894,10 @@ export function resolveLevelFeedbackTarget() {
   if (!heardItem || heardItem === currentItem) return current;
   if (Date.now() - (heardSentence.atMs || 0) > LEVEL_FEEDBACK_PREV_HEARD_WITHIN_MS) return current;
   const speed = effectiveSpeed();
-  const playedSec = (state.isPlaying ? getLivePlaybackTimeSec() : (Number(state.pausedOffsetSec) || 0)) / speed;
+  // Paused: the position did not move while the key press waited
+  const playedSec = state.isPlaying
+    ? playedRealSecAtKeyPress(getLivePlaybackTimeSec() / speed)
+    : (Number(state.pausedOffsetSec) || 0) / speed;
   return playedSec <= LEVEL_FEEDBACK_PREV_WITHIN_SEC ? { pack, item: heardItem } : current;
 }
 

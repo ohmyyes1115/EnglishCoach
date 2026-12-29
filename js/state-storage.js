@@ -118,6 +118,52 @@ export function parseKeyBinding(binding) {
   return m ? { code: m[1], clicks: Number(m[2]) } : { code: text, clicks: 1 };
 }
 
+// A sequence binding is two of the bindings above arriving one after the other, as one gesture:
+// "KeyY > KeyX ~750" = KeyY, then KeyX within 750 ms.
+// A remote that tells single click, double click and long press apart by itself sends one key code for
+// each. Three quick presses of such a button reach the page as its double-click code followed by its
+// single-click code, so the page cannot count them as a triple click; it can only learn that pair.
+// Which codes those are is whatever the remote is set to: nothing here knows them in advance.
+// The wait is learned too (see keySequenceWaitForGap) and is part of the binding, so it travels with
+// the keymap in storage and in backups.
+export const KEY_SEQUENCE_LEARN_GAP_MS = 1200; // while learning: how long after the first signal a second one still counts
+export const KEY_SEQUENCE_WAIT_MIN_MS = 300;
+export const KEY_SEQUENCE_WAIT_MAX_MS = 1500;
+
+function clampKeySequenceWait(ms) {
+  const n = Math.round(Number(ms));
+  if (!Number.isFinite(n)) return KEY_SEQUENCE_WAIT_MAX_MS;
+  return Math.max(KEY_SEQUENCE_WAIT_MIN_MS, Math.min(KEY_SEQUENCE_WAIT_MAX_MS, n));
+}
+
+// How long to wait for the second signal, from the gap measured while learning: the gap plus room
+// for a slower finger (30 %, at least 200 ms), rounded up to 50 ms
+export function keySequenceWaitForGap(gapMs) {
+  const gap = Math.max(0, Number(gapMs) || 0);
+  const wait = gap + Math.max(200, gap * 0.3);
+  return clampKeySequenceWait(Math.ceil(wait / 50) * 50);
+}
+
+// '' when the two steps cannot form a sequence (a key code never contains a blank; the format relies on it)
+export function makeKeySequence(first, second, waitMs) {
+  const a = String(first || '');
+  const b = String(second || '');
+  if (!a || !b || /\s/.test(a) || /\s/.test(b)) return '';
+  return `${a} > ${b} ~${clampKeySequenceWait(waitMs)}`;
+}
+
+// null for a binding that is not a sequence
+export function parseKeySequence(binding) {
+  const m = /^(\S+) > (\S+) ~(\d+)$/.exec(String(binding || ''));
+  return m ? { first: m[1], second: m[2], waitMs: clampKeySequenceWait(m[3]) } : null;
+}
+
+// What makes two bindings the same gesture: for a sequence its two steps, not the learned wait
+export function keyBindingIdentity(binding) {
+  const seq = parseKeySequence(binding);
+  return seq ? `${seq.first} > ${seq.second}` : String(binding || '');
+}
+
 export function cloneDefaultKeymap() {
   return JSON.parse(JSON.stringify(DEFAULT_KEYMAP));
 }
@@ -872,21 +918,22 @@ export function loadKeymapSync() {
       const parsed = JSON.parse(raw);
       // Only the bound keys are user data; labels and the set of actions always come from the current defaults.
       // One key may drive one action only (the first match wins at runtime), so drop duplicates while loading.
+      // A sequence learned twice with a different wait is the same gesture (see keyBindingIdentity).
       const taken = new Set();
       const actions = Object.keys(base);
       const hasSaved = (action) => Array.isArray(parsed?.[action]?.codes);
       actions.filter(hasSaved).forEach((action) => {
         base[action].codes = parsed[action].codes.filter((c) => {
-          if (typeof c !== 'string' || !c || taken.has(c)) return false;
-          taken.add(c);
+          if (typeof c !== 'string' || !c || taken.has(keyBindingIdentity(c))) return false;
+          taken.add(keyBindingIdentity(c));
           return true;
         });
       });
       // Actions added in a later version keep their default keys, minus any the user already assigned elsewhere
       actions.filter((action) => !hasSaved(action)).forEach((action) => {
         base[action].codes = base[action].codes.filter((c) => {
-          if (taken.has(c)) return false;
-          taken.add(c);
+          if (taken.has(keyBindingIdentity(c))) return false;
+          taken.add(keyBindingIdentity(c));
           return true;
         });
       });

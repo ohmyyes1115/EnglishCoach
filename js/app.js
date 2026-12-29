@@ -29,6 +29,11 @@ import {
   MAX_KEY_CLICKS,
   makeKeyBinding,
   parseKeyBinding,
+  KEY_SEQUENCE_LEARN_GAP_MS,
+  keySequenceWaitForGap,
+  makeKeySequence,
+  parseKeySequence,
+  keyBindingIdentity,
   storageProtection,
   requestPersistentStorage,
   refreshStorageUsage,
@@ -134,6 +139,7 @@ import {
   levelFeedbackBlockedBy,
   actionSentenceEasier,
   actionSentenceHarder,
+  runWithKeyPressLag,
   actionToggleAdaptiveLevels
 } from './player-engine.js';
 
@@ -726,8 +732,11 @@ function openAiSettingsModal() {
 // ==========================================
 // KEY HINTS (FOLLOW THE CURRENT KEYMAP)
 // ==========================================
-// Short form for the narrow on-screen hints: "P", "P×2" (double click), "P×3" (triple click)
+// Short form for the narrow on-screen hints: "P", "P×2" (double click), "P×3" (triple click),
+// "Y→X" (a sequence: Y, then X)
 function formatKeyCodeLabel(binding) {
+  const seq = parseKeySequence(binding);
+  if (seq) return `${formatKeyCodeLabel(seq.first)}→${formatKeyCodeLabel(seq.second)}`;
   const { code: c, clicks } = parseKeyBinding(binding);
   const suffix = clicks > 1 ? `×${clicks}` : '';
   const named = { ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', PageUp: 'PgUp', PageDown: 'PgDn', ' ': 'Space' };
@@ -736,20 +745,38 @@ function formatKeyCodeLabel(binding) {
   return (letterOrDigit ? letterOrDigit[1] : c) + suffix;
 }
 
-// Long form for the keymap window and the diagnostics trace: "KeyP", "KeyP 雙擊", "KeyP 三擊"
+// Long form for the keymap window and the diagnostics trace: "KeyP", "KeyP 雙擊", "KeyP 三擊",
+// "KeyY 接 KeyX" (a sequence)
 function describeKeyBinding(binding) {
+  const seq = parseKeySequence(binding);
+  if (seq) return `${describeKeyBinding(seq.first)} 接 ${describeKeyBinding(seq.second)}`;
   const { code, clicks } = parseKeyBinding(binding);
   return clicks === 2 ? `${code} 雙擊` : clicks === 3 ? `${code} 三擊` : code;
 }
 
-// Highest click count bound to this key across all actions: 0 = key unused, 1 = single click only,
-// 2 or 3 = the key has a multi-click binding, so each press must wait to see whether another follows
+// "0.75" for 750 ms
+function formatSecondsShort(ms) {
+  return String(Math.round(ms / 10) / 100);
+}
+
+// The keymap window also shows how long a sequence waits for its second signal
+function describeKeyBindingWithWait(binding) {
+  const seq = parseKeySequence(binding);
+  return seq ? `${describeKeyBinding(binding)}（最多等 ${formatSecondsShort(seq.waitMs)} 秒）` : describeKeyBinding(binding);
+}
+
+// Highest click count bound to this key across all actions, the steps of sequences included:
+// 0 = key unused, 1 = single click only, 2 or 3 = the key has a multi-click binding, so each press
+// must wait to see whether another follows
 function maxClicksBoundToKey(code) {
   let max = 0;
   Object.values(state.keymap).forEach((info) => {
     (info.codes || []).forEach((binding) => {
-      const parsed = parseKeyBinding(binding);
-      if (parsed.code === code && parsed.clicks > max) max = parsed.clicks;
+      const seq = parseKeySequence(binding);
+      (seq ? [seq.first, seq.second] : [binding]).forEach((step) => {
+        const parsed = parseKeyBinding(step);
+        if (parsed.code === code && parsed.clicks > max) max = parsed.clicks;
+      });
     });
   });
   return max;
@@ -1009,7 +1036,7 @@ function describeKeymapSnapshot() {
     const codes = Array.isArray(info?.codes) ? info.codes : [];
     if (!codes.length) return;
     const label = KEYMAP_SHORT_LABELS[act] || act;
-    parts.push(`${label}=${codes.map((c) => describeKeyBinding(c)).join('/')}`);
+    parts.push(`${label}=${codes.map((c) => describeKeyBindingWithWait(c)).join('/')}`);
   });
   return parts.length ? parts.join('｜') : '（無綁定）';
 }
@@ -3496,6 +3523,14 @@ function bindAllEvents() {
   const modalKeymap = document.getElementById('modalKeymap');
   const btCatcher = document.getElementById('btKeyCatcher');
   let keymapNotice = '';
+  // Goes up whenever learning is started or cancelled in the keymap window
+  let learnSession = 0;
+  // While learning, a signal is not bound at once: a second signal that follows within
+  // KEY_SEQUENCE_LEARN_GAP_MS makes the binding a sequence, and the gap between the two is measured
+  // so that the wait fits this remote (see keySequenceWaitForGap). This is the first signal, waiting:
+  // { binding, lastPressAt, deadlineAt, session, timerId }
+  let learnHeld = null;
+  const isLearnHeldCurrent = (held) => Boolean(held && state.listeningKeyAction && held.session === learnSession);
 
   const focusBtKeyCatcher = () => {
     if (!btCatcher) return;
@@ -3539,7 +3574,7 @@ function bindAllEvents() {
       const codes = info.codes || [];
       const isListening = state.listeningKeyAction === k;
       const chipsHtml = codes.length > 0
-        ? codes.map((code, i) => `<button type="button" data-remove-idx="${i}" title="移除這個按鍵" class="px-1.5 py-0.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-500/60 font-mono text-[11px] text-amber-300 hover:text-rose-200 transition">${escapeHtml(describeKeyBinding(code))} <span class="text-slate-500">✕</span></button>`).join('')
+        ? codes.map((code, i) => `<button type="button" data-remove-idx="${i}" title="移除這個按鍵" class="px-1.5 py-0.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-500/60 font-mono text-[11px] text-amber-300 hover:text-rose-200 transition">${escapeHtml(describeKeyBindingWithWait(code))} <span class="text-slate-500">✕</span></button>`).join('')
         : '<span class="text-[11px] text-slate-500">尚未綁定按鍵</span>';
       const row = document.createElement('div');
       row.className = `p-3 rounded-2xl bg-slate-950 border ${isListening ? 'border-sky-400' : 'border-slate-800'} flex items-center justify-between gap-2`;
@@ -3549,12 +3584,14 @@ function bindAllEvents() {
           <div class="flex flex-wrap gap-1 mt-1">${chipsHtml}</div>
         </div>
         <button type="button" data-k="${k}" class="px-3 py-1.5 rounded-xl ${isListening ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 hover:bg-sky-500 hover:text-slate-950'} font-bold text-xs transition shrink-0">
-          ${isListening ? '按 1～3 下…(點此取消)' : '學習按鍵'}
+          ${isListening ? (isLearnHeldCurrent(learnHeld) ? `收到 ${escapeHtml(describeKeyBinding(learnHeld.binding))}，再等一下…(點此取消)` : '按 1～3 下…(點此取消)') : '學習按鍵'}
         </button>
       `;
       row.querySelector('[data-k]').addEventListener('click', () => {
         // Tapping the row that is already listening cancels it
         state.listeningKeyAction = isListening ? null : k;
+        // A signal still waiting for a possible second one belongs to the learning that just ended
+        learnSession += 1;
         keymapNotice = '';
         renderKeymapRows();
         // Must focus synchronously inside user click so iOS PWA grants hardware keyboard focus
@@ -3565,6 +3602,7 @@ function bindAllEvents() {
           const removed = codes.splice(Number(chip.dataset.removeIdx), 1)[0];
           state.listeningKeyAction = null;
           keymapNotice = `已移除「${info.label}」的按鍵 ${describeKeyBinding(removed)}`;
+          learnSession += 1;
           saveKeymapSync(state.keymap);
           refreshKeyHints();
           renderKeymapRows();
@@ -3633,36 +3671,51 @@ function bindAllEvents() {
   const keyupSwallowCodes = new Set();
   const MULTI_CLICK_WINDOW_MS = 350;
 
-  // `code` is a full binding here: a key code, or "code@2" / "code@3" for a double / triple click
-  const learnBoundKey = (code) => {
+  // `code` is a full binding here: a key code, "code@2" / "code@3" for a double / triple click, or a
+  // sequence of two of those ("KeyY > KeyX ~750"). `gapMs` is what was measured between the two
+  // signals of a sequence while it was learned.
+  const learnBoundKey = (code, { gapMs = null } = {}) => {
     const act = state.listeningKeyAction;
     const target = state.keymap[act];
     if (!act || !target) return;
     // One key drives one action: binding it here takes it away from wherever it was bound before,
     // otherwise the action later in the list would silently never fire
+    const identity = keyBindingIdentity(code);
     const takenFrom = [];
     Object.entries(state.keymap).forEach(([other, info]) => {
       if (other === act || !Array.isArray(info.codes)) return;
-      const at = info.codes.indexOf(code);
+      const at = info.codes.findIndex((c) => keyBindingIdentity(c) === identity);
       if (at >= 0) {
         info.codes.splice(at, 1);
         takenFrom.push(info.label);
       }
     });
-    // Newest binding goes first so the on-screen hint shows the key the user actually uses
-    target.codes = [code, ...(target.codes || []).filter((c) => c !== code)];
+    // Newest binding goes first so the on-screen hint shows the key the user actually uses.
+    // A sequence learned again replaces the earlier one: the newly measured wait is the one that counts.
+    target.codes = [code, ...(target.codes || []).filter((c) => keyBindingIdentity(c) !== identity)];
     const name = describeKeyBinding(code);
     keymapNotice = takenFrom.length > 0
       ? `按鍵 ${name} 原本綁在「${takenFrom.join('、')}」，已改綁到「${target.label}」`
       : `已將按鍵 ${name} 綁定到「${target.label}」`;
-    if (parseKeyBinding(code).clicks > 1) {
+    const seq = parseKeySequence(code);
+    if (seq) {
+      const waitText = formatSecondsShort(seq.waitMs);
+      const measured = gapMs === null ? '' : `兩個訊號隔了 ${formatSecondsShort(gapMs)} 秒，`;
+      keymapNotice += `。這是連續訊號：${measured}之後最多等 ${waitText} 秒。${describeKeyBinding(seq.first)} 單獨來的時候，它自己的功能會晚約 ${waitText} 秒才反應`;
+    }
+    if ((seq ? [seq.first, seq.second] : [code]).some((step) => parseKeyBinding(step).clicks > 1)) {
       keymapNotice += `。這顆鍵現在有連擊，它的單擊會晚約 ${MULTI_CLICK_WINDOW_MS / 1000} 秒才反應`;
     }
     state.listeningKeyAction = null;
     saveKeymapSync(state.keymap);
     refreshKeyHints();
     renderKeymapRows();
-    showGiantHud('⌨️', `已綁定 ${name}`, target.label, 'border-emerald-400/90');
+    // The notice sits at the top of the list and may be scrolled out of view: what was measured for a
+    // sequence is shown here too
+    const hudSub = seq
+      ? `${gapMs === null ? '' : `兩個訊號隔了 ${formatSecondsShort(gapMs)} 秒，`}之後最多等 ${formatSecondsShort(seq.waitMs)} 秒｜${describeKeyBinding(seq.first)} 單獨來時也晚這麼久才反應`
+      : target.label;
+    showGiantHud('⌨️', `已綁定 ${name}`, hudSub, 'border-emerald-400/90', seq ? 3500 : undefined);
   };
 
   // --- Multi-click (double / triple click) detection ---
@@ -3674,19 +3727,179 @@ function bindAllEvents() {
   let pendingClickTimerId = null;
   let pendingClickIsLearning = false;
   let pendingClickSource = '';
+  // When the first and the latest press of the count arrived: a sequence measures its gap with these
+  let pendingClickFirstAt = 0;
+  let pendingClickLastAt = 0;
+  // Which learning the count belongs to (see learnSession)
+  let pendingClickSession = 0;
 
   const findActionForBinding = (binding) =>
     KEY_ACTION_ORDER.find((act) => (state.keymap[act]?.codes || []).includes(binding));
 
-  const runKeyAction = (action, trigger = '') => {
+  // `pressedAt`: when the key was pressed, for an action that runs later than that (a press that was
+  // counted or held first). The action is then judged by that moment (see runWithKeyPressLag).
+  const runKeyAction = (action, trigger = '', pressedAt = 0) => {
     // The volume mode comes first: while it is open, the keys of three actions change the volume
     // instead, and "音量模式" itself never has another meaning (see js/volume.js)
     if (handleVolumeKeyAction(action, trigger)) return;
-    if (action === 'play') {
-      actionTogglePlayPause(trigger);
-    } else if (typeof keyActionHandlers[action] === 'function') {
-      keyActionHandlers[action](trigger);
+    runWithKeyPressLag(pressedAt ? Date.now() - pressedAt : 0, () => {
+      if (action === 'play') {
+        actionTogglePlayPause(trigger);
+      } else if (typeof keyActionHandlers[action] === 'function') {
+        keyActionHandlers[action](trigger);
+      }
+    });
+  };
+
+  // --- Sequences: two signals in a row as one gesture (see parseKeySequence in state-storage.js) ---
+  // What the multi-click count above hands over is a "signal": a key code with its click count.
+  // The first signal of a learned sequence cannot act at once, because the second one may still be on
+  // its way. It is held back until the sequence's wait is over. The second signal in time makes the
+  // gesture; nothing, or any other signal, lets the held one do its own job first.
+  // { binding, source, firstPressAt, lastPressAt, deadlineAt, timerId }; timerId is null once the wait
+  // is over and only a press that came in time and is still being counted keeps it here
+  let heldStep = null;
+
+  const sequencesStartingWith = (binding) => {
+    const found = [];
+    KEY_ACTION_ORDER.forEach((action) => {
+      (state.keymap[action]?.codes || []).forEach((bound) => {
+        const seq = parseKeySequence(bound);
+        if (seq && seq.first === binding) found.push({ action, bound, second: seq.second, waitMs: seq.waitMs });
+      });
+    });
+    return found;
+  };
+
+  // The held signal does its own job after all. `why` goes to the key trace.
+  const releaseHeldStep = (why) => {
+    const held = heldStep;
+    if (!held) return;
+    heldStep = null;
+    if (held.timerId) clearTimeout(held.timerId);
+    const name = describeKeyBinding(held.binding);
+    if (state.listeningKeyAction) {
+      logKeyEvent(`${name} → 略過（等待期間開始學習按鍵）`);
+      return;
     }
+    const action = findActionForBinding(held.binding);
+    if (!action) {
+      logKeyEvent(`${name} → ${why}，它自己沒有綁定動作`);
+      return;
+    }
+    logKeyEvent(`${name} → ${why}，執行它自己的動作：${state.keymap[action]?.label || action}`);
+    runKeyAction(action, held.source ? `按鍵 ${name}（${held.source}）` : `按鍵 ${name}`, held.firstPressAt);
+  };
+
+  const onHeldStepTimeout = () => {
+    const held = heldStep;
+    if (!held) return;
+    held.timerId = null;
+    // A press that came in time is still being counted (double / triple click): its result decides
+    if (pendingClickCode !== null && !pendingClickIsLearning && pendingClickFirstAt <= held.deadlineAt) return;
+    releaseHeldStep('沒有接著來的訊號');
+  };
+
+  // A signal outside learning. `trace` writes to the trace line of the key event that caused it
+  // (a signal that was counted first has none and gets a line of its own).
+  const dispatchResolvedBinding = (binding, { source = '', firstPressAt = Date.now(), lastPressAt = firstPressAt, trace = null } = {}) => {
+    const name = describeKeyBinding(binding);
+    const say = trace || ((text) => logKeyEvent(`${name} → ${text}`));
+
+    if (heldStep) {
+      const held = heldStep;
+      const match = sequencesStartingWith(held.binding)
+        .find((seq) => seq.second === binding && firstPressAt <= held.lastPressAt + seq.waitMs);
+      if (match) {
+        heldStep = null;
+        if (held.timerId) clearTimeout(held.timerId);
+        const seqName = describeKeyBinding(match.bound);
+        const gapText = formatSecondsShort(Math.max(0, firstPressAt - held.lastPressAt));
+        say(`接在 ${describeKeyBinding(held.binding)} 之後 ${gapText} 秒，算成連續訊號「${seqName}」→ 執行動作：${state.keymap[match.action]?.label || match.action}`);
+        runKeyAction(match.action, source ? `按鍵 ${seqName}（${source}）` : `按鍵 ${seqName}`, held.firstPressAt);
+        return;
+      }
+      releaseHeldStep('接著來的不是連續訊號的第二個訊號');
+    }
+
+    const sequences = sequencesStartingWith(binding);
+    if (sequences.length > 0) {
+      const waitMs = Math.max(...sequences.map((seq) => seq.waitMs));
+      const deadlineAt = lastPressAt + waitMs;
+      heldStep = {
+        binding,
+        source,
+        firstPressAt,
+        lastPressAt,
+        deadlineAt,
+        timerId: setTimeout(onHeldStepTimeout, Math.max(0, deadlineAt - Date.now()))
+      };
+      const seconds = [...new Set(sequences.map((seq) => describeKeyBinding(seq.second)))].join('、');
+      say(`先等最多 ${formatSecondsShort(waitMs)} 秒：${seconds} 接著來就算連續訊號，沒來才執行它自己的動作`);
+      return;
+    }
+
+    const action = findActionForBinding(binding);
+    if (!action) {
+      say('這個按法沒有綁定任何動作');
+      return;
+    }
+    say(`執行動作：${state.keymap[action]?.label || action}`);
+    runKeyAction(action, source ? `按鍵 ${name}（${source}）` : `按鍵 ${name}`, firstPressAt);
+  };
+
+  // Learning a sequence (see learnHeld above)
+  const cancelLearnHeld = () => {
+    if (learnHeld?.timerId) clearTimeout(learnHeld.timerId);
+    learnHeld = null;
+  };
+
+  const onLearnHeldTimeout = () => {
+    const held = learnHeld;
+    if (!held) return;
+    held.timerId = null;
+    // A press that came in time is still being counted: it will be the second signal
+    if (pendingClickCode !== null && pendingClickIsLearning && pendingClickFirstAt <= held.deadlineAt) return;
+    learnHeld = null;
+    // Learning was cancelled, or started again for another row, in the meantime
+    if (!isLearnHeldCurrent(held)) return;
+    logKeyEvent(`${describeKeyBinding(held.binding)} → 沒有接著來的訊號，學習綁定到「${state.keymap[state.listeningKeyAction]?.label || ''}」`);
+    learnBoundKey(held.binding);
+  };
+
+  // A signal while learning
+  const learnResolvedBinding = (binding, firstPressAt, lastPressAt) => {
+    const name = describeKeyBinding(binding);
+    const label = state.keymap[state.listeningKeyAction]?.label || '';
+    const held = learnHeld;
+    cancelLearnHeld();
+    if (isLearnHeldCurrent(held)) {
+      const heldName = describeKeyBinding(held.binding);
+      const gapMs = Math.max(0, firstPressAt - held.lastPressAt);
+      const sequence = firstPressAt <= held.deadlineAt
+        ? makeKeySequence(held.binding, binding, keySequenceWaitForGap(gapMs))
+        : '';
+      if (sequence) {
+        logKeyEvent(`${name} → 接在 ${heldName} 之後 ${formatSecondsShort(gapMs)} 秒，學習綁定連續訊號「${describeKeyBinding(sequence)}」到「${label}」`);
+        learnBoundKey(sequence, { gapMs });
+        return;
+      }
+      // Too late (the timer was held up), or a key code that cannot be part of a sequence
+      logKeyEvent(`${name} → 不算連續訊號；${heldName} 學習綁定到「${label}」`);
+      learnBoundKey(held.binding);
+      return;
+    }
+    const deadlineAt = lastPressAt + KEY_SEQUENCE_LEARN_GAP_MS;
+    learnHeld = {
+      binding,
+      lastPressAt,
+      deadlineAt,
+      session: learnSession,
+      timerId: setTimeout(onLearnHeldTimeout, Math.max(0, deadlineAt - Date.now()))
+    };
+    logKeyEvent(`${name} → 學習中：收到了，再等 ${KEY_SEQUENCE_LEARN_GAP_MS / 1000} 秒看有沒有接著來的訊號`);
+    keymapNotice = `收到 ${name}。再等 ${KEY_SEQUENCE_LEARN_GAP_MS / 1000} 秒：有另一個訊號接著來，就把兩個一起綁成連續訊號；沒有就只綁這一個`;
+    renderKeymapRows();
   };
 
   const resolvePendingClicks = () => {
@@ -3698,6 +3911,9 @@ function bindAllEvents() {
     const count = pendingClickCount;
     const wasLearning = pendingClickIsLearning;
     const source = pendingClickSource;
+    const firstPressAt = pendingClickFirstAt;
+    const lastPressAt = pendingClickLastAt;
+    const session = pendingClickSession;
     pendingClickCode = null;
     pendingClickCount = 0;
     pendingClickIsLearning = false;
@@ -3706,35 +3922,36 @@ function bindAllEvents() {
 
     const binding = makeKeyBinding(code, count);
     const name = describeKeyBinding(binding);
-    // The keymap window may have been opened, closed or cancelled while the presses were being counted
-    if (wasLearning !== Boolean(state.listeningKeyAction)) {
+    // The keymap window may have been opened, closed or cancelled while the presses were being counted,
+    // or learning was cancelled and started again: the press belongs to the learning that ended
+    if (wasLearning !== Boolean(state.listeningKeyAction) || (wasLearning && session !== learnSession)) {
       logKeyEvent(`${name} → 略過（學習狀態在連擊計數期間改變了）`);
+      // A signal that waited for this press must not stay behind
+      if (!isLearnHeldCurrent(learnHeld)) cancelLearnHeld();
+      if (heldStep && !heldStep.timerId) releaseHeldStep('學習狀態改變了');
       return;
     }
     if (wasLearning) {
-      logKeyEvent(`${name} → 學習綁定到「${state.keymap[state.listeningKeyAction]?.label || ''}」`);
-      learnBoundKey(binding);
+      learnResolvedBinding(binding, firstPressAt, lastPressAt);
       return;
     }
-    const action = findActionForBinding(binding);
-    if (!action) {
-      logKeyEvent(`${name} → 這個按法沒有綁定任何動作`);
-      return;
-    }
-    logKeyEvent(`${name} → 執行動作：${state.keymap[action]?.label || action}`);
-    runKeyAction(action, source ? `按鍵 ${name}（${source}）` : `按鍵 ${name}`);
+    dispatchResolvedBinding(binding, { source, firstPressAt, lastPressAt });
   };
 
   const registerKeyClick = (code, maxClicks, isLearning, inputSource = '') => {
     // A press of a different key ends the count for the previous one right away
-    if (pendingClickCode !== null && (pendingClickCode !== code || pendingClickIsLearning !== isLearning)) {
+    if (pendingClickCode !== null && (pendingClickCode !== code || pendingClickIsLearning !== isLearning || pendingClickSession !== learnSession)) {
       resolvePendingClicks();
     }
     if (pendingClickTimerId) clearTimeout(pendingClickTimerId);
     pendingClickTimerId = null;
+    const now = Date.now();
+    if (pendingClickCount === 0) pendingClickFirstAt = now;
+    pendingClickLastAt = now;
     pendingClickCode = code;
     pendingClickCount += 1;
     pendingClickIsLearning = isLearning;
+    pendingClickSession = learnSession;
     pendingClickSource = inputSource || pendingClickSource;
     if (pendingClickCount >= maxClicks) {
       resolvePendingClicks();
@@ -3749,12 +3966,13 @@ function bindAllEvents() {
     const nth = (pendingClickCode === code && pendingClickIsLearning === isLearning ? pendingClickCount : 0) + 1;
 
     if (isLearning) {
-      trace(`學習中：第 ${nth} 下（停 ${MULTI_CLICK_WINDOW_MS / 1000} 秒後綁定，連按可綁雙擊 / 三擊）`);
+      const after = isLearnHeldCurrent(learnHeld) ? `接在 ${describeKeyBinding(learnHeld.binding)} 之後，` : '';
+      trace(`學習中：${after}第 ${nth} 下（連按可綁雙擊 / 三擊；${KEY_SEQUENCE_LEARN_GAP_MS / 1000} 秒內接著來的另一個訊號會一起綁成連續訊號）`);
       registerKeyClick(code, MAX_KEY_CLICKS, true, inputSource);
       return;
     }
 
-    // An open volume mode stays open while this press is counted or carried out
+    // An open volume mode stays open while this press is counted, held or carried out
     noteVolumeModeKeyPress();
 
     const maxClicks = maxClicksBoundToKey(code);
@@ -3764,13 +3982,10 @@ function bindAllEvents() {
       return;
     }
 
-    // Single-click-only key: act at once
+    // Single-click-only key: nothing to count, the signal is complete
     if (pendingClickCode !== null) resolvePendingClicks();
-    const action = findActionForBinding(code);
-    if (!action) return;
-    trace(`執行動作：${state.keymap[action]?.label || action}`);
-    const name = describeKeyBinding(code);
-    runKeyAction(action, inputSource ? `按鍵 ${name}（${inputSource}）` : `按鍵 ${name}`);
+    const now = Date.now();
+    dispatchResolvedBinding(code, { source: inputSource, firstPressAt: now, lastPressAt: now, trace });
   };
 
   // --- Input event trace (shown in the diagnostics viewer) ---
