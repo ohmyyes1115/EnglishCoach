@@ -4265,9 +4265,64 @@ function bindAllEvents() {
     return true;
   };
 
+  // Interactive controls handle their own click/focus: blank-space pointerup/touchend must not move
+  // focus ahead of their upcoming click (on iOS Safari, focusing another element in touchend can
+  // interfere with the synthetic click on a button or control)
+  const BLANK_TAP_SKIP_SELECTOR = 'button, a, input, textarea, select, label, summary, [contenteditable="true"], [role="button"], .cursor-pointer, .word-token, .word-chip, #levelGestureOverlay';
+  const BLANK_TAP_MAX_TRAVEL_PX = 10;
+  const BLANK_TAP_MAX_MS = 700;
+
+  const shouldRestoreBtCatcherOnBlankTap = (target) => {
+    if (!shouldRestoreBtCatcherOnClick(target)) return false;
+    if (target instanceof Element && target.closest(BLANK_TAP_SKIP_SELECTOR)) return false;
+    return true;
+  };
+
   document.addEventListener('click', (e) => {
     if (shouldRestoreBtCatcherOnClick(e.target)) focusBtKeyCatcher();
   });
+
+  // iPhone does not send `click` for a tap on an empty part of the page, so tapping blank space
+  // after opening the PWA otherwise could not arm #btKeyCatcher. A short, still single-finger tap
+  // restores focus via pointerup (with touchend fallback for iOS WebKit versions that only grant
+  // focus inside touch events), while scrolls, swipes and long presses stay untouched.
+  let blankPointerTap = null;
+  document.addEventListener('pointerdown', (e) => {
+    blankPointerTap = e.isPrimary ? { id: e.pointerId, x: e.clientX, y: e.clientY, atMs: Date.now() } : null;
+  }, { passive: true });
+  document.addEventListener('pointercancel', () => { blankPointerTap = null; }, { passive: true });
+  document.addEventListener('pointerup', (e) => {
+    const press = blankPointerTap;
+    blankPointerTap = null;
+    if (!press || e.pointerId !== press.id) return;
+    if (Date.now() - press.atMs > BLANK_TAP_MAX_MS) return;
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > BLANK_TAP_MAX_TRAVEL_PX) return;
+    if (shouldRestoreBtCatcherOnBlankTap(e.target)) focusBtKeyCatcher();
+  }, { passive: true });
+
+  let blankTouchTap = null;
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) {
+      blankTouchTap = null;
+      return;
+    }
+    const t = e.touches[0];
+    blankTouchTap = { id: t.identifier, x: t.clientX, y: t.clientY, atMs: Date.now() };
+  }, { passive: true });
+  document.addEventListener('touchcancel', () => { blankTouchTap = null; }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    const press = blankTouchTap;
+    blankTouchTap = null;
+    if (!press || e.touches.length > 0) return;
+    const t = Array.from(e.changedTouches || []).find((ct) => ct.identifier === press.id);
+    if (!t) return;
+    if (Date.now() - press.atMs > BLANK_TAP_MAX_MS) return;
+    if (Math.hypot(t.clientX - press.x, t.clientY - press.y) > BLANK_TAP_MAX_TRAVEL_PX) return;
+    if (document.activeElement !== btCatcher && shouldRestoreBtCatcherOnBlankTap(e.target)) {
+      focusBtKeyCatcher();
+    }
+  }, { passive: true });
+
   // The control buttons also act on a press that slid a little, and then no click follows
   ['btnControlPrev', 'btnControlPlay', 'btnControlNext', 'btnControlSpeed'].forEach((id) => {
     safeOn(id, 'pointerup', focusBtKeyCatcher);
