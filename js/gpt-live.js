@@ -1720,7 +1720,13 @@ function finishEndedCallUI({
   hudTitle = '通話已結束',
   hudTone = 'border-emerald-400/90'
 } = {}) {
+  const wasReportMode = Boolean(liveState.reportMode);
   hideGptLiveModalSurface();
+  // Report mode is entered while paused (that is how Live 問這句 switches from explain to report),
+  // so after an established report call ends, resume playback automatically when a pack is loaded.
+  if (hadCall && wasEstablished && wasReportMode && !liveState.resumePlaybackMode) {
+    liveState.resumePlaybackMode = isWordPracticeActive() ? 'word' : 'main';
+  }
   const willResume = hadCall ? scheduleResumePlaybackAfterCall() : false;
   if (!hadCall) {
     liveState.resumePlaybackMode = null;
