@@ -1337,7 +1337,7 @@ function appendSettlementCard(snap, ledger, reason) {
 
   const header = document.createElement('div');
   header.className = 'flex items-center justify-between gap-2 font-black text-amber-300';
-  header.innerHTML = `<span>🧾 本通通話費用結算</span><span class="font-mono">$${snap.costUsd.toFixed(4)}（約 NT$${snap.costTwd.toFixed(1)}）</span>`;
+  header.innerHTML = `<span>🧾 本通通話費用結算<span class="live-stamp ml-1.5 font-mono font-semibold opacity-75">${formatClock(Date.now())}</span></span><span class="font-mono">$${snap.costUsd.toFixed(4)}（約 NT$${snap.costTwd.toFixed(1)}）</span>`;
 
   const lines = [
     `總時長 ${formatDurationMMSS(snap.elapsedSec)} ｜ Active ${formatDurationMMSS(snap.activeSec)}（計費 ${Math.round(snap.billableActiveSec)}s）｜ Standby ${formatDurationMMSS(snap.standbySec)}`
@@ -1925,6 +1925,8 @@ function cleanupLiveResources(settleReason = '') {
   liveState.pendingAutoPromptText = '';
   liveState.pendingAutoCommentary = '';
   liveState.pendingAutoPromptSent = false;
+  liveState.lastSpeaker = '';
+  liveState.lastBubbleEl = null;
   resetBillingTrackers();
   liveState.status = 'idle';
   liveState.closeResolve = null;
