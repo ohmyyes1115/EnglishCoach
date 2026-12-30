@@ -163,8 +163,7 @@ function registerMediaSessionHandlers() {
     safeSet('play', () => {
       if (interceptedByOtherMode('mediaPlay')) return;
       if (!state.isPlaying) {
-        const resumeFrom = state.pausedOffsetSec || 0;
-        playCurrentSentenceClip(resumeFrom > 0.08, resumeFrom);
+        resumePlaybackInPlace();
       }
     });
     safeSet('pause', () => {
@@ -391,10 +390,59 @@ const ZH_SPEAK_AFTER_CUE_MS = 150;
 // When the tone never reports its end (dropped, context would not resume)
 const ZH_SPEAK_CUE_HOLD_MAX_MS = 2500;
 let gapSpeechCueHoldLogged = false;
-let gapSpeech = null; // { pollId, utter, finish, logStopDiag, holdForCue, cueDone, cueTimerId } while the built-in voice is reading a translation
+let gapSpeech = null; // { pollId, utter, finish, logStopDiag, holdForCue, cueDone, cueTimerId, getResumeInfo } while the built-in voice is reading a translation
+// Sub-phase while state.isInGap is true: '' | 'gap' (shadowing silence) | 'zh' (reading Chinese) | 'postZh' (brief pause after Chinese)
+let activeGapSubPhase = '';
+// Saved when paused during the post-clip phase so Play resumes Chinese or advances to the next repetition
+// instead of replaying the finished English clip from 00:00.
+// { phase: 'gap' | 'zh' | 'postZh', pack, index, repeatCount, zhText, rawZh, fromMiddle }
+let pausedGapResume = null;
 let gapSpeechPrimed = false;
 let gapSpeechDiagCount = 0;
 let gapSpeechFailureLogCount = 0;
+
+function clearPausedGapState() {
+  pausedGapResume = null;
+  state.pausedPhase = '';
+}
+
+function getActivePausedGapResume() {
+  if (!pausedGapResume) {
+    if (state.pausedPhase) state.pausedPhase = '';
+    return null;
+  }
+  const curItem = state.currentPack?.items?.[state.currentIndex] || null;
+  if (
+    pausedGapResume.pack !== state.currentPack
+    || pausedGapResume.index !== state.currentIndex
+    || pausedGapResume.item !== curItem
+    || pausedGapResume.repeatCount !== state.repeatCountCurrent
+  ) {
+    clearPausedGapState();
+    return null;
+  }
+  if (state.pausedPhase !== pausedGapResume.phase) {
+    state.pausedPhase = pausedGapResume.phase;
+  }
+  return pausedGapResume;
+}
+
+export function getPausedGapPhase() {
+  return getActivePausedGapResume()?.phase || '';
+}
+
+// Slices remaining Chinese text from the last onboundary charIndex; returns empty text if only
+// trailing punctuation remains, or the full text when charIndex is 0 (voice did not fire onboundary).
+export function extractRemainingChinese(spokenText, charIndex) {
+  const full = String(spokenText || '').trim();
+  if (!full) return { text: '', fromMiddle: false };
+  const idx = Math.max(0, Math.min(full.length, Math.floor(Number(charIndex) || 0)));
+  if (idx <= 0) return { text: full, fromMiddle: false };
+  const trimmed = full.slice(idx).replace(/^[\s，,、。；;：:！？!?—\-…．.·]+/, '').trim();
+  const hasSpeakable = /[^\s，,、。；;：:！？!?—\-…．.·（）()「」『』《》""''【】\[\]]/.test(trimmed);
+  if (!trimmed || !hasSpeakable) return { text: '', fromMiddle: true };
+  return { text: trimmed, fromMiddle: true };
+}
 
 function getSpeechSynth() {
   try {
@@ -617,7 +665,7 @@ function speakChineseThen(text, onDone) {
   }
   stopGapSpeech();
 
-  const session = { pollId: null, utter: null, finish: null, logStopDiag: null, holdForCue: null, cueDone: null, cueTimerId: null, heldForCue: false };
+  const session = { pollId: null, utter: null, finish: null, logStopDiag: null, holdForCue: null, cueDone: null, cueTimerId: null, heldForCue: false, getResumeInfo: null };
   // Generous ceiling for a voice that reports neither an end nor an error
   const maxMs = Math.min(30000, 4000 + spokenText.length * 450);
   const sanitized = spokenText !== String(text || '').trim();
@@ -630,8 +678,11 @@ function speakChineseThen(text, onDone) {
   let onEndFired = false;
   let seenBusy = false;
   let lastError = '';
+  let lastBoundaryCharIdx = 0;
   let currentVoiceLabel = '系統預設(zh-TW)';
   let usedExplicitVoice = false;
+
+  session.getResumeInfo = () => extractRemainingChinese(spokenText, lastBoundaryCharIdx);
 
   const formatAttemptDiag = () => {
     const elapsedMs = Date.now() - startedAtMs;
@@ -700,6 +751,7 @@ function speakChineseThen(text, onDone) {
     onEndFired = false;
     seenBusy = false;
     lastError = '';
+    lastBoundaryCharIdx = 0;
     session.systemPauseAbsorbed = false;
 
     let voiceInfo;
@@ -733,6 +785,13 @@ function speakChineseThen(text, onDone) {
         gapSpeechOnStartSupported = true;
         if (attemptIndex > 0 && !usedExplicitVoice) {
           avoidExplicitChineseVoice = true;
+        }
+      };
+      utter.onboundary = (ev) => {
+        if (gapSpeech !== session || session.utter !== utter) return;
+        const ci = Number(ev?.charIndex);
+        if (Number.isFinite(ci) && ci >= 0 && ci <= spokenText.length) {
+          lastBoundaryCharIdx = Math.max(lastBoundaryCharIdx, ci);
         }
       };
       utter.onend = () => {
@@ -938,6 +997,7 @@ function leaveGapSpeechForBackground() {
 // ==========================================
 export function stopAllAudioTimers() {
   const stoppedGap = stopGapSpeech();
+  activeGapSubPhase = '';
   if (gapTimerId) {
     clearTimeout(gapTimerId);
     gapTimerId = null;
@@ -963,9 +1023,17 @@ export function describePlaybackSnapshot() {
   const audio = document.getElementById('masterAudio');
   const ka = document.getElementById('keepAliveAudio');
   const t = (n) => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : '?');
+  const pausedGap = !state.isPlaying ? getPausedGapPhase() : '';
+  const phaseLabel = state.isInGap
+    ? (gapSpeech ? '唸中文中' : (activeGapSubPhase === 'postZh' ? '唸完中文中' : '留白中'))
+    : (pausedGap === 'zh'
+      ? '暫停於唸中文'
+      : (pausedGap === 'gap'
+        ? '暫停於留白'
+        : (pausedGap === 'postZh' ? '暫停於句尾' : '念句中')));
   const parts = [
     `#${state.currentIndex + 1} 第${state.repeatCountCurrent}遍`,
-    state.isInGap ? (gapSpeech ? '唸中文中' : '留白中') : '念句中',
+    phaseLabel,
     primeQuietStart ? '靜音起播中' : '',
     audio ? `主音軌 ${audio.paused ? '暫停' : '播放'} ${t(audio.currentTime)}/${t(audio.duration)}s ready${audio.readyState}${audio.ended ? ' ended' : ''}${audio.error ? ` err${audio.error.code}` : ''}` : '無主音軌',
     ka ? `靜音軌 ${ka.paused ? '暫停' : '播放'}` : '',
@@ -1001,23 +1069,82 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
   playbackAttemptId++;
   recoveryInProgress = false;
   const wasInGap = state.isInGap;
+  const gapSubPhaseBeforeStop = activeGapSubPhase;
+  const speechResumeBeforeStop = gapSpeech?.getResumeInfo ? gapSpeech.getResumeInfo() : null;
   const audio = document.getElementById('masterAudio');
   const quietStart = cancelSpeechPrimeQuietStart();
 
-  if (quietStart) {
-    // Paused during the muted start: nothing of the clip was heard yet
-    state.pausedOffsetSec = quietStart.offsetSec;
-  } else if (wasInGap) {
-    state.pausedOffsetSec = 0;
-  } else if (activeWebAudioSource && activeWebAudioCtx && activeWebAudioCtx.state === 'running') {
-    const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * (webAudioSpeed || effectiveSpeed());
-    state.pausedOffsetSec = Math.min(webAudioDuration, webAudioStartOffset + elapsed);
-  } else if (audio && !audio.paused && audio.currentTime > 0) {
-    state.pausedOffsetSec = audio.currentTime;
-  } else if (audio && audio.currentTime > 0 && !audio.ended) {
-    state.pausedOffsetSec = audio.currentTime;
-  } else if (lastObservedAudioTime > 0) {
-    state.pausedOffsetSec = lastObservedAudioTime;
+  if (wasPlaying) {
+    if (quietStart) {
+      // Paused during the muted start: nothing of the clip was heard yet
+      clearPausedGapState();
+      state.pausedOffsetSec = quietStart.offsetSec;
+    } else if (wasInGap) {
+      state.pausedOffsetSec = 0;
+      const item = state.currentPack?.items?.[state.currentIndex] || null;
+      const rawZh = String(item?.zh || '').trim();
+      if (speechResumeBeforeStop) {
+        pausedGapResume = speechResumeBeforeStop.text
+          ? {
+            phase: 'zh',
+            pack: state.currentPack,
+            index: state.currentIndex,
+            item,
+            repeatCount: state.repeatCountCurrent,
+            zhText: speechResumeBeforeStop.text,
+            rawZh,
+            fromMiddle: Boolean(speechResumeBeforeStop.fromMiddle)
+          }
+          : {
+            phase: 'postZh',
+            pack: state.currentPack,
+            index: state.currentIndex,
+            item,
+            repeatCount: state.repeatCountCurrent,
+            zhText: '',
+            rawZh,
+            fromMiddle: false
+          };
+      } else if (gapSubPhaseBeforeStop === 'postZh') {
+        pausedGapResume = {
+          phase: 'postZh',
+          pack: state.currentPack,
+          index: state.currentIndex,
+          item,
+          repeatCount: state.repeatCountCurrent,
+          zhText: '',
+          rawZh,
+          fromMiddle: false
+        };
+      } else {
+        pausedGapResume = {
+          phase: 'gap',
+          pack: state.currentPack,
+          index: state.currentIndex,
+          item,
+          repeatCount: state.repeatCountCurrent,
+          zhText: '',
+          rawZh,
+          fromMiddle: false
+        };
+      }
+      state.pausedPhase = pausedGapResume.phase;
+    } else {
+      clearPausedGapState();
+      if (activeWebAudioSource && activeWebAudioCtx && activeWebAudioCtx.state === 'running') {
+        const elapsed = (activeWebAudioCtx.currentTime - webAudioStartTimestamp) * (webAudioSpeed || effectiveSpeed());
+        state.pausedOffsetSec = Math.min(webAudioDuration, webAudioStartOffset + elapsed);
+      } else if (audio && !audio.paused && audio.currentTime > 0) {
+        state.pausedOffsetSec = audio.currentTime;
+      } else if (audio && audio.currentTime > 0 && !audio.ended) {
+        state.pausedOffsetSec = audio.currentTime;
+      } else if (lastObservedAudioTime > 0) {
+        state.pausedOffsetSec = lastObservedAudioTime;
+      }
+    }
+  } else {
+    // Already paused: keep any valid paused Chinese/gap state intact instead of overwriting it
+    getActivePausedGapResume();
   }
 
   stopAllAudioTimers();
@@ -1043,11 +1170,22 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
   if (shouldLogInternal) {
     logInternalPause(reasonLabel, opts?.trigger, snapshotBeforePause);
   }
-  playerCallbacks.onUpdatePlayPauseUI(`${reasonLabel} (${formatTimeSec(state.pausedOffsetSec)})`);
+  const pausedGapPhase = getPausedGapPhase();
+  const pausedWhere = pausedGapPhase === 'zh'
+    ? '唸中文'
+    : (pausedGapPhase === 'gap'
+      ? '留白中'
+      : (pausedGapPhase === 'postZh' ? '將進下遍' : formatTimeSec(state.pausedOffsetSec)));
+  playerCallbacks.onUpdatePlayPauseUI(`${reasonLabel} (${pausedWhere})`);
 }
 
 export function resumePlaybackInPlace() {
   if (state.isPlaying || !state.currentPack || !state.currentPack.items.length) return false;
+  const savedGap = getActivePausedGapResume();
+  if (savedGap) {
+    resumePausedGapPlayback(savedGap);
+    return true;
+  }
   const resumeFrom = state.pausedOffsetSec || 0;
   playCurrentSentenceClip(resumeFrom > 0.08, resumeFrom);
   return true;
@@ -1323,6 +1461,7 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   recoveryInProgress = false;
   watchdogRetryCount = 0;
 
+  clearPausedGapState();
   const stoppedGapSpeech = stopAllAudioTimers();
   stopGapKeepAlive();
 
@@ -1367,6 +1506,97 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   startProgressLoop();
 }
 
+function proceedAfterClipGap(expectedAttemptId) {
+  if (!state.isPlaying || expectedAttemptId !== playbackAttemptId) return;
+  activeGapSubPhase = '';
+  state.isInGap = false;
+  stopGapKeepAlive();
+  const repeatTarget = effectiveRepeatTarget();
+  if (repeatTarget >= 999 || state.repeatCountCurrent < repeatTarget) {
+    state.repeatCountCurrent++;
+    playCurrentSentenceClip(true, 0);
+  } else {
+    const fromIndex = state.currentIndex;
+    const nextIndex = stepSentenceIndex(fromIndex, 1);
+    state.repeatCountCurrent = 1;
+    state.currentIndex = nextIndex;
+    lastAutoAdvance = state.currentPack
+      ? { pack: state.currentPack, fromIndex, toIndex: nextIndex, atMs: Date.now() }
+      : null;
+    manualJumpTarget = null;
+    savePrefsSync();
+    playCurrentSentenceClip(false, 0);
+  }
+}
+
+function startGapChineseThenProceed(zhText, expectedAttemptId) {
+  if (!state.isPlaying || expectedAttemptId !== playbackAttemptId) return;
+  if (!zhText) {
+    proceedAfterClipGap(expectedAttemptId);
+    return;
+  }
+  state.isInGap = true;
+  activeGapSubPhase = 'zh';
+  // The built-in voice takes over the phone's audio output, and iOS pauses any audio element that is
+  // playing at that moment. With the silent keep-alive track running, that pause looked like "paused
+  // from the Control Center" and stopped playback at the end of the clip. So the track is stopped
+  // here first; the voice itself keeps the audio output busy while it reads.
+  stopGapKeepAlive();
+  playerCallbacks.onUpdatePlayPauseUI('唸中文翻譯...');
+  speakChineseThen(zhText, () => {
+    if (!state.isPlaying || expectedAttemptId !== playbackAttemptId) return;
+    activeGapSubPhase = 'postZh';
+    gapTimerId = setTimeout(() => proceedAfterClipGap(expectedAttemptId), ZH_SPEAK_PAUSE_AFTER_MS);
+  });
+}
+
+function resumePausedGapPlayback(saved) {
+  clearPausedGapState();
+  const attemptId = ++playbackAttemptId;
+  recoveryInProgress = false;
+  watchdogRetryCount = 0;
+  stopAllAudioTimers();
+  stopGapKeepAlive();
+
+  state.isPlaying = true;
+  state.isInGap = true;
+  state.pausedOffsetSec = 0;
+  syncScreenWakeLock();
+  playerCallbacks.onRenderMainStage();
+  updateMediaSessionMetadata();
+  setMediaSessionPlaybackState('playing');
+
+  const item = state.currentPack?.items?.[state.currentIndex];
+  const dur = Number(item?.durationSec) || 2.8;
+  renderProgressBarAt(dur, dur);
+
+  if (saved.phase === 'zh') {
+    const allowedZh = chineseToSpeakAfterGap(item);
+    if (allowedZh) {
+      // If the user edited the Chinese translation while paused, read the updated text from the start
+      const zhToRead = (saved.rawZh && allowedZh !== saved.rawZh) ? allowedZh : saved.zhText;
+      if (zhToRead) {
+        startGapChineseThenProceed(zhToRead, attemptId);
+        return 'zh';
+      }
+    }
+    proceedAfterClipGap(attemptId);
+    return 'next';
+  }
+  if (saved.phase === 'gap') {
+    const zhText = chineseToSpeakAfterGap(item);
+    if (zhText) {
+      startGapChineseThenProceed(zhText, attemptId);
+      return 'zh';
+    }
+    proceedAfterClipGap(attemptId);
+    return 'next';
+  }
+  // saved.phase === 'postZh': Chinese already finished, move straight to the next repeat / sentence
+  proceedAfterClipGap(attemptId);
+  return 'next';
+}
+
 export function handleClipEnded() {
   if (!state.isPlaying || state.isInGap) return;
   // Ended while still muted after the speech priming: not heard yet, the timer starts it again
@@ -1378,6 +1608,7 @@ export function handleClipEnded() {
   // The "previous" key replays a sentence that has been heard to its end (see actionPrevSentence)
   heardSentence = { pack: state.currentPack, index: state.currentIndex, atMs: Date.now() };
   stopAllAudioTimers();
+  clearPausedGapState();
   state.pausedOffsetSec = 0;
   watchdogRetryCount = 0;
 
@@ -1389,51 +1620,15 @@ export function handleClipEnded() {
   if (state.gapMode === 'auto') gapSec = Math.max(1.0, Math.min(8.0, dur));
   else gapSec = Number(state.gapMode) || 0;
 
-  const proceedNextStep = () => {
-    if (!state.isPlaying || endedAttemptId !== playbackAttemptId) return;
-    state.isInGap = false;
-    stopGapKeepAlive();
-    const repeatTarget = effectiveRepeatTarget();
-    if (repeatTarget >= 999 || state.repeatCountCurrent < repeatTarget) {
-      state.repeatCountCurrent++;
-      playCurrentSentenceClip(true, 0);
-    } else {
-      const fromIndex = state.currentIndex;
-      const nextIndex = stepSentenceIndex(fromIndex, 1);
-      state.repeatCountCurrent = 1;
-      state.currentIndex = nextIndex;
-      lastAutoAdvance = state.currentPack
-        ? { pack: state.currentPack, fromIndex, toIndex: nextIndex, atMs: Date.now() }
-        : null;
-      manualJumpTarget = null;
-      savePrefsSync();
-      playCurrentSentenceClip(false, 0);
-    }
-  };
-
   // After the shadowing gap: read the Chinese translation aloud when that is switched on, then go on
   const speakChineseThenProceed = () => {
     if (!state.isPlaying || endedAttemptId !== playbackAttemptId) return;
-    const zhText = chineseToSpeakAfterGap(item);
-    if (!zhText) {
-      proceedNextStep();
-      return;
-    }
-    state.isInGap = true;
-    // The built-in voice takes over the phone's audio output, and iOS pauses any audio element that is
-    // playing at that moment. With the silent keep-alive track running, that pause looked like "paused
-    // from the Control Center" and stopped playback at the end of the clip. So the track is stopped
-    // here first; the voice itself keeps the audio output busy while it reads.
-    stopGapKeepAlive();
-    playerCallbacks.onUpdatePlayPauseUI('唸中文翻譯...');
-    speakChineseThen(zhText, () => {
-      if (!state.isPlaying || endedAttemptId !== playbackAttemptId) return;
-      gapTimerId = setTimeout(proceedNextStep, ZH_SPEAK_PAUSE_AFTER_MS);
-    });
+    startGapChineseThenProceed(chineseToSpeakAfterGap(item), endedAttemptId);
   };
 
   if (gapSec > 0.05) {
     state.isInGap = true;
+    activeGapSubPhase = 'gap';
     // Play pure silent keep-alive ONLY during inter-sentence gap while masterAudio is idle
     startGapKeepAlive();
     playerCallbacks.onUpdatePlayPauseUI(`跟讀留白 (${gapSec.toFixed(0)}秒)...`);
@@ -1481,7 +1676,14 @@ export function setupWatchdogTimer() {
         if (typeof window.logDiag === 'function') {
           window.logDiag('INFO', `主音軌被系統直接續播（沒有經過媒體鍵）｜畫面 ${document.visibilityState}`);
         }
+        if (getActivePausedGapResume()) {
+          ignoreMasterPauseUntil = Date.now() + 500;
+          try { audio.pause(); } catch (e) {}
+          resumePlaybackInPlace();
+          return;
+        }
 
+        clearPausedGapState();
         state.isPlaying = true;
         state.isInGap = false;
         syncScreenWakeLock();
@@ -1509,7 +1711,7 @@ export function setupWatchdogTimer() {
         pausePlaybackInPlace('系統面板暫停', { alreadyLogged: true });
       });
 
-      // If user taps Play in Control Center while paused after a gap, hand off cleanly to masterAudio
+      // If user taps Play in Control Center while paused after a gap, resume from where it paused
       ka.addEventListener('play', () => {
         if (state.isPlaying) return;
         if (Date.now() < ignoreKeepAlivePlayUntil) return;
@@ -1519,8 +1721,7 @@ export function setupWatchdogTimer() {
         ignoreKeepAlivePauseUntil = Date.now() + 350;
         try { ka.pause(); } catch (e) {}
         if (state.currentPack && state.currentPack.items.length) {
-          const resumeFrom = state.pausedOffsetSec || 0;
-          playCurrentSentenceClip(resumeFrom > 0.08, resumeFrom);
+          resumePlaybackInPlace();
         }
       });
     }
@@ -1759,8 +1960,37 @@ export function actionTogglePlayPause(trigger = '') {
     pausePlaybackInPlace('已暫停', {
       trigger: (typeof trigger === 'string' && trigger) ? trigger : 'actionTogglePlayPause'
     });
-    showGiantHud('⏸️', '原地暫停', `停於 ${formatTimeSec(state.pausedOffsetSec)} (再按繼續播)`, 'border-amber-400/90');
+    const pausedGapPhase = getPausedGapPhase();
+    const pauseSub = pausedGapPhase === 'zh'
+      ? '停於唸中文 (再按繼續唸中文)'
+      : (pausedGapPhase === 'gap'
+        ? '停於跟讀留白 (再按繼續播)'
+        : (pausedGapPhase === 'postZh'
+          ? '停於句尾 (再按播下一遍)'
+          : `停於 ${formatTimeSec(state.pausedOffsetSec)} (再按繼續播)`));
+    showGiantHud('⏸️', '原地暫停', pauseSub, 'border-amber-400/90');
   } else {
+    const savedGap = getActivePausedGapResume();
+    if (savedGap) {
+      const outcome = resumePausedGapPlayback(savedGap);
+      if (outcome === 'zh') {
+        showGiantHud(
+          '▶️',
+          '繼續唸中文',
+          savedGap.fromMiddle ? '從暫停處接續唸中文，唸完自動往下播' : '唸完這句中文後自動往下播',
+          'border-sky-400/90'
+        );
+      } else {
+        const repeatTarget = effectiveRepeatTarget();
+        showGiantHud(
+          '▶️',
+          '繼續播放',
+          `接續第 #${formatIdx(state.currentIndex + 1)} 句 (${state.repeatCountCurrent}/${repeatTarget >= 999 ? '∞' : repeatTarget})`,
+          'border-sky-400/90'
+        );
+      }
+      return;
+    }
     const resumeFrom = state.pausedOffsetSec || 0;
     showGiantHud('▶️', resumeFrom > 0.08 ? '原地繼續播放' : '開始播放', `從 ${formatTimeSec(resumeFrom)} 接續`, 'border-sky-400/90');
     playCurrentSentenceClip(resumeFrom > 0.08, resumeFrom);
@@ -1924,7 +2154,7 @@ export function resolveLevelFeedbackTarget() {
   const currentItem = pack?.items?.[state.currentIndex];
   if (!currentItem) return null;
   const current = { pack, item: currentItem };
-  if (state.repeatCountCurrent !== 1 || state.isInGap) return current;
+  if (state.repeatCountCurrent !== 1 || state.isInGap || getPausedGapPhase()) return current;
   const heardItem = heardSentence.pack === pack ? pack.items[heardSentence.index] : null;
   if (!heardItem || heardItem === currentItem) return current;
   if (Date.now() - (heardSentence.atMs || 0) > LEVEL_FEEDBACK_PREV_HEARD_WITHIN_MS) return current;
@@ -1979,6 +2209,9 @@ function setSentenceLevelAt(index, newLevel, source = '') {
     // 4/5 at a level of 5 repeats is the last time at a level of 3: shown as 3/3, then the next sentence
     if (state.repeatTarget < 999) {
       state.repeatCountCurrent = Math.min(state.repeatCountCurrent, levels[level - 1].repeat);
+      if (pausedGapResume && pausedGapResume.pack === pack && pausedGapResume.index === index) {
+        pausedGapResume.repeatCount = state.repeatCountCurrent;
+      }
     }
     applySpeedChangeToLiveAudio(prevSpeed);
   }
@@ -2051,6 +2284,9 @@ export function actionToggleAdaptiveLevels() {
   if (adaptiveLevelsNeedZhSpeech()) primeGapSpeech();
   if (state.repeatTarget < 999) {
     state.repeatCountCurrent = Math.min(state.repeatCountCurrent, effectiveRepeatTarget());
+    if (pausedGapResume && pausedGapResume.pack === state.currentPack && pausedGapResume.index === state.currentIndex) {
+      pausedGapResume.repeatCount = state.repeatCountCurrent;
+    }
   }
   applySpeedChangeToLiveAudio(prevSpeed);
   savePrefsSync();
@@ -2075,6 +2311,9 @@ export function refreshPlaybackForSentenceLevels(prevSpeed = effectiveSpeed()) {
   if (adaptiveLevelsNeedZhSpeech()) primeGapSpeech();
   if (state.repeatTarget < 999) {
     state.repeatCountCurrent = Math.min(state.repeatCountCurrent, effectiveRepeatTarget());
+    if (pausedGapResume && pausedGapResume.pack === state.currentPack && pausedGapResume.index === state.currentIndex) {
+      pausedGapResume.repeatCount = state.repeatCountCurrent;
+    }
   }
   applySpeedChangeToLiveAudio(prevSpeed);
   playerCallbacks.onRenderMainStage();
@@ -2115,6 +2354,7 @@ export function actionToggleInfiniteLoop() {
 export function actionResetToFirstSentence() {
   unlockiOSAudioAndSpeechSynchronously();
   if (!state.currentPack || !state.currentPack.items.length) return;
+  clearPausedGapState();
   state.currentIndex = firstSentenceIndex();
   markManualSentenceJump();
   state.repeatCountCurrent = 1;
@@ -2330,9 +2570,15 @@ export async function deleteSentenceAt(index) {
   const masteredBefore = countMasteredSentences(pack);
   items.splice(index, 1);
 
-  if (index < state.currentIndex) state.currentIndex -= 1;
+  if (index < state.currentIndex) {
+    state.currentIndex -= 1;
+    if (pausedGapResume && pausedGapResume.pack === pack && pausedGapResume.index > index) {
+      pausedGapResume.index -= 1;
+    }
+  }
   if (state.currentIndex >= items.length) state.currentIndex = items.length - 1;
   if (wasCurrent) {
+    clearPausedGapState();
     state.repeatCountCurrent = 1;
     state.pausedOffsetSec = 0;
     document.getElementById('aiExplainDrawer')?.classList.add('hidden');
@@ -2417,8 +2663,14 @@ export async function mergeSentenceWithNext(index) {
   pack.items.splice(at, 2, merged);
 
   const touchedCurrent = state.currentIndex === at || state.currentIndex === at + 1;
-  if (state.currentIndex > at) state.currentIndex -= 1;
+  if (state.currentIndex > at) {
+    state.currentIndex -= 1;
+    if (pausedGapResume && pausedGapResume.pack === pack && pausedGapResume.index > at) {
+      pausedGapResume.index -= 1;
+    }
+  }
   if (touchedCurrent) {
+    clearPausedGapState();
     state.repeatCountCurrent = 1;
     state.pausedOffsetSec = 0;
     document.getElementById('aiExplainDrawer')?.classList.add('hidden');

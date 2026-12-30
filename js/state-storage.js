@@ -231,6 +231,9 @@ export const state = {
   isPlaying: false,
   isInGap: false,
   pausedOffsetSec: 0,
+  // When paused after the English clip already ended (during shadowing gap, Chinese reading,
+  // or post-Chinese pause): '' | 'gap' | 'zh' | 'postZh'
+  pausedPhase: '',
   packProgressMap: {},
   keymap: cloneDefaultKeymap(),
   listeningKeyAction: null,

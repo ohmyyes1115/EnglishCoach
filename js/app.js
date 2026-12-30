@@ -159,7 +159,8 @@ import {
   runWithKeyPressLag,
   actionToggleAdaptiveLevels,
   applySentenceLevelsConfig,
-  refreshPlaybackForSentenceLevels
+  refreshPlaybackForSentenceLevels,
+  getPausedGapPhase
 } from './player-engine.js';
 
 import {
@@ -441,11 +442,22 @@ function updatePlayPauseUI(customStatusText = '') {
     statText.textContent = (!wordView && customStatusText) || (wordView ? '逐字練習播放中' : (state.isInGap ? '跟讀留白中...' : `播放中 (${state.repeatCountCurrent}/${repeatTarget >= 999 ? '∞' : repeatTarget})`));
     statText.className = 'text-xs sm:text-sm font-extrabold text-emerald-300 truncate';
   } else {
+    const pausedGapPhase = getPausedGapPhase();
+    const pausedGapLabel = pausedGapPhase === 'zh'
+      ? '唸中文'
+      : (pausedGapPhase === 'gap'
+        ? '留白中'
+        : (pausedGapPhase === 'postZh' ? '將進下遍' : ''));
+    const hasResumePos = state.pausedOffsetSec > 0.08 || Boolean(pausedGapLabel);
     btn.className = 'bg-sky-500 hover:bg-sky-400 active:scale-95 border-2 border-sky-300 rounded-2xl p-2.5 sm:p-3.5 flex flex-col items-center justify-between transition shadow-xl shadow-sky-500/25 text-slate-950';
     icon.className = 'fa-solid fa-play text-2xl sm:text-3xl my-2';
-    label.textContent = wordView ? '繼續播放' : (state.pausedOffsetSec > 0.08 ? '繼續播放' : '開始播放');
+    label.textContent = wordView ? '繼續播放' : (hasResumePos ? '繼續播放' : '開始播放');
     dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
-    statText.textContent = (!wordView && customStatusText) || (wordView ? (wordView.loading ? '逐字練習準備中' : '逐字練習已暫停') : (state.pausedOffsetSec > 0.08 ? `已暫停 (${formatTimeSec(state.pausedOffsetSec)})` : '待命就緒'));
+    statText.textContent = (!wordView && customStatusText) || (wordView
+      ? (wordView.loading ? '逐字練習準備中' : '逐字練習已暫停')
+      : (pausedGapLabel
+        ? `已暫停 (${pausedGapLabel})`
+        : (state.pausedOffsetSec > 0.08 ? `已暫停 (${formatTimeSec(state.pausedOffsetSec)})` : '待命就緒')));
     statText.className = 'text-xs sm:text-sm font-extrabold text-amber-300 truncate';
   }
 }
@@ -1106,8 +1118,15 @@ function describeUiStateSnapshot() {
   const w = window.innerWidth || 0;
   const h = window.innerHeight || 0;
   const orient = w > h ? '橫向' : '直向';
-  const pausedAt = !state.isPlaying && state.pausedOffsetSec > 0.08
-    ? `，停於 ${formatTimeSec(state.pausedOffsetSec)}`
+  const pausedGapPhase = !state.isPlaying ? getPausedGapPhase() : '';
+  const pausedAt = !state.isPlaying
+    ? (pausedGapPhase === 'zh'
+      ? '，停於唸中文'
+      : (pausedGapPhase === 'gap'
+        ? '，停於留白中'
+        : (pausedGapPhase === 'postZh'
+          ? '，停於句尾'
+          : (state.pausedOffsetSec > 0.08 ? `，停於 ${formatTimeSec(state.pausedOffsetSec)}` : ''))))
     : '';
   return [
     `狀態列「${statusText}」`,
