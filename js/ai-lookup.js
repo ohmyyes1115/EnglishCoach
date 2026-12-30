@@ -19,6 +19,13 @@ import {
 } from './audio-processor.js';
 import { pausePlaybackInPlace } from './player-engine.js';
 import { estimateAudioCost, describeAudioUsage, recordSpend } from './cost.js';
+import {
+  isGeminiZhTtsConfigured,
+  unlockZhTtsAudioForGesture,
+  getOrSynthesizeZhTts,
+  playZhAudioClip,
+  stopZhAudioPlayback
+} from './zh-tts.js';
 
 // ==========================================
 // CALLBACK BRIDGE & HEADER BADGE
@@ -81,8 +88,52 @@ export function speakSingleEnglishWord(word) {
   } catch (e) {}
 }
 
+let aiExplainReadSeq = 0;
+let aiExplainReadActive = null; // { seq, mode: 'loading' | 'gemini' | 'builtin', loadingHudTimerId }
+
+const SPEAK_NOTE_BTN_CLASSES = {
+  idle: 'px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-300 text-[11px] font-extrabold transition flex items-center gap-1',
+  loading: 'px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/60 text-amber-200 text-[11px] font-extrabold transition flex items-center gap-1',
+  playing: 'px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/60 text-rose-200 text-[11px] font-extrabold transition flex items-center gap-1'
+};
+
+function setSpeakNoteButtonUI(mode) {
+  const btn = document.getElementById('btnSpeakChineseNote');
+  if (!btn) return;
+  btn.className = SPEAK_NOTE_BTN_CLASSES[mode] || SPEAK_NOTE_BTN_CLASSES.idle;
+  btn.dataset.state = mode;
+  if (mode === 'loading') {
+    btn.innerHTML = '<span>⏳ 合成語音中...</span>';
+  } else if (mode === 'playing') {
+    btn.innerHTML = '<span>⏹️ 停止朗讀</span>';
+  } else {
+    btn.innerHTML = '<span>🔊 唸出中文解析</span>';
+  }
+}
+
+export function stopChineseExplanationAloud() {
+  const active = aiExplainReadActive;
+  aiExplainReadSeq++;
+  aiExplainReadActive = null;
+  if (active?.loadingHudTimerId) clearTimeout(active.loadingHudTimerId);
+  stopZhAudioPlayback('ai');
+  if (active?.mode === 'builtin') {
+    try { window.speechSynthesis?.cancel(); } catch (e) {}
+  }
+  setSpeakNoteButtonUI('idle');
+  return Boolean(active);
+}
+
 export function speakChineseExplanationAloud() {
-  unlockiOSAudioAndSpeechSynchronously();
+  // Clicking the button again while synthesizing or playing stops reading immediately
+  if (aiExplainReadActive) {
+    stopChineseExplanationAloud();
+    showGiantHud('⏹️', '已停止朗讀中文解析', '可隨時再點一次重新朗讀', 'border-slate-500/80', 1800);
+    return;
+  }
+
+  // Must unlock audio synchronously inside the user tap before awaiting Gemini TTS synthesis
+  unlockZhTtsAudioForGesture();
   const item = state.currentPack?.items?.[state.currentIndex];
   const bodyEl = document.getElementById('aiDrawerBody');
   if (!item && !bodyEl) return;
@@ -102,17 +153,92 @@ export function speakChineseExplanationAloud() {
   const toSpeak = ((showingUncachedResult ? '' : rawText) || fallbackText || rawText).trim();
   if (!toSpeak) return;
 
-  try {
-    if ('speechSynthesis' in window && window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(toSpeak);
-      utter.lang = 'zh-TW';
-      utter.rate = 1.05;
-      utter.volume = appVolumeGain();
-      window.speechSynthesis.speak(utter);
-      showGiantHud('🔊', '正在朗讀中文解析', '開車免看螢幕，聽完可按播放繼續跟讀', 'border-emerald-400/90');
+  const seq = ++aiExplainReadSeq;
+
+  const speakBuiltIn = (fallbackReason = '') => {
+    if (aiExplainReadSeq !== seq) return;
+    if (fallbackReason && typeof window.logDiag === 'function') {
+      window.logDiag('WARN', `AI 簡答朗讀：Gemini 語音無法使用（${fallbackReason}），改用手機內建語音`);
     }
-  } catch (e) {}
+    try {
+      if ('speechSynthesis' in window && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(toSpeak);
+        utter.lang = 'zh-TW';
+        utter.rate = 1.05;
+        utter.volume = appVolumeGain();
+        aiExplainReadActive = { seq, mode: 'builtin', loadingHudTimerId: null };
+        setSpeakNoteButtonUI('playing');
+        const done = () => {
+          if (aiExplainReadSeq !== seq) return;
+          aiExplainReadActive = null;
+          setSpeakNoteButtonUI('idle');
+        };
+        utter.onend = done;
+        utter.onerror = done;
+        window.speechSynthesis.speak(utter);
+        showGiantHud(
+          '🔊',
+          '正在朗讀中文解析',
+          fallbackReason ? 'Gemini 語音暫時不可用，已自動改用手機內建語音' : '開車免看螢幕，聽完可按播放繼續跟讀',
+          'border-emerald-400/90'
+        );
+        return;
+      }
+    } catch (e) {}
+    aiExplainReadActive = null;
+    setSpeakNoteButtonUI('idle');
+    showGiantHud('🔇', '無法朗讀中文解析', fallbackReason || '此瀏覽器沒有可用的中文語音', 'border-amber-400/90');
+  };
+
+  if (!isGeminiZhTtsConfigured()) {
+    speakBuiltIn('');
+    return;
+  }
+
+  const loadingHudTimerId = setTimeout(() => {
+    if (aiExplainReadSeq === seq && aiExplainReadActive?.mode === 'loading') {
+      showGiantHud('⏳', '正在合成中文解析語音...', '合成後會永久快取，下次重聽免等待', 'border-violet-400/90', 2200);
+    }
+  }, 300);
+  aiExplainReadActive = { seq, mode: 'loading', loadingHudTimerId };
+  setSpeakNoteButtonUI('loading');
+
+  getOrSynthesizeZhTts(toSpeak, { waitTimeoutMs: 25000 }).then((res) => {
+    clearTimeout(loadingHudTimerId);
+    if (aiExplainReadSeq !== seq) return;
+    if (!res || !res.ok || !res.wavBytes) {
+      speakBuiltIn(res?.reason || '合成失敗');
+      return;
+    }
+    aiExplainReadActive = { seq, mode: 'gemini', loadingHudTimerId: null };
+    setSpeakNoteButtonUI('playing');
+    showGiantHud(
+      '🔊',
+      '正在朗讀中文解析',
+      res.fromCache ? '命中本機快取・靜音鍵開著也能聽' : 'Gemini 3.8 合成完成並已快取，再點一次可停止',
+      'border-emerald-400/90'
+    );
+    playZhAudioClip(res.wavBytes, {
+      owner: 'ai',
+      durationSec: res.durationSec,
+      onEnded: () => {
+        if (aiExplainReadSeq !== seq) return;
+        aiExplainReadActive = null;
+        setSpeakNoteButtonUI('idle');
+      },
+      onStop: () => {
+        if (aiExplainReadSeq !== seq) return;
+        aiExplainReadActive = null;
+        setSpeakNoteButtonUI('idle');
+      },
+      onError: (errMsg) => {
+        if (aiExplainReadSeq !== seq) return;
+        aiExplainReadActive = null;
+        speakBuiltIn(errMsg || '音檔播放失敗');
+      }
+    });
+  });
 }
 
 // ==========================================
@@ -594,6 +720,7 @@ function formatAiErrorBannerHtml(engineLabel, err, noteText) {
 export async function handleTapEnglishWordLookup(word, tokenEl, trigger = '') {
   const cleanWord = String(word || '').trim();
   if (!cleanWord) return;
+  stopChineseExplanationAloud();
   state.activeLookupWord = cleanWord;
   if (state.isPlaying) {
     pausePlaybackInPlace('點字查詢暫停', { trigger: (typeof trigger === 'string' && trigger) ? trigger : `點字「${cleanWord}」` });
@@ -683,6 +810,7 @@ export async function handleTapEnglishWordLookup(word, tokenEl, trigger = '') {
 export async function actionAiExplainCurrentSentence(forceRefresh = false, trigger = '') {
   const item = state.currentPack?.items?.[state.currentIndex];
   if (!item) return;
+  stopChineseExplanationAloud();
   if (state.isPlaying) {
     pausePlaybackInPlace('AI簡答暫停', { trigger: (typeof trigger === 'string' && trigger) ? trigger : 'AI簡答' });
   }

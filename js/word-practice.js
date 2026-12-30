@@ -30,6 +30,7 @@ import {
 
 import { estimateAudioCost, recordSpend } from './cost.js';
 import { pausePlaybackInPlace, setPlayerActionInterceptor, setMasteredMarkAt } from './player-engine.js';
+import { stopZhAudioPlayback } from './zh-tts.js';
 
 // Slow to original; the speed key goes up one step and from the original speed back to the slowest
 export const WORD_SPEED_STEPS = [0.3, 0.5, 0.75, 0.85, 1.0];
@@ -890,6 +891,7 @@ export async function enterWordPractice(options = {}) {
   }
   // Everything that must happen inside the tap / key press
   unlockiOSAudioAndSpeechSynchronously();
+  stopZhAudioPlayback(null);
   primeWordAudio();
   if (state.isPlaying) {
     const trigger = typeof options?.trigger === 'string' && options.trigger ? options.trigger : '逐字練習';

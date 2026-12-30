@@ -80,7 +80,9 @@ import {
   effectiveZhSpeakMode,
   VOLUME_LEVEL_MAX,
   VOLUME_LEVEL_MIN,
-  sanitizeVolumeLevel
+  sanitizeVolumeLevel,
+  ZH_TTS_DEFAULT_MODEL,
+  ZH_TTS_DEFAULT_VOICE
 } from './state-storage.js';
 
 import {
@@ -141,6 +143,7 @@ import {
   setScreenWakeLockHold,
   primeGapSpeech,
   primeGapSpeechOnGesture,
+  prefetchUpcomingChineseTts,
   toggleHardMarkAt,
   actionToggleHardMark,
   actionToggleTodoMark,
@@ -187,6 +190,19 @@ import {
 } from './cost.js';
 
 import {
+  isGeminiZhTtsConfigured,
+  describeZhTtsConfig,
+  resetZhTtsRuntimeState,
+  getZhTtsCacheStats,
+  clearZhTtsCache,
+  getOrSynthesizeZhTts,
+  playZhAudioClip,
+  stopZhAudioPlayback,
+  getActiveZhAudioOwner,
+  unlockZhTtsAudioForGesture
+} from './zh-tts.js';
+
+import {
   registerWordPracticeCallbacks,
   getWordPracticeView,
   syncWordPracticeWithStage,
@@ -209,6 +225,7 @@ import {
   registerAiCallbacks,
   updateAiHeaderBadgeUI,
   speakChineseExplanationAloud,
+  stopChineseExplanationAloud,
   fetchFreeGoogleTranslateZhTW,
   callGeminiFlashConciseApi,
   callGroqConciseApi,
@@ -783,11 +800,50 @@ function renderAiSpendCard() {
   }
 }
 
+function syncZhTtsVoicePickerEnabled() {
+  const modelSel = document.getElementById('selectZhTtsModel');
+  const voiceSel = document.getElementById('selectZhTtsVoice');
+  if (!modelSel || !voiceSel) return;
+  const isBuiltIn = modelSel.value === 'builtin';
+  voiceSel.disabled = isBuiltIn;
+  voiceSel.classList.toggle('opacity-50', isBuiltIn);
+}
+
+async function refreshZhTtsCacheStatsUI() {
+  const el = document.getElementById('zhTtsCacheStatsText');
+  if (!el) return;
+  try {
+    const stats = await getZhTtsCacheStats();
+    el.textContent = stats.count > 0
+      ? `已快取 ${stats.count} 段（約 ${formatBytes(stats.totalBytes)}）`
+      : '尚未快取語音';
+  } catch (e) {
+    el.textContent = '';
+  }
+}
+
 function openAiSettingsModal() {
   const modalAi = document.getElementById('modalAiSettings');
   const cfg = state.aiConfig || loadAiConfigSync();
   const keylessBox = document.getElementById('chkAiLookupKeyless');
   if (keylessBox) keylessBox.checked = Boolean(cfg.lookupKeyless);
+  const zhModelSel = document.getElementById('selectZhTtsModel');
+  if (zhModelSel) {
+    zhModelSel.value = cfg.zhTtsEngine === 'builtin'
+      ? 'builtin'
+      : (cfg.zhTtsModel || ZH_TTS_DEFAULT_MODEL);
+  }
+  const zhVoiceSel = document.getElementById('selectZhTtsVoice');
+  if (zhVoiceSel) {
+    zhVoiceSel.value = cfg.zhTtsVoice || ZH_TTS_DEFAULT_VOICE;
+  }
+  syncZhTtsVoicePickerEnabled();
+  const zhStatus = document.getElementById('zhTtsStatusText');
+  if (zhStatus) {
+    zhStatus.textContent = '';
+    zhStatus.className = 'text-[11px] font-bold text-slate-400';
+  }
+  refreshZhTtsCacheStatsUI();
   refreshAiModelPickers();
   renderAiSpendCard();
   const rateInput = document.getElementById('inputUsdToTwd');
@@ -1412,6 +1468,7 @@ function buildDiagReport(scope = 'all', nowMs = Date.now()) {
     `瀏覽器：${navigator.userAgent}`,
     `開啟方式：${standalone ? '主畫面 App (standalone)' : '瀏覽器分頁'}`,
     `AI 金鑰：${['gemini', 'groq', 'openai'].filter((p) => state.aiConfig?.[`${p}Key`]).join('、') || '無'}｜翻譯與查詢模型：${getRememberedModelName() || '未選（自動）'}${state.aiConfig?.lookupKeyless ? '｜查詢不使用金鑰' : ''}`,
+    `中文語音：${describeZhTtsConfig()}`,
     `AI 花費：${describeMonthSpendLine() || '本月沒有記錄'}`,
     `目前教材：${pack ? `${pack.items?.length || 0} 句，第 ${state.currentIndex + 1} 句` : '無'}`,
     `播放設定：${describePlaybackSettingsSnapshot()}`,
@@ -2241,16 +2298,21 @@ function bindAllEvents() {
       savePrefsSync();
       renderMainStage();
       if (state.zhSpeakMode === 'off') return;
-      if (!('speechSynthesis' in window) || !window.speechSynthesis) {
-        showGiantHud('🔇', '這個瀏覽器沒有內建語音', '無法唸中文，其餘播放不受影響', 'border-amber-400/90');
+      const usingGemini = isGeminiZhTtsConfigured();
+      if (!usingGemini && (!('speechSynthesis' in window) || !window.speechSynthesis)) {
+        showGiantHud('🔇', '這個瀏覽器沒有內建語音', '可在 AI 設定填入 Gemini 金鑰改用 Gemini 中文語音', 'border-amber-400/90');
         return;
       }
-      // This tap is the user gesture iOS needs before the page may speak on its own later
+      // Unlock <audio> elements / prime built-in voice (when needed) inside this user tap
+      unlockZhTtsAudioForGesture();
       primeGapSpeech();
+      if (usingGemini) prefetchUpcomingChineseTts();
       showGiantHud(
         '🗣️',
         state.zhSpeakMode === 'first' ? '每句第一遍唸中文' : '每一遍都唸中文',
-        '英文 → 留白跟讀 → 中文；沒有中譯的句子會略過',
+        usingGemini
+          ? '英文 → 留白跟讀 → Gemini 中文（失敗自動退回內建）'
+          : '英文 → 留白跟讀 → 中文；沒有中譯的句子會略過',
         'border-violet-400/90'
       );
     });
@@ -2275,7 +2337,10 @@ function bindAllEvents() {
   safeOn('btnForceReExplain', 'click', (e) => actionAiExplainCurrentSentence(true, describeUiEvent('點擊 #btnForceReExplain', e)));
   safeOn('btnSpeakChineseNote', 'click', speakChineseExplanationAloud);
   safeOn('btnCopyWithPrompt', 'click', actionCopySentenceWithAiPrompt);
-  safeOn('btnCloseAiDrawer', 'click', () => document.getElementById('aiExplainDrawer')?.classList.add('hidden'));
+  safeOn('btnCloseAiDrawer', 'click', () => {
+    stopChineseExplanationAloud();
+    document.getElementById('aiExplainDrawer')?.classList.add('hidden');
+  });
 
   safeOn('btnCopySentence', 'click', (e) => triggerCopyCurrentSentence(describeUiEvent('點擊 #btnCopySentence', e)));
   safeOn('btnCaptureBugSnapshot', 'click', (e) => actionCaptureBugSnapshot(describeUiEvent('點擊 #btnCaptureBugSnapshot', e)));
@@ -2626,7 +2691,115 @@ function bindAllEvents() {
   const modalAi = document.getElementById('modalAiSettings');
   safeOn('btnOpenAiSettings', 'click', openAiSettingsModal);
   safeOn('btnDrawerOpenAiKey', 'click', openAiSettingsModal);
-  safeOn('btnCloseAiSettings', 'click', () => modalAi?.classList.add('hidden'));
+  safeOn('btnCloseAiSettings', 'click', () => {
+    stopZhAudioPlayback('test');
+    modalAi?.classList.add('hidden');
+  });
+
+  safeOn('selectZhTtsModel', 'change', syncZhTtsVoicePickerEnabled);
+
+  const ZH_TTS_TEST_SAMPLE = '你好，這是 Gemini 中文語音測試，現在即使手機開著靜音鍵也能正常發聲。';
+  let zhTtsTestSeq = 0;
+  safeOn('btnTestZhTts', 'click', async () => {
+    const btn = document.getElementById('btnTestZhTts');
+    const st = document.getElementById('zhTtsStatusText');
+    const setStatus = (text, tone = 'text-slate-400') => {
+      if (!st) return;
+      st.textContent = text;
+      st.className = `text-[11px] font-bold ${tone}`;
+    };
+    if (getActiveZhAudioOwner() === 'test') {
+      zhTtsTestSeq++;
+      stopZhAudioPlayback('test');
+      if (btn) btn.textContent = '🔊 試聽中文語音';
+      setStatus('已停止試聽', 'text-slate-400');
+      return;
+    }
+
+    unlockZhTtsAudioForGesture();
+    const selectedModel = document.getElementById('selectZhTtsModel')?.value || ZH_TTS_DEFAULT_MODEL;
+    const selectedVoice = document.getElementById('selectZhTtsVoice')?.value || ZH_TTS_DEFAULT_VOICE;
+    const geminiKey = (document.getElementById('inputGeminiApiKey')?.value || '').trim();
+
+    if (selectedModel === 'builtin') {
+      if (!('speechSynthesis' in window) || !window.speechSynthesis) {
+        setStatus('❌ 此瀏覽器不支援內建語音', 'text-rose-300');
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(ZH_TTS_TEST_SAMPLE);
+        u.lang = 'zh-TW';
+        window.speechSynthesis.speak(u);
+        setStatus('🔊 已使用手機內建語音試聽（注意：iPhone 喇叭開靜音鍵時會無聲）', 'text-amber-300');
+      } catch (e) {
+        setStatus(`❌ 內建語音試聽失敗：${e?.message || '未知錯誤'}`, 'text-rose-300');
+      }
+      return;
+    }
+
+    if (!geminiKey) {
+      setStatus('⚠️ 請先在下方填入 Google Gemini API Key 再試聽 Gemini 中文語音', 'text-amber-300');
+      return;
+    }
+
+    const seq = ++zhTtsTestSeq;
+    if (btn) btn.textContent = '⏳ 合成中...';
+    setStatus(`⏳ 正在用 ${selectedModel}（${selectedVoice}）合成試聽音檔...`, 'text-sky-300');
+
+    const res = await getOrSynthesizeZhTts(ZH_TTS_TEST_SAMPLE, {
+      geminiKey,
+      model: selectedModel,
+      voice: selectedVoice,
+      ignoreEngineSetting: true,
+      bypassCooldown: true,
+      waitTimeoutMs: 20000
+    });
+    if (seq !== zhTtsTestSeq) return;
+
+    if (!res.ok || !res.wavBytes) {
+      if (btn) btn.textContent = '🔊 試聽中文語音';
+      setStatus(`❌ Gemini 試聽失敗：${res.reason || '請檢查金鑰或網路'}`, 'text-rose-300');
+      return;
+    }
+
+    refreshZhTtsCacheStatsUI();
+    renderAiSpendCard();
+    if (btn) btn.textContent = '⏹️ 停止試聽';
+    setStatus(
+      `✅ ${res.fromCache ? '快取命中' : `合成成功 (${(res.elapsedMs / 1000).toFixed(2)}s)`}｜${res.model} / ${res.voice}（${res.durationSec.toFixed(1)}s），正在播放...`,
+      'text-emerald-300'
+    );
+    playZhAudioClip(res.wavBytes, {
+      owner: 'test',
+      durationSec: res.durationSec,
+      onEnded: () => {
+        if (seq !== zhTtsTestSeq) return;
+        if (btn) btn.textContent = '🔊 試聽中文語音';
+        setStatus(`✅ 試聽完成（${res.model} / ${res.voice}）`, 'text-emerald-300');
+      },
+      onStop: () => {
+        if (seq !== zhTtsTestSeq) return;
+        if (btn) btn.textContent = '🔊 試聽中文語音';
+      },
+      onError: (errMsg) => {
+        if (seq !== zhTtsTestSeq) return;
+        if (btn) btn.textContent = '🔊 試聽中文語音';
+        setStatus(`❌ 音檔播放失敗：${errMsg || '未知錯誤'}`, 'text-rose-300');
+      }
+    });
+  });
+
+  safeOn('btnClearZhTtsCache', 'click', async () => {
+    stopZhAudioPlayback('test');
+    await clearZhTtsCache();
+    await refreshZhTtsCacheStatsUI();
+    const st = document.getElementById('zhTtsStatusText');
+    if (st) {
+      st.textContent = '🗑️ 已清除本機所有中文語音快取（不影響教材音檔與翻譯文字）';
+      st.className = 'text-[11px] font-bold text-slate-300';
+    }
+  });
 
   // Price corrections: saved on this device, they win over the table in prices.js
   const applyPriceSettings = (rateText, modelsText, doneText) => {
@@ -2662,26 +2835,38 @@ function bindAllEvents() {
     document.getElementById('inputOpenAiApiKey').type = next;
   });
   safeOn('btnSaveAiSettings', 'click', () => {
+    stopZhAudioPlayback('test');
     const geminiKey = document.getElementById('inputGeminiApiKey').value;
     const groqKey = document.getElementById('inputGroqApiKey').value;
     const openaiKey = document.getElementById('inputOpenAiApiKey').value;
     const lookupKeyless = Boolean(document.getElementById('chkAiLookupKeyless')?.checked);
-    saveAiConfigSync({ geminiKey, groqKey, openaiKey, lookupKeyless });
+    const selectedZhTts = document.getElementById('selectZhTtsModel')?.value || ZH_TTS_DEFAULT_MODEL;
+    const zhTtsEngine = selectedZhTts === 'builtin' ? 'builtin' : 'gemini';
+    const zhTtsModel = selectedZhTts === 'builtin'
+      ? (state.aiConfig?.zhTtsModel || ZH_TTS_DEFAULT_MODEL)
+      : selectedZhTts;
+    const zhTtsVoice = document.getElementById('selectZhTtsVoice')?.value || ZH_TTS_DEFAULT_VOICE;
+    saveAiConfigSync({ geminiKey, groqKey, openaiKey, lookupKeyless, zhTtsEngine, zhTtsModel, zhTtsVoice });
+    resetZhTtsRuntimeState();
     updateAiHeaderBadgeUI();
     // Whether a sentence counts as analysed depends on the keys (a key-less stand-in stops counting once a key is filled)
     renderMainStage();
+    // Warm up Chinese TTS cache for current/next sentences if Gemini TTS is ready
+    if (isGeminiZhTtsConfigured()) prefetchUpcomingChineseTts();
     // The import workbench may be open underneath (the transcribe button sends the user here for a key)
     if (!document.getElementById('modalImport')?.classList.contains('hidden')) loadAutoTranslateEngines();
     modalAi?.classList.add('hidden');
-    showGiantHud('🔑', '已儲存 AI 設定', '可點擊單字或「💡 AI 簡答」立即體驗', 'border-violet-400/90');
+    showGiantHud('🔑', '已儲存 AI 設定', `中文語音：${describeZhTtsConfig()}`, 'border-violet-400/90');
   });
   safeOn('btnClearAiKeys', 'click', () => {
+    stopZhAudioPlayback('test');
     document.getElementById('inputGeminiApiKey').value = '';
     document.getElementById('inputGroqApiKey').value = '';
     document.getElementById('inputOpenAiApiKey').value = '';
     const keylessBox = document.getElementById('chkAiLookupKeyless');
     if (keylessBox) keylessBox.checked = false;
     saveAiConfigSync({ geminiKey: '', groqKey: '', openaiKey: '', lookupKeyless: false });
+    resetZhTtsRuntimeState();
     updateAiHeaderBadgeUI();
     renderMainStage();
     loadAutoTranslateEngines();

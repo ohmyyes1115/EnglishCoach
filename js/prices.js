@@ -37,7 +37,16 @@ export const MODEL_PRICES = {
   'gemini-3.8-flash': [{ in: 0.75, out: 3.75, free: true }, { from: '2027-01-01', in: 1.5, out: 7.5, free: true }],
   'gemini-3.6-flash': [{ in: 0.75, out: 3.75, free: true }, { from: '2027-01-01', in: 1.5, out: 7.5, free: true }],
   'gemini-3.1-pro-preview': [{ in: 2, out: 12 }],
-  'gemini-3-flash-preview': [{ in: 0.5, out: 3, free: true }]
+  'gemini-3-flash-preview': [{ in: 0.5, out: 3, free: true }],
+  // Gemini 3.8 TTS (checked 2026-12-30; audio output = 25 tokens/sec, free tier available)
+  'gemini-3.8-flash-lite-tts': [
+    { in: 0.5, out: 6, free: true },
+    { from: '2027-01-01', in: 1, out: 12, free: true }
+  ],
+  'gemini-3.8-flash-tts': [
+    { in: 0.5, out: 9, free: true },
+    { from: '2027-01-01', in: 1, out: 18, free: true }
+  ]
 };
 
 // Speech to text: US dollars per hour of audio. Groq: the speech-to-text page of its docs; OpenAI: "Whisper ...

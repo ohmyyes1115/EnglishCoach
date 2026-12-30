@@ -50,6 +50,20 @@ import {
   joinSentenceClips,
 } from './audio-processor.js';
 
+import {
+  isGeminiZhTtsConfigured,
+  isGeminiZhTtsCoolingDown,
+  peekCachedZhTtsSync,
+  getOrSynthesizeZhTts,
+  prefetchZhTtsTexts,
+  playZhAudioClip,
+  stopZhAudioPlayback,
+  getActiveZhAudioOwner,
+  describeZhTtsAudioStatus,
+  noteGeminiZhTtsFallback,
+  isBuiltInVoiceFallbackNeeded
+} from './zh-tts.js';
+
 // ==========================================
 // INTERNAL PLAYBACK TIMERS & CALLBACK BRIDGE
 // ==========================================
@@ -475,10 +489,56 @@ let primeQuietStartLogged = false;
 let gapSpeechPrime = null; // { atMs, absorbedCount, quietStart } for the priming call
 let gapSpeechPrimeInfo = null; // { atMs, events } for diagnostic log
 let speechPrimePauseLogged = false;
+let gapSpeechGeminiFallbackLogCount = 0;
+
+function zhModeForSentenceItem(item) {
+  if (!item) return 'off';
+  if (state.adaptiveLevels) {
+    return getSentenceLevels()[sentenceLevelOf(item) - 1]?.zh || 'off';
+  }
+  return state.zhSpeakMode;
+}
+
+// Pre-synthesizes Chinese translations for the current sentence and next 2 sentences in the background
+// while English clips play, so by the time the gap finishes the WAV is already cached locally (0ms latency).
+export function prefetchUpcomingChineseTts() {
+  if (!isGeminiZhTtsConfigured()) return;
+  const pack = state.currentPack;
+  const items = pack?.items || [];
+  if (!items.length) return;
+  const seen = new Set();
+  const texts = [];
+  let idx = state.currentIndex;
+  for (let step = 0; step < 3 && idx >= 0 && idx < items.length; step++) {
+    if (seen.has(idx)) break;
+    seen.add(idx);
+    const it = items[idx];
+    const mode = zhModeForSentenceItem(it);
+    if ((mode === 'first' || mode === 'every') && it?.zh && String(it.zh).trim()) {
+      texts.push(String(it.zh).trim());
+    }
+    idx = stepSentenceIndex(idx, 1);
+  }
+  if (texts.length) prefetchZhTtsTexts(texts);
+}
+
+// When Gemini 3.8 TTS is configured, online (or already cached), and not cooling down, Chinese plays via
+// <audio id="zhTtsAudio"> rather than speechSynthesis, so iOS does not need the 1.2s silent-utterance
+// priming workaround. Only prime built-in voice when built-in voice is expected to speak.
+function shouldPrimeBuiltInGapVoice() {
+  if (state.zhSpeakMode === 'off' && !adaptiveLevelsNeedZhSpeech()) return false;
+  if (!isGeminiZhTtsConfigured()) return true;
+  if (isBuiltInVoiceFallbackNeeded() || isGeminiZhTtsCoolingDown().coolingDown) return true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const curZh = String(state.currentPack?.items?.[state.currentIndex]?.zh || '').trim();
+    if (curZh && !peekCachedZhTtsSync(curZh)) return true;
+  }
+  return false;
+}
 
 export function primeGapSpeech() {
   // With "逐句自動調整" on, prime only if at least one active level reads the Chinese aloud
-  if (gapSpeechPrimed || (state.zhSpeakMode === 'off' && !adaptiveLevelsNeedZhSpeech())) return;
+  if (gapSpeechPrimed || !shouldPrimeBuiltInGapVoice()) return;
   const synth = getSpeechSynth();
   if (!synth) return;
   try {
@@ -504,14 +564,16 @@ export function primeGapSpeech() {
 // itself when the app opens: outside a user action iOS ignores speak() and nothing is unlocked.
 // Not during playback: the priming would stall the clip that is playing.
 export function primeGapSpeechOnGesture() {
-  if (state.isPlaying || gapSpeechPrimed || (state.zhSpeakMode === 'off' && !adaptiveLevelsNeedZhSpeech())) return;
+  if (state.isPlaying || (state.zhSpeakMode === 'off' && !adaptiveLevelsNeedZhSpeech())) return;
   // A speak() that iOS ignored would still be remembered as done, and the Chinese would stay silent
   try {
     if (navigator.userActivation && !navigator.userActivation.isActive) return;
   } catch (e) {}
-  // Same order as the playback actions: audio unlock, then the priming
+  // Always unlock <audio> elements (including zhTtsAudio) on first user gesture
   unlockiOSAudioAndSpeechSynchronously();
-  primeGapSpeech();
+  if (!gapSpeechPrimed && shouldPrimeBuiltInGapVoice()) {
+    primeGapSpeech();
+  }
 }
 
 function isAppleTouchDevice() {
@@ -613,6 +675,10 @@ export function describeAudioEngineStatus() {
   const env = describeSpeechAudioEnv();
   if (env) parts.push(env);
   try {
+    const zhStatus = describeZhTtsAudioStatus();
+    if (zhStatus) parts.push(zhStatus);
+  } catch (e) {}
+  try {
     const synth = getSpeechSynth();
     if (synth) {
       parts.push(`tts=spk:${synth.speaking ? 1 : 0}/pnd:${synth.pending ? 1 : 0}/pau:${synth.paused ? 1 : 0}`);
@@ -625,15 +691,15 @@ function chineseToSpeakAfterGap(item) {
   const mode = effectiveZhSpeakMode();
   if (mode !== 'first' && mode !== 'every') return '';
   if (mode === 'first' && state.repeatCountCurrent !== 1) return '';
-  // The built-in voice cannot be relied on while the page is hidden (screen off, another app in
-  // front); skipping keeps the rhythm instead of waiting for a voice that may never start
-  if (document.visibilityState !== 'visible') return '';
+  // Built-in speechSynthesis cannot be relied on while the page is hidden (screen off),
+  // whereas Gemini TTS plays through <audio id="zhTtsAudio"> and keeps working with the screen locked.
+  if (document.visibilityState !== 'visible' && !isGeminiZhTtsConfigured()) return '';
   return String(item?.zh || '').trim();
 }
 
 setCueToneObserver({
   onRequest: () => {
-    if (gapSpeech && getAudioContextState() !== 'running') gapSpeech.holdForCue?.();
+    if (gapSpeech && !gapSpeech.isGeminiAudio && getAudioContextState() !== 'running') gapSpeech.holdForCue?.();
   },
   onDone: () => gapSpeech?.cueDone?.()
 });
@@ -642,268 +708,428 @@ function stopGapSpeech() {
   const session = gapSpeech;
   if (!session) return false;
   gapSpeech = null;
+  session.cancelled = true;
   clearInterval(session.pollId);
   clearTimeout(session.cueTimerId);
+  clearTimeout(session.waitStatusTimerId);
   try { session.logStopDiag?.(); } catch (e) {}
-  try { getSpeechSynth()?.cancel(); } catch (e) {}
+  if (session.isGeminiAudio || session.awaitingGemini) {
+    stopZhAudioPlayback('gap');
+  } else {
+    try { getSpeechSynth()?.cancel(); } catch (e) {}
+  }
   flushPendingCueTone({ retryOnBlocked: true });
   return true;
 }
 
 // Calls onDone exactly once: when the voice finishes, fails, or never starts. Not called when the
 // speech is stopped from outside through stopGapSpeech() (pause, next sentence...).
-function speakChineseThen(text, onDone) {
-  const synth = getSpeechSynth();
-  if (!synth) {
-    onDone();
-    return;
-  }
+// Uses Gemini 3.8 TTS (<audio id="zhTtsAudio"> + IndexedDB cache) when configured, automatically
+// falling back to the phone's built-in speechSynthesis if offline, rate-limited, or failed.
+function speakChineseThen(text, onDone, opts = {}) {
   const spokenText = sanitizeTextForSpeech(text);
   if (!spokenText) {
     onDone();
     return;
   }
   stopGapSpeech();
+  // Stop any lingering AI-drawer / settings-test Chinese audio before gap speech takes over
+  stopZhAudioPlayback(null);
 
-  const session = { pollId: null, utter: null, finish: null, logStopDiag: null, holdForCue: null, cueDone: null, cueTimerId: null, heldForCue: false, getResumeInfo: null };
-  // Generous ceiling for a voice that reports neither an end nor an error
-  const maxMs = Math.min(30000, 4000 + spokenText.length * 450);
-  const sanitized = spokenText !== String(text || '').trim();
+  const resumeOffsetSec = Math.max(0, Number(opts?.offsetSec) || 0);
+  const session = {
+    pollId: null,
+    utter: null,
+    finish: null,
+    logStopDiag: null,
+    holdForCue: null,
+    cueDone: null,
+    cueTimerId: null,
+    waitStatusTimerId: null,
+    heldForCue: false,
+    getResumeInfo: null,
+    isGeminiAudio: false,
+    awaitingGemini: false,
+    audioHandle: null,
+    cancelled: false
+  };
   const logThisSession = gapSpeechDiagCount < 3;
   gapSpeechDiagCount++;
 
-  let attemptIndex = 0;
-  let startedAtMs = Date.now();
-  let onStartAtMs = -1;
-  let onEndFired = false;
-  let seenBusy = false;
-  let lastError = '';
-  let lastBoundaryCharIdx = 0;
-  let currentVoiceLabel = '系統預設(zh-TW)';
-  let usedExplicitVoice = false;
+  // Default resume info before audio or built-in utterance starts
+  session.getResumeInfo = () => ({
+    text: spokenText,
+    fromMiddle: resumeOffsetSec > 0.25,
+    audioOffsetSec: resumeOffsetSec
+  });
 
-  session.getResumeInfo = () => extractRemainingChinese(spokenText, lastBoundaryCharIdx);
-
-  const formatAttemptDiag = () => {
-    const elapsedMs = Date.now() - startedAtMs;
-    let sFlags = '?';
-    try {
-      sFlags = `spk=${synth.speaking ? 1 : 0} pnd=${synth.pending ? 1 : 0} pau=${synth.paused ? 1 : 0}`;
-    } catch (e) {}
-    const primeDesc = gapSpeechPrimeInfo
-      ? (gapSpeechPrimeInfo.events.length ? gapSpeechPrimeInfo.events.join(',') : '無事件')
-      : '未預熱';
-    return `${elapsedMs}ms｜#` + (state.currentIndex + 1)
-      + `｜字數=${spokenText.length}${sanitized ? '(已清符號)' : ''}`
-      + `｜語音=${currentVoiceLabel}`
-      + `｜onstart=${onStartAtMs >= 0 ? `${onStartAtMs}ms` : '無'}`
-      + `｜onend=${onEndFired ? '有' : '無'}`
-      + `${lastError ? `｜err=${lastError}` : ''}`
-      + `｜${sFlags}｜prime=${primeDesc}｜${describeSpeechAudioEnv()}`;
-  };
-
-  session.logStopDiag = () => {
-    if (!logThisSession || typeof window.logDiag !== 'function') return;
-    window.logDiag('INFO', `留白後唸中文：提前停止｜${formatAttemptDiag()}`);
-  };
-
-  const finish = (failureNote = '', outcomeLabel = '') => {
+  const finish = (failureNote = '', outcomeLabel = '', formatDiagFn = null) => {
     if (gapSpeech !== session) return;
     gapSpeech = null;
+    session.cancelled = true;
     clearInterval(session.pollId);
     clearTimeout(session.cueTimerId);
+    clearTimeout(session.waitStatusTimerId);
+    if (session.isGeminiAudio) {
+      stopZhAudioPlayback('gap');
+    }
     if (failureNote) {
-      if (!seenBusy && onStartAtMs < 0) gapSpeechPrimed = false;
-      try { synth.cancel(); } catch (e) {}
+      if (!session.isGeminiAudio) {
+        try { getSpeechSynth()?.cancel(); } catch (e) {}
+      }
       if (gapSpeechFailureLogCount < 5 && typeof window.logDiag === 'function') {
         gapSpeechFailureLogCount++;
-        window.logDiag('WARN', `留白後唸中文：${failureNote}｜${formatAttemptDiag()}`);
+        const detail = formatDiagFn ? `｜${formatDiagFn()}` : '';
+        window.logDiag('WARN', `留白後唸中文：${failureNote}${detail}`);
       }
     } else if (logThisSession && typeof window.logDiag === 'function') {
-      window.logDiag('INFO', `留白後唸中文：${outcomeLabel || '完成'}｜${formatAttemptDiag()}`);
+      const detail = formatDiagFn ? `｜${formatDiagFn()}` : '';
+      window.logDiag('INFO', `留白後唸中文：${outcomeLabel || '完成'}${detail}`);
     }
     flushPendingCueTone({ retryOnBlocked: true });
     onDone();
   };
   session.finish = finish;
 
-  const retryWithoutVoice = (reason) => {
-    if (gapSpeech !== session || attemptIndex > 0) return;
-    clearInterval(session.pollId);
-    session.pollId = null;
-    if (gapSpeechFailureLogCount < 5 && typeof window.logDiag === 'function') {
-      gapSpeechFailureLogCount++;
-      window.logDiag('WARN', `留白後唸中文：指定語音無回應（${reason}），改用系統預設 zh-TW 重試｜${formatAttemptDiag()}`);
-    }
-    attemptIndex = 1;
-    startAttempt(false);
-  };
+  const startBuiltInVoice = (fallbackReason = '') => {
+    if (gapSpeech !== session || session.cancelled) return;
+    session.isGeminiAudio = false;
+    session.awaitingGemini = false;
+    clearTimeout(session.waitStatusTimerId);
 
-  const startAttempt = (allowExplicitVoice) => {
-    if (gapSpeech !== session) return;
-    clearInterval(session.pollId);
-    session.pollId = null;
-    // Detach any previous attempt's utterance before synth.cancel(), because WebKit's
-    // SpeechSynthesis::cancel() synchronously dispatches onerror('canceled') on it.
-    session.utter = null;
-    startedAtMs = Date.now();
-    onStartAtMs = -1;
-    onEndFired = false;
-    seenBusy = false;
-    lastError = '';
-    lastBoundaryCharIdx = 0;
-    session.systemPauseAbsorbed = false;
-
-    let voiceInfo;
-    try {
-      voiceInfo = pickChineseVoice(synth, { allowExplicit: allowExplicitVoice });
-    } catch (e) {
-      voiceInfo = { voice: null, allCount: 0, taiwanCount: 0 };
-    }
-    const { voice, allCount, taiwanCount } = voiceInfo;
-    usedExplicitVoice = Boolean(voice);
-    currentVoiceLabel = voice ? `${voice.name}(${voice.lang})` : '系統預設(zh-TW)';
-
-    let utter;
-    try {
-      // Flush any paused or lingering utterance before speaking the translation
-      if (synth.paused) {
-        try { synth.resume(); } catch (e) {}
+    if (fallbackReason) {
+      noteGeminiZhTtsFallback();
+      if (gapSpeechGeminiFallbackLogCount < 8 && typeof window.logDiag === 'function') {
+        gapSpeechGeminiFallbackLogCount++;
+        window.logDiag('WARN', `留白後唸中文：Gemini 語音無法使用（${fallbackReason}），改用手機內建語音｜#${state.currentIndex + 1}`);
       }
-      synth.cancel();
-      utter = new SpeechSynthesisUtterance(spokenText);
-      if (voice) utter.voice = voice;
-      utter.lang = 'zh-TW';
-      utter.rate = 1.0;
-      utter.pitch = 1.0;
-      // 1.0 at the highest app volume, as before there was a volume setting
-      utter.volume = appVolumeGain();
-      utter.onstart = () => {
-        if (gapSpeech !== session || session.utter !== utter) return;
-        onStartAtMs = Date.now() - startedAtMs;
-        gapSpeechEverStarted = true;
-        gapSpeechOnStartSupported = true;
-        if (attemptIndex > 0 && !usedExplicitVoice) {
-          avoidExplicitChineseVoice = true;
-        }
-      };
-      utter.onboundary = (ev) => {
-        if (gapSpeech !== session || session.utter !== utter) return;
-        const ci = Number(ev?.charIndex);
-        if (Number.isFinite(ci) && ci >= 0 && ci <= spokenText.length) {
-          lastBoundaryCharIdx = Math.max(lastBoundaryCharIdx, ci);
-        }
-      };
-      utter.onend = () => {
-        if (gapSpeech !== session || session.utter !== utter) return;
-        onEndFired = true;
-        if (attemptIndex > 0 && !usedExplicitVoice) {
-          avoidExplicitChineseVoice = true;
-        }
-        finish('', 'onend完成');
-      };
-      utter.onerror = (ev) => {
-        if (gapSpeech !== session || session.utter !== utter) return;
-        const reason = String(ev?.error || '');
-        lastError = reason || '未知';
-        // Cut short by another speech request (word pronunciation, read-aloud button): not a failure
-        if (reason === 'interrupted' || reason === 'canceled') {
-          finish('', `中斷(${reason})`);
-          return;
-        }
-        if (usedExplicitVoice && attemptIndex === 0) {
-          retryWithoutVoice(`語音錯誤(${lastError})`);
-          return;
-        }
-        finish(`內建語音回報錯誤（${lastError}），已略過這一句的中文`);
-      };
-      session.utter = utter; // Safari can drop the end event of an utterance nothing else refers to
-      if ((logThisSession || attemptIndex > 0) && typeof window.logDiag === 'function') {
-        window.logDiag('INFO', `留白後唸中文：送出${attemptIndex > 0 ? '(預設語音重試)' : ''}｜zh-TW=${taiwanCount}/${allCount}｜${formatAttemptDiag()}`);
-      }
-      synth.speak(utter);
-    } catch (e) {
-      finish(`內建語音無法啟動（${e?.name || 'error'}），已略過這一句的中文`);
+    }
+
+    // Built-in speechSynthesis cannot be relied on while the screen is off
+    if (document.visibilityState !== 'visible') {
+      finish('', '背景略過內建語音');
       return;
     }
 
-    if (gapSpeech !== session || session.utter !== utter) return;
+    const synth = getSpeechSynth();
+    if (!synth) {
+      finish(fallbackReason ? `Gemini 語音失敗（${fallbackReason}），且此瀏覽器無內建語音` : '');
+      return;
+    }
 
-    // The end event is not always delivered on iOS, so the voice's own state is watched as well.
-    // On WebKit, synth.speaking turns true synchronously inside speak() even if AVSpeechSynthesizer
-    // silently hangs without firing onstart, so we watch onstart separately from speaking/pending.
-    session.pollId = setInterval(() => {
-      if (gapSpeech !== session || session.utter !== utter) {
-        clearInterval(session.pollId);
+    // Built-in voice takes over the phone's audio output; stop keep-alive first so iOS does not pause it
+    stopGapKeepAlive();
+    playerCallbacks.onUpdatePlayPauseUI('唸中文翻譯...');
+
+    // Generous ceiling for a voice that reports neither an end nor an error
+    const maxMs = Math.min(30000, 4000 + spokenText.length * 450);
+    const sanitized = spokenText !== String(text || '').trim();
+
+    let attemptIndex = 0;
+    let startedAtMs = Date.now();
+    let onStartAtMs = -1;
+    let onEndFired = false;
+    let seenBusy = false;
+    let lastError = '';
+    let lastBoundaryCharIdx = 0;
+    let currentVoiceLabel = '系統預設(zh-TW)';
+    let usedExplicitVoice = false;
+
+    session.getResumeInfo = () => {
+      const info = extractRemainingChinese(spokenText, lastBoundaryCharIdx);
+      return { ...info, audioOffsetSec: 0 };
+    };
+
+    const formatAttemptDiag = () => {
+      const elapsedMs = Date.now() - startedAtMs;
+      let sFlags = '?';
+      try {
+        sFlags = `spk=${synth.speaking ? 1 : 0} pnd=${synth.pending ? 1 : 0} pau=${synth.paused ? 1 : 0}`;
+      } catch (e) {}
+      const primeDesc = gapSpeechPrimeInfo
+        ? (gapSpeechPrimeInfo.events.length ? gapSpeechPrimeInfo.events.join(',') : '無事件')
+        : '未預熱';
+      return `${elapsedMs}ms｜#` + (state.currentIndex + 1)
+        + `｜字數=${spokenText.length}${sanitized ? '(已清符號)' : ''}`
+        + `｜語音=${currentVoiceLabel}`
+        + `｜onstart=${onStartAtMs >= 0 ? `${onStartAtMs}ms` : '無'}`
+        + `｜onend=${onEndFired ? '有' : '無'}`
+        + `${lastError ? `｜err=${lastError}` : ''}`
+        + `｜${sFlags}｜prime=${primeDesc}｜${describeSpeechAudioEnv()}`;
+    };
+
+    session.logStopDiag = () => {
+      if (!logThisSession || typeof window.logDiag !== 'function') return;
+      window.logDiag('INFO', `留白後唸中文：提前停止｜${formatAttemptDiag()}`);
+    };
+
+    const finishBuiltIn = (failureNote = '', outcomeLabel = '') => {
+      if (failureNote && !seenBusy && onStartAtMs < 0) gapSpeechPrimed = false;
+      finish(failureNote, outcomeLabel, formatAttemptDiag);
+    };
+
+    const retryWithoutVoice = (reason) => {
+      if (gapSpeech !== session || attemptIndex > 0) return;
+      clearInterval(session.pollId);
+      session.pollId = null;
+      if (gapSpeechFailureLogCount < 5 && typeof window.logDiag === 'function') {
+        gapSpeechFailureLogCount++;
+        window.logDiag('WARN', `留白後唸中文：指定語音無回應（${reason}），改用系統預設 zh-TW 重試｜${formatAttemptDiag()}`);
+      }
+      attemptIndex = 1;
+      startAttempt(false);
+    };
+
+    const startAttempt = (allowExplicitVoice) => {
+      if (gapSpeech !== session) return;
+      clearInterval(session.pollId);
+      session.pollId = null;
+      // Detach any previous attempt's utterance before synth.cancel(), because WebKit's
+      // SpeechSynthesis::cancel() synchronously dispatches onerror('canceled') on it.
+      session.utter = null;
+      startedAtMs = Date.now();
+      onStartAtMs = -1;
+      onEndFired = false;
+      seenBusy = false;
+      lastError = '';
+      lastBoundaryCharIdx = 0;
+      session.systemPauseAbsorbed = false;
+
+      let voiceInfo;
+      try {
+        voiceInfo = pickChineseVoice(synth, { allowExplicit: allowExplicitVoice });
+      } catch (e) {
+        voiceInfo = { voice: null, allCount: 0, taiwanCount: 0 };
+      }
+      const { voice, allCount, taiwanCount } = voiceInfo;
+      usedExplicitVoice = Boolean(voice);
+      currentVoiceLabel = voice ? `${voice.name}(${voice.lang})` : '系統預設(zh-TW)';
+
+      let utter;
+      try {
+        // Flush any paused or lingering utterance before speaking the translation
+        if (synth.paused) {
+          try { synth.resume(); } catch (e) {}
+        }
+        synth.cancel();
+        utter = new SpeechSynthesisUtterance(spokenText);
+        if (voice) utter.voice = voice;
+        utter.lang = 'zh-TW';
+        utter.rate = 1.0;
+        utter.pitch = 1.0;
+        // 1.0 at the highest app volume, as before there was a volume setting
+        utter.volume = appVolumeGain();
+        utter.onstart = () => {
+          if (gapSpeech !== session || session.utter !== utter) return;
+          onStartAtMs = Date.now() - startedAtMs;
+          gapSpeechEverStarted = true;
+          gapSpeechOnStartSupported = true;
+          if (attemptIndex > 0 && !usedExplicitVoice) {
+            avoidExplicitChineseVoice = true;
+          }
+        };
+        utter.onboundary = (ev) => {
+          if (gapSpeech !== session || session.utter !== utter) return;
+          const ci = Number(ev?.charIndex);
+          if (Number.isFinite(ci) && ci >= 0 && ci <= spokenText.length) {
+            lastBoundaryCharIdx = Math.max(lastBoundaryCharIdx, ci);
+          }
+        };
+        utter.onend = () => {
+          if (gapSpeech !== session || session.utter !== utter) return;
+          onEndFired = true;
+          if (attemptIndex > 0 && !usedExplicitVoice) {
+            avoidExplicitChineseVoice = true;
+          }
+          finishBuiltIn('', 'onend完成');
+        };
+        utter.onerror = (ev) => {
+          if (gapSpeech !== session || session.utter !== utter) return;
+          const reason = String(ev?.error || '');
+          lastError = reason || '未知';
+          // Cut short by another speech request (word pronunciation, read-aloud button): not a failure
+          if (reason === 'interrupted' || reason === 'canceled') {
+            finishBuiltIn('', `中斷(${reason})`);
+            return;
+          }
+          if (usedExplicitVoice && attemptIndex === 0) {
+            retryWithoutVoice(`語音錯誤(${lastError})`);
+            return;
+          }
+          finishBuiltIn(`內建語音回報錯誤（${lastError}），已略過這一句的中文`);
+        };
+        session.utter = utter; // Safari can drop the end event of an utterance nothing else refers to
+        if ((logThisSession || attemptIndex > 0) && typeof window.logDiag === 'function') {
+          window.logDiag('INFO', `留白後唸中文：送出${attemptIndex > 0 ? '(預設語音重試)' : ''}｜zh-TW=${taiwanCount}/${allCount}｜${formatAttemptDiag()}`);
+        }
+        synth.speak(utter);
+      } catch (e) {
+        finishBuiltIn(`內建語音無法啟動（${e?.name || 'error'}），已略過這一句的中文`);
         return;
       }
-      const elapsedMs = Date.now() - startedAtMs;
-      let busy = false;
-      try { busy = Boolean(synth.speaking || synth.pending); } catch (e) {}
-      if (busy) seenBusy = true;
-      const started = onStartAtMs >= 0 || seenBusy;
-      if (started) gapSpeechEverStarted = true;
-      const startTimeoutMs = gapSpeechEverStarted ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
-      const noOnStartLimitMs = gapSpeechOnStartSupported ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
-      if (started && !busy) {
-        if (attemptIndex > 0 && !usedExplicitVoice) {
-          avoidExplicitChineseVoice = true;
-        }
-        finish('', '狀態結束');
-      } else if (!started && elapsedMs > startTimeoutMs) {
-        if (usedExplicitVoice && attemptIndex === 0) {
-          retryWithoutVoice('未進入播放狀態');
-        } else {
-          finish('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
-        }
-      } else if (onStartAtMs < 0 && elapsedMs > noOnStartLimitMs) {
-        if (usedExplicitVoice && attemptIndex === 0) {
-          retryWithoutVoice('未觸發 onstart');
-        } else {
-          finish('內建語音沒有實際開口，已中止這一句的中文');
-        }
-      } else if (elapsedMs > maxMs) {
-        if (usedExplicitVoice && attemptIndex === 0) {
-          retryWithoutVoice('逾時未結束');
-        } else {
-          finish('內建語音唸太久沒有結束，已中止這一句的中文');
-        }
-      }
-    }, ZH_SPEAK_POLL_MS);
-  };
 
-  // See ZH_SPEAK_AFTER_CUE_MS: the reading makes way for a cue tone and starts again after it
-  const readAgainAfterCue = () => {
-    session.cueTimerId = null;
-    session.heldForCue = false;
-    if (gapSpeech !== session) return;
+      if (gapSpeech !== session || session.utter !== utter) return;
+
+      // The end event is not always delivered on iOS, so the voice's own state is watched as well.
+      // On WebKit, synth.speaking turns true synchronously inside speak() even if AVSpeechSynthesizer
+      // silently hangs without firing onstart, so we watch onstart separately from speaking/pending.
+      session.pollId = setInterval(() => {
+        if (gapSpeech !== session || session.utter !== utter) {
+          clearInterval(session.pollId);
+          return;
+        }
+        const elapsedMs = Date.now() - startedAtMs;
+        let busy = false;
+        try { busy = Boolean(synth.speaking || synth.pending); } catch (e) {}
+        if (busy) seenBusy = true;
+        const started = onStartAtMs >= 0 || seenBusy;
+        if (started) gapSpeechEverStarted = true;
+        const startTimeoutMs = gapSpeechEverStarted ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
+        const noOnStartLimitMs = gapSpeechOnStartSupported ? ZH_SPEAK_START_TIMEOUT_MS : ZH_SPEAK_FIRST_START_TIMEOUT_MS;
+        if (started && !busy) {
+          if (attemptIndex > 0 && !usedExplicitVoice) {
+            avoidExplicitChineseVoice = true;
+          }
+          finishBuiltIn('', '狀態結束');
+        } else if (!started && elapsedMs > startTimeoutMs) {
+          if (usedExplicitVoice && attemptIndex === 0) {
+            retryWithoutVoice('未進入播放狀態');
+          } else {
+            finishBuiltIn('內建語音沒有開始發聲，已略過這一句的中文（系統可能沒有中文語音，或需要先點一下畫面）');
+          }
+        } else if (onStartAtMs < 0 && elapsedMs > noOnStartLimitMs) {
+          if (usedExplicitVoice && attemptIndex === 0) {
+            retryWithoutVoice('未觸發 onstart');
+          } else {
+            finishBuiltIn('內建語音沒有實際開口，已中止這一句的中文');
+          }
+        } else if (elapsedMs > maxMs) {
+          if (usedExplicitVoice && attemptIndex === 0) {
+            retryWithoutVoice('逾時未結束');
+          } else {
+            finishBuiltIn('內建語音唸太久沒有結束，已中止這一句的中文');
+          }
+        }
+      }, ZH_SPEAK_POLL_MS);
+    };
+
+    // See ZH_SPEAK_AFTER_CUE_MS: the reading makes way for a cue tone and starts again after it
+    const readAgainAfterCue = () => {
+      session.cueTimerId = null;
+      session.heldForCue = false;
+      if (gapSpeech !== session) return;
+      startAttempt(!avoidExplicitChineseVoice);
+    };
+    session.holdForCue = () => {
+      if (gapSpeech !== session) return;
+      clearInterval(session.pollId);
+      session.pollId = null;
+      // Detached first: cancel() reports an error on the utterance, which must not end the reading
+      session.utter = null;
+      session.heldForCue = true;
+      // The voice starting again makes iOS send its own media "pause" once more
+      session.systemPauseAbsorbed = false;
+      if (!gapSpeechCueHoldLogged && typeof window.logDiag === 'function') {
+        gapSpeechCueHoldLogged = true;
+        window.logDiag('INFO', `留白後唸中文：唸到一半要播提示音，先停下中文，提示音後從頭再唸｜${formatAttemptDiag()}`);
+      }
+      try { synth.cancel(); } catch (e) {}
+      clearTimeout(session.cueTimerId);
+      session.cueTimerId = setTimeout(readAgainAfterCue, ZH_SPEAK_CUE_HOLD_MAX_MS);
+    };
+    session.cueDone = () => {
+      if (gapSpeech !== session || !session.heldForCue) return;
+      clearTimeout(session.cueTimerId);
+      session.cueTimerId = setTimeout(readAgainAfterCue, ZH_SPEAK_AFTER_CUE_MS);
+    };
+
     startAttempt(!avoidExplicitChineseVoice);
   };
-  session.holdForCue = () => {
-    if (gapSpeech !== session) return;
-    clearInterval(session.pollId);
-    session.pollId = null;
-    // Detached first: cancel() reports an error on the utterance, which must not end the reading
-    session.utter = null;
-    session.heldForCue = true;
-    // The voice starting again makes iOS send its own media "pause" once more
-    session.systemPauseAbsorbed = false;
-    if (!gapSpeechCueHoldLogged && typeof window.logDiag === 'function') {
-      gapSpeechCueHoldLogged = true;
-      window.logDiag('INFO', `留白後唸中文：唸到一半要播提示音，先停下中文，提示音後從頭再唸｜${formatAttemptDiag()}`);
+
+  const playGeminiWav = (wavBytes, durationSec, fromCache, elapsedMs, modelUsed, voiceUsed) => {
+    if (gapSpeech !== session || session.cancelled) return;
+    session.awaitingGemini = false;
+    session.isGeminiAudio = true;
+    clearTimeout(session.waitStatusTimerId);
+    stopGapKeepAlive();
+    playerCallbacks.onUpdatePlayPauseUI('唸中文翻譯...');
+    setMediaSessionPlaybackState('playing');
+
+    const startedMs = Date.now();
+    const diagSummary = () => `${Date.now() - startedMs}ms｜#${state.currentIndex + 1}｜Gemini(${modelUsed || '?'}/${voiceUsed || '?'})｜${fromCache ? '快取命中' : `合成 ${elapsedMs}ms`}｜片長 ${(Number(durationSec) || 0).toFixed(1)}s`;
+
+    session.getResumeInfo = () => {
+      const at = Number(session.audioHandle?.getCurrentTimeSec?.()) || 0;
+      const dur = Number(durationSec) || 0;
+      if (dur > 0 && dur - at <= 0.2) {
+        return { text: '', fromMiddle: true, audioOffsetSec: 0 };
+      }
+      return { text: spokenText, fromMiddle: at > 0.25, audioOffsetSec: at };
+    };
+    session.logStopDiag = () => {
+      if (!logThisSession || typeof window.logDiag !== 'function') return;
+      window.logDiag('INFO', `留白後唸中文：提前停止｜${diagSummary()}`);
+    };
+
+    if (logThisSession && typeof window.logDiag === 'function') {
+      window.logDiag('INFO', `留白後唸中文：開始播放｜${diagSummary()}`);
     }
-    try { synth.cancel(); } catch (e) {}
-    clearTimeout(session.cueTimerId);
-    session.cueTimerId = setTimeout(readAgainAfterCue, ZH_SPEAK_CUE_HOLD_MAX_MS);
-  };
-  session.cueDone = () => {
-    if (gapSpeech !== session || !session.heldForCue) return;
-    clearTimeout(session.cueTimerId);
-    session.cueTimerId = setTimeout(readAgainAfterCue, ZH_SPEAK_AFTER_CUE_MS);
+
+    session.audioHandle = playZhAudioClip(wavBytes, {
+      owner: 'gap',
+      offsetSec: resumeOffsetSec,
+      durationSec,
+      onEnded: () => {
+        if (gapSpeech !== session || session.cancelled) return;
+        finish('', 'Gemini完成', diagSummary);
+      },
+      onError: (errMsg) => {
+        if (gapSpeech !== session || session.cancelled) return;
+        session.isGeminiAudio = false;
+        session.audioHandle = null;
+        startBuiltInVoice(errMsg || '音檔播放失敗');
+      },
+      onExternalPause: () => {
+        if (gapSpeech !== session || session.cancelled || !state.isPlaying) return;
+        logExternalPause('中文語音音軌被系統暫停（控制中心、藍牙切換、來電或其他 App 搶走音訊）');
+        pausePlaybackInPlace('系統面板暫停', { alreadyLogged: true });
+      }
+    });
   };
 
   gapSpeech = session;
-  startAttempt(!avoidExplicitChineseVoice);
+
+  if (!isGeminiZhTtsConfigured()) {
+    startBuiltInVoice('');
+    return;
+  }
+
+  // Fast 0ms path: already in memory cache from prefetch or previous repeat
+  const memHit = peekCachedZhTtsSync(spokenText);
+  if (memHit && memHit.wavBytes) {
+    playGeminiWav(memHit.wavBytes, memHit.durationSec, true, 0, memHit.model, memHit.voice);
+    return;
+  }
+
+  // Async path: keep silent keep-alive running while checking IndexedDB / awaiting Gemini synthesis
+  // so iOS never drops the background audio session during the brief wait.
+  session.awaitingGemini = true;
+  startGapKeepAlive();
+  session.waitStatusTimerId = setTimeout(() => {
+    if (gapSpeech === session && session.awaitingGemini && state.isPlaying) {
+      playerCallbacks.onUpdatePlayPauseUI('合成中文語音...');
+    }
+  }, 250);
+
+  getOrSynthesizeZhTts(spokenText, { waitTimeoutMs: 5000 }).then((res) => {
+    clearTimeout(session.waitStatusTimerId);
+    if (gapSpeech !== session || session.cancelled) return;
+    if (res && res.ok && res.wavBytes) {
+      playGeminiWav(res.wavBytes, res.durationSec, res.fromCache, res.elapsedMs, res.model, res.voice);
+    } else {
+      startBuiltInVoice(res?.reason || '合成失敗');
+    }
+  });
 }
 
 // iOS sends the page a media "pause" command the moment the built-in voice starts speaking (seen on an
@@ -914,7 +1140,8 @@ function speakChineseThen(text, onDone) {
 let systemPauseDuringSpeechLogged = false;
 function absorbSystemPauseDuringGapSpeech(action) {
   const session = gapSpeech;
-  if (!session || session.systemPauseAbsorbed) return false;
+  // Gemini TTS plays on <audio> and never causes iOS to emit a fake media pause, so let the first pause work
+  if (!session || session.isGeminiAudio || session.awaitingGemini || session.systemPauseAbsorbed) return false;
   session.systemPauseAbsorbed = true;
   // The system now believes the page is paused; say again that it is playing
   setMediaSessionPlaybackState('playing');
@@ -981,12 +1208,11 @@ function absorbSystemPause(action) {
   return absorbSystemPauseDuringGapSpeech(action) || absorbSystemPauseFromSpeechPrime(action);
 }
 
-// The page went to the background while the translation was being read. The silent keep-alive track is
-// off during the reading, so nothing would hold the audio session: switch it back on, drop the rest of
-// the reading and let playback go on to the next clip.
+// The page went to the background while the translation was being read. For Gemini audio (<audio>)
+// playback continues cleanly with the screen off; only built-in speechSynthesis needs to bail out.
 function leaveGapSpeechForBackground() {
   const session = gapSpeech;
-  if (!session) return;
+  if (!session || session.isGeminiAudio || session.awaitingGemini) return;
   startGapKeepAlive();
   try { getSpeechSynth()?.cancel(); } catch (e) {}
   session.finish?.();
@@ -1093,7 +1319,8 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
             repeatCount: state.repeatCountCurrent,
             zhText: speechResumeBeforeStop.text,
             rawZh,
-            fromMiddle: Boolean(speechResumeBeforeStop.fromMiddle)
+            fromMiddle: Boolean(speechResumeBeforeStop.fromMiddle),
+            zhAudioOffsetSec: Math.max(0, Number(speechResumeBeforeStop.audioOffsetSec) || 0)
           }
           : {
             phase: 'postZh',
@@ -1103,7 +1330,8 @@ export function pausePlaybackInPlace(reasonLabel = '原地暫停', opts = {}) {
             repeatCount: state.repeatCountCurrent,
             zhText: '',
             rawZh,
-            fromMiddle: false
+            fromMiddle: false,
+            zhAudioOffsetSec: 0
           };
       } else if (gapSubPhaseBeforeStop === 'postZh') {
         pausedGapResume = {
@@ -1463,6 +1691,8 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
 
   clearPausedGapState();
   const stoppedGapSpeech = stopAllAudioTimers();
+  // Also stop any AI-drawer or settings-test Chinese audio before starting main English playback
+  stopZhAudioPlayback(null);
   stopGapKeepAlive();
 
   state.isPlaying = true;
@@ -1474,6 +1704,8 @@ export function playCurrentSentenceClip(isFastSameSentenceRepeat = false, resume
   playerCallbacks.onRenderMainStage();
   updateMediaSessionMetadata();
   setMediaSessionPlaybackState('playing');
+  // Warm Gemini Chinese TTS cache in the background while English plays so gap Chinese starts with 0ms delay
+  prefetchUpcomingChineseTts();
 
   const targetOffset = Math.max(0, Number(resumeOffsetSec) || 0);
   state.pausedOffsetSec = 0;
@@ -1529,7 +1761,7 @@ function proceedAfterClipGap(expectedAttemptId) {
   }
 }
 
-function startGapChineseThenProceed(zhText, expectedAttemptId) {
+function startGapChineseThenProceed(zhText, expectedAttemptId, opts = {}) {
   if (!state.isPlaying || expectedAttemptId !== playbackAttemptId) return;
   if (!zhText) {
     proceedAfterClipGap(expectedAttemptId);
@@ -1537,17 +1769,14 @@ function startGapChineseThenProceed(zhText, expectedAttemptId) {
   }
   state.isInGap = true;
   activeGapSubPhase = 'zh';
-  // The built-in voice takes over the phone's audio output, and iOS pauses any audio element that is
-  // playing at that moment. With the silent keep-alive track running, that pause looked like "paused
-  // from the Control Center" and stopped playback at the end of the clip. So the track is stopped
-  // here first; the voice itself keeps the audio output busy while it reads.
-  stopGapKeepAlive();
   playerCallbacks.onUpdatePlayPauseUI('唸中文翻譯...');
+  // speakChineseThen manages keepAliveAudio itself: keeps it active while awaiting Gemini synthesis/IDB,
+  // and stops it right before playing <audio id="zhTtsAudio"> or built-in speechSynthesis.
   speakChineseThen(zhText, () => {
     if (!state.isPlaying || expectedAttemptId !== playbackAttemptId) return;
     activeGapSubPhase = 'postZh';
     gapTimerId = setTimeout(() => proceedAfterClipGap(expectedAttemptId), ZH_SPEAK_PAUSE_AFTER_MS);
-  });
+  }, opts);
 }
 
 function resumePausedGapPlayback(saved) {
@@ -1556,6 +1785,7 @@ function resumePausedGapPlayback(saved) {
   recoveryInProgress = false;
   watchdogRetryCount = 0;
   stopAllAudioTimers();
+  stopZhAudioPlayback(null);
   stopGapKeepAlive();
 
   state.isPlaying = true;
@@ -1574,9 +1804,11 @@ function resumePausedGapPlayback(saved) {
     const allowedZh = chineseToSpeakAfterGap(item);
     if (allowedZh) {
       // If the user edited the Chinese translation while paused, read the updated text from the start
-      const zhToRead = (saved.rawZh && allowedZh !== saved.rawZh) ? allowedZh : saved.zhText;
+      const editedWhilePaused = Boolean(saved.rawZh && allowedZh !== saved.rawZh);
+      const zhToRead = editedWhilePaused ? allowedZh : saved.zhText;
+      const offsetSec = editedWhilePaused ? 0 : (Number(saved.zhAudioOffsetSec) || 0);
       if (zhToRead) {
-        startGapChineseThenProceed(zhToRead, attemptId);
+        startGapChineseThenProceed(zhToRead, attemptId, { offsetSec });
         return 'zh';
       }
     }
@@ -1723,6 +1955,22 @@ export function setupWatchdogTimer() {
         if (state.currentPack && state.currentPack.items.length) {
           resumePlaybackInPlace();
         }
+      });
+    }
+
+    const zhAudio = document.getElementById('zhTtsAudio');
+    if (zhAudio) {
+      // Respect external resume directly on zhTtsAudio from iOS Control Center while paused mid-Chinese
+      zhAudio.addEventListener('play', () => {
+        if (state.isPlaying) return;
+        // Ignore when our app itself started zhTtsAudio (e.g. AI explanation or settings voice test)
+        if (getActiveZhAudioOwner()) return;
+        if (!state.currentPack || !state.currentPack.items.length) return;
+        if (typeof window.logDiag === 'function') {
+          window.logDiag('INFO', `中文音軌被系統直接續播（沒有經過媒體鍵）｜畫面 ${document.visibilityState}`);
+        }
+        try { zhAudio.pause(); } catch (e) {}
+        resumePlaybackInPlace();
       });
     }
 

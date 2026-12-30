@@ -24,6 +24,7 @@ import {
   resumeWordPractice
 } from './word-practice.js';
 import { recordSpend, usdToTwd } from './cost.js';
+import { stopZhAudioPlayback } from './zh-tts.js';
 
 const GPT_LIVE_CONFIG_LS_KEY = 'car_shadow_gpt_live_config_v1';
 const GPT_LIVE_LEDGER_LS_KEY = 'car_shadow_gpt_live_ledger_v1';
@@ -1655,6 +1656,7 @@ function clearResumePlaybackTimer() {
 }
 
 function pausePlaybackForLive(reasonLabel, trigger = '') {
+  stopZhAudioPlayback(null);
   const carryOverMode = resumePlaybackTimerId ? pendingResumeMode : null;
   clearResumePlaybackTimer();
   if (pauseWordPractice()) {

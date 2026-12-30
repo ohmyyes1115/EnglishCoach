@@ -41,7 +41,7 @@ export function getAudioContext() {
   // back (seen on the iPhone, 2026-12-16: any button pressed during the Chinese reading). A cue tone
   // that has to sound during a reading resumes the context itself, see playCueTone.
   if (sharedAudioCtx && sharedAudioCtx.state !== 'running') {
-    if (sharedAudioCtx.state === 'suspended' || !builtInVoiceBusy()) {
+    if (!builtInVoiceBusy()) {
       try { sharedAudioCtx.resume().catch(() => {}); } catch (e) {}
     }
   }
@@ -535,6 +535,23 @@ export function dataUriToBlobUrlAtVolume(dataUri, gain = 1) {
   }
 }
 
+// A blob URL for raw WAV bytes at the app volume `gain` (1 = as it is, never more).
+// Always scales a copy so the cached Uint8Array stays untouched at full volume.
+export function wavBytesToBlobUrlAtVolume(wavBytes, gain = 1, mime = 'audio/wav') {
+  try {
+    const src = wavBytes instanceof Uint8Array
+      ? wavBytes
+      : (wavBytes instanceof ArrayBuffer ? new Uint8Array(wavBytes) : null);
+    if (!src || !src.byteLength) return { url: '', scaled: false };
+    const copy = src.slice();
+    const scaled = gain < 1 ? scalePcm16WavBytes(copy, gain) : true;
+    const blob = new Blob([copy], { type: mime || 'audio/wav' });
+    return { url: URL.createObjectURL(blob), scaled };
+  } catch (e) {
+    return { url: '', scaled: false };
+  }
+}
+
 export function unlockiOSAudioAndSpeechSynchronously() {
   try {
     if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
@@ -552,22 +569,26 @@ export function unlockiOSAudioAndSpeechSynchronously() {
       src.start(0);
     }
   } catch (e) {}
-  try {
-    const ka = document.getElementById('keepAliveAudio');
-    if (ka && !ka.dataset.unlocked) {
-      if (!ka.src) {
-        ka.src = createSilentWavDataUri(1.0);
-      }
-      // Calling load() inside a user gesture triggers HTMLMediaElement::prepareForLoad() ->
-      // removeBehaviorRestrictionsAfterFirstUserGesture() in WebKit, lifting per-element
-      // autoplay & Control Center restrictions without calling play(). Calling ka.play()
-      // here collided with masterAudio on first playback and was immediately aborted by
-      // stopGapKeepAlive(), wiping ka.dataset.unlocked so it kept colliding on later taps.
-      if (ka.paused) {
-        try { ka.load(); } catch (e) {}
-      }
-      ka.dataset.unlocked = '1';
+  const unlockMediaElement = (el, silentSec) => {
+    if (!el || el.dataset.unlocked) return;
+    if (!el.src) {
+      el.src = createSilentWavDataUri(silentSec);
     }
+    // Calling load() inside a user gesture triggers HTMLMediaElement::prepareForLoad() ->
+    // removeBehaviorRestrictionsAfterFirstUserGesture() in WebKit, lifting per-element
+    // autoplay & Control Center restrictions without calling play(). Calling play()
+    // here collided with masterAudio on first playback and was immediately aborted by
+    // stopGapKeepAlive(), wiping dataset.unlocked so it kept colliding on later taps.
+    if (el.paused) {
+      try { el.load(); } catch (e) {}
+    }
+    el.dataset.unlocked = '1';
+  };
+  try {
+    unlockMediaElement(document.getElementById('keepAliveAudio'), 1.0);
+  } catch (e) {}
+  try {
+    unlockMediaElement(document.getElementById('zhTtsAudio'), 0.2);
   } catch (e) {}
 }
 

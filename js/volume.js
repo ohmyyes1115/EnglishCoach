@@ -33,6 +33,7 @@ import {
 } from './state-storage.js';
 
 import { playCueTone, VOLUME_LEVEL_TONES_HZ } from './audio-processor.js';
+import { reapplyVolumeToActiveZhAudio } from './zh-tts.js';
 import { applyAppVolumeToPlayback } from './player-engine.js';
 import { wordPracticeApplyVolume } from './word-practice.js';
 
@@ -133,6 +134,7 @@ function applyVolumeToPlaybackSoon() {
     applyTimerId = null;
     try { applyAppVolumeToPlayback(); } catch (e) {}
     try { wordPracticeApplyVolume(); } catch (e) {}
+    try { reapplyVolumeToActiveZhAudio(); } catch (e) {}
   }, VOLUME_APPLY_DELAY_MS);
 }
 

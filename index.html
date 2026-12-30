@@ -199,6 +199,7 @@
   <audio id="keepAliveAudio" loop playsinline preload="auto" class="hidden"></audio>
   <!-- The loop of the word-by-word practice: its own element, so the sentence player's listeners stay out of it -->
   <audio id="wordAudio" loop playsinline preload="auto" class="hidden"></audio>
+  <audio id="zhTtsAudio" playsinline preload="auto" class="hidden"></audio>
   <audio id="gptLiveRemoteAudio" autoplay playsinline class="hidden"></audio>
 
   <!-- Hidden Bluetooth HID Key Catcher for iOS Safari / Home Screen PWA -->
@@ -1053,11 +1054,52 @@
           </label>
         </div>
 
+        <!-- 2. Chinese TTS Voice (gap Chinese reading & AI explanation read-aloud) -->
+        <div class="bg-slate-950/90 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+          <div class="font-extrabold text-violet-300">2. 中文語音（跟讀留白唸中文＆AI 簡答朗讀）</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label for="selectZhTtsModel" class="block text-[11px] font-bold text-slate-300 mb-1">語音來源與模型</label>
+              <select id="selectZhTtsModel" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-xs text-emerald-200 font-bold">
+                <option value="gemini-3.8-flash-lite-tts">Gemini 3.8 Flash-Lite TTS（預設・快速省費）</option>
+                <option value="gemini-3.8-flash-tts">Gemini 3.8 Flash TTS（高音質・口音更細膩）</option>
+                <option value="builtin">僅用手機內建語音（不呼叫 Gemini）</option>
+              </select>
+            </div>
+            <div>
+              <label for="selectZhTtsVoice" class="block text-[11px] font-bold text-slate-300 mb-1">Gemini 中文音色</label>
+              <select id="selectZhTtsVoice" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-xs text-sky-200 font-bold">
+                <option value="Kore">Kore（女聲・清晰沉穩，預設）</option>
+                <option value="Aoede">Aoede（女聲・自然輕快）</option>
+                <option value="Leda">Leda（女聲・年輕親切）</option>
+                <option value="Sulafat">Sulafat（女聲・溫暖柔和）</option>
+                <option value="Zephyr">Zephyr（女聲・明亮）</option>
+                <option value="Puck">Puck（男聲・活潑自然）</option>
+                <option value="Charon">Charon（男聲・穩重知性）</option>
+                <option value="Orus">Orus（男聲・清晰有力）</option>
+              </select>
+            </div>
+          </div>
+          <div class="text-slate-400 text-[11px] leading-relaxed">
+            有填 Gemini 金鑰時，跟讀唸中文與 AI 簡答朗讀會優先用 Gemini 3.8 合成並永久快取在本機，走媒體音軌播放（<strong>iPhone 開靜音鍵、鎖螢幕也能出聲</strong>，重播免再花錢）；若離線、沒金鑰或失敗，會自動退回手機內建語音。
+          </div>
+          <div class="flex flex-wrap items-center gap-2 pt-0.5">
+            <button id="btnTestZhTts" type="button" class="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-bold">
+              🔊 試聽中文語音
+            </button>
+            <button id="btnClearZhTtsCache" type="button" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold">
+              🗑️ 清除語音快取
+            </button>
+            <span id="zhTtsCacheStatsText" class="text-[11px] text-slate-400"></span>
+          </div>
+          <div id="zhTtsStatusText" class="text-[11px] font-bold text-slate-400"></div>
+        </div>
+
         <!-- Estimated spend this month -->
         <div class="bg-slate-950/90 border border-slate-800 rounded-2xl p-3.5 space-y-1.5">
           <div class="font-extrabold text-violet-300">📊 本月 AI 花費（估算）</div>
           <div id="aiMonthSpendBox" class="text-slate-300 text-[11px] leading-relaxed space-y-0.5"></div>
-          <div class="text-slate-500 text-[11px] leading-relaxed">依公開定價和各家回報的用量估算，實際金額以各家帳單為準。只記錄這台裝置上的使用，包含翻譯、AI 簡答與查單字、聽打、GPT-Live。</div>
+          <div class="text-slate-500 text-[11px] leading-relaxed">依公開定價和各家回報的用量估算，實際金額以各家帳單為準。只記錄這台裝置上的使用，包含翻譯、AI 簡答與查單字、聽打、中文語音、GPT-Live。</div>
           <div id="aiPriceTableAge" class="text-[11px] leading-relaxed text-slate-400"></div>
           <details class="text-[11px] text-slate-300">
             <summary class="cursor-pointer font-bold text-violet-300">單價設定（模型調價了、或清單裡沒有單價的模型，在這裡改）</summary>

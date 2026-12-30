@@ -189,6 +189,7 @@ export const SPEND_KIND_LABELS = {
   translate: '翻譯',
   lookup: 'AI 簡答與查單字',
   transcribe: '聽打',
+  zhTts: '中文語音 (Gemini TTS)',
   gptLive: 'GPT-Live 通話'
 };
 

@@ -2,8 +2,9 @@
 
 export const APP_VERSION = 'v2.2.1';
 export const DB_NAME = 'CarShadowingPlayerDB_v2';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 export const STORE_PACKS = 'course_packs';
+export const STORE_ZH_TTS_CACHE = 'zh_tts_cache';
 export const PREFS_LS_KEY = 'car_shadow_prefs_v2';
 export const AI_CONFIG_LS_KEY = 'car_shadow_ai_config_v2';
 export const KEYMAP_LS_KEY = 'car_shadow_keymap_v2';
@@ -238,7 +239,16 @@ export const state = {
   keymap: cloneDefaultKeymap(),
   listeningKeyAction: null,
   // lookupKeyless: sentence analysis and word lookup use the free translation + dictionary although keys are filled
-  aiConfig: { geminiKey: '', groqKey: '', openaiKey: '', lookupKeyless: false },
+  // zhTtsEngine: 'gemini' (use Gemini 3.8 TTS when geminiKey is set, fallback to built-in) | 'builtin'
+  aiConfig: {
+    geminiKey: '',
+    groqKey: '',
+    openaiKey: '',
+    lookupKeyless: false,
+    zhTtsEngine: 'gemini',
+    zhTtsModel: 'gemini-3.8-flash-lite-tts',
+    zhTtsVoice: 'Kore'
+  },
   activeLookupWord: '',
   // VAD Workbench state
   vadAudioBuffer: null,
@@ -502,6 +512,9 @@ export function openDatabase() {
         const db = e.target.result;
         if (!db.objectStoreNames.contains(STORE_PACKS)) {
           db.createObjectStore(STORE_PACKS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_ZH_TTS_CACHE)) {
+          db.createObjectStore(STORE_ZH_TTS_CACHE, { keyPath: 'key' });
         }
       };
       req.onsuccess = (e) => resolve(e.target.result);
@@ -1003,6 +1016,23 @@ export function loadPrefsSync() {
   }
 }
 
+export const ZH_TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+export const ZH_TTS_DEFAULT_MODEL = 'gemini-3.8-flash-lite-tts';
+export const ZH_TTS_DEFAULT_VOICE = 'Kore';
+
+function normalizeZhTtsEngine(v) {
+  return v === 'builtin' ? 'builtin' : 'gemini';
+}
+
+function normalizeZhTtsModel(v) {
+  return ZH_TTS_MODELS.includes(v) ? v : ZH_TTS_DEFAULT_MODEL;
+}
+
+function normalizeZhTtsVoice(v) {
+  const s = String(v || '').trim();
+  return /^[A-Za-z0-9_-]{2,64}$/.test(s) ? s : ZH_TTS_DEFAULT_VOICE;
+}
+
 export function loadAiConfigSync() {
   try {
     const raw = safeStorage.getItem(AI_CONFIG_LS_KEY);
@@ -1011,7 +1041,10 @@ export function loadAiConfigSync() {
       const cfg = {
         geminiKey: (p.geminiKey || '').trim(),
         groqKey: (p.groqKey || '').trim(),
-        openaiKey: (p.openaiKey || '').trim()
+        openaiKey: (p.openaiKey || '').trim(),
+        zhTtsEngine: normalizeZhTtsEngine(p.zhTtsEngine),
+        zhTtsModel: normalizeZhTtsModel(p.zhTtsModel),
+        zhTtsVoice: normalizeZhTtsVoice(p.zhTtsVoice)
       };
       // Settings saved before the provider choice was removed: "free built-in engine" chosen while keys were
       // filled meant "do not use my keys for lookups". With no key filled it says nothing, so it is dropped.
@@ -1022,15 +1055,27 @@ export function loadAiConfigSync() {
       return cfg;
     }
   } catch (e) {}
-  return { geminiKey: '', groqKey: '', openaiKey: '', lookupKeyless: false };
+  return {
+    geminiKey: '',
+    groqKey: '',
+    openaiKey: '',
+    lookupKeyless: false,
+    zhTtsEngine: 'gemini',
+    zhTtsModel: ZH_TTS_DEFAULT_MODEL,
+    zhTtsVoice: ZH_TTS_DEFAULT_VOICE
+  };
 }
 
 export function saveAiConfigSync(cfg) {
+  const prev = state.aiConfig || {};
   state.aiConfig = {
     geminiKey: (cfg.geminiKey || '').trim(),
     groqKey: (cfg.groqKey || '').trim(),
     openaiKey: (cfg.openaiKey || '').trim(),
-    lookupKeyless: Boolean(cfg.lookupKeyless)
+    lookupKeyless: Boolean(cfg.lookupKeyless),
+    zhTtsEngine: normalizeZhTtsEngine(cfg.zhTtsEngine ?? prev.zhTtsEngine),
+    zhTtsModel: normalizeZhTtsModel(cfg.zhTtsModel ?? prev.zhTtsModel),
+    zhTtsVoice: normalizeZhTtsVoice(cfg.zhTtsVoice ?? prev.zhTtsVoice)
   };
   try {
     safeStorage.setItem(AI_CONFIG_LS_KEY, JSON.stringify(state.aiConfig));
